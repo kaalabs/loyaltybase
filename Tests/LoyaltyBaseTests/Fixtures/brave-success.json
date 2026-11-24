@@ -1,0 +1,7 @@
+{
+  "query": { "original": "Northwind Market loyalty card", "show_strict_warning": false },
+  "results": [
+    { "title": "Northwind card", "properties": { "url": "https://example.com/card.jpg" } },
+    { "title": "Missing", "properties": {} }
+  ]
+}
