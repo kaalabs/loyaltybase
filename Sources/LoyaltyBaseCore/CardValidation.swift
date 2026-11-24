@@ -27,6 +27,30 @@ public func expiryDisplay(month: Int, year: Int) -> String {
     String(format: "%02d/%04d", month, year)
 }
 
+public enum ParsedExpiry: Equatable, Sendable {
+    case absent
+    case date(month: Int, year: Int)
+    /// Not an empty pair. `month` and `year` are never both nil, so `validate` rejects them.
+    case invalid(month: Int?, year: Int?)
+}
+
+public func parsedExpiry(monthText: String, yearText: String) -> ParsedExpiry {
+    let monthText = monthText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let yearText = yearText.trimmingCharacters(in: .whitespacesAndNewlines)
+    if monthText.isEmpty && yearText.isEmpty {
+        return .absent
+    }
+    let month = monthText.isEmpty ? nil : Int(monthText)
+    let year = yearText.isEmpty ? nil : Int(yearText)
+    if let month, let year, (1...12).contains(month), (1...9999).contains(year) {
+        return .date(month: month, year: year)
+    }
+    if month == nil && year == nil {
+        return .invalid(month: 0, year: nil)
+    }
+    return .invalid(month: month, year: year)
+}
+
 public func validate(draft: CardDraft, hasImage: Bool) -> CardValidation {
     let program = draft.programName.trimmingCharacters(in: .whitespacesAndNewlines)
     let member = draft.memberName.trimmingCharacters(in: .whitespacesAndNewlines)

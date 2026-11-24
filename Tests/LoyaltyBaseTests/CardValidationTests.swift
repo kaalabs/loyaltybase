@@ -53,6 +53,32 @@ final class CardValidationTests: XCTestCase {
         XCTAssertFalse(validate(draft: draft(month: 8, year: 10000), hasImage: true).isValid)
     }
 
+    func testUnparsableExpiryTextIsNotAbsent() {
+        let words = parsedExpiry(monthText: "March", yearText: "next")
+        guard case let .invalid(wordMonth, wordYear) = words else {
+            return XCTFail("unparsable expiry was treated as \(words)")
+        }
+        XCTAssertFalse(wordMonth == nil && wordYear == nil)
+        XCTAssertEqual(validate(draft: draft(month: wordMonth, year: wordYear), hasImage: true).message, Copy.expiry)
+
+        let mixed = parsedExpiry(monthText: "March", yearText: "2027")
+        guard case let .invalid(mixedMonth, mixedYear) = mixed else {
+            return XCTFail("unparsable expiry was treated as \(mixed)")
+        }
+        XCTAssertFalse(mixedMonth == nil && mixedYear == nil)
+        XCTAssertEqual(validate(draft: draft(month: mixedMonth, year: mixedYear), hasImage: true).message, Copy.expiry)
+
+        XCTAssertEqual(parsedExpiry(monthText: "  ", yearText: ""), .absent)
+        XCTAssertEqual(parsedExpiry(monthText: "8", yearText: "2028"), .date(month: 8, year: 2028))
+        XCTAssertEqual(parsedExpiry(monthText: "1", yearText: "1"), .date(month: 1, year: 1))
+        XCTAssertEqual(parsedExpiry(monthText: "12", yearText: "9999"), .date(month: 12, year: 9999))
+        XCTAssertNotEqual(parsedExpiry(monthText: "8", yearText: ""), .absent)
+        XCTAssertNotEqual(parsedExpiry(monthText: "", yearText: "2028"), .absent)
+        XCTAssertNotEqual(parsedExpiry(monthText: "13", yearText: "2028"), .absent)
+        XCTAssertNotEqual(parsedExpiry(monthText: "8", yearText: "10000"), .absent)
+        XCTAssertTrue(validate(draft: draft(month: nil, year: nil), hasImage: true).isValid)
+    }
+
     func testMissingImageIsLast() {
         let result = validate(draft: draft(), hasImage: false)
         XCTAssertEqual(result.message, "Choose a card image.")

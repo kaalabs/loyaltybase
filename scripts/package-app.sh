@@ -7,3 +7,4 @@ mkdir -p LoyaltyBase.app/Contents/MacOS
 cp .build/release/LoyaltyBase LoyaltyBase.app/Contents/MacOS/LoyaltyBase
 chmod +x LoyaltyBase.app/Contents/MacOS/LoyaltyBase
 cp scripts/Info.plist LoyaltyBase.app/Contents/Info.plist
+codesign --force --sign - LoyaltyBase.app

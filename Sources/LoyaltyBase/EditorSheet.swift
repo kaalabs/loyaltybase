@@ -81,11 +81,11 @@ struct EditorSheet: View {
         }
         .padding(20)
         .frame(minWidth: 560, minHeight: 640)
-        .onChange(of: monthText) { _, newValue in
-            mutate { $0.draft.expiryMonth = optionalInteger(newValue) }
+        .onChange(of: monthText) { _, _ in
+            applyExpiryTexts()
         }
-        .onChange(of: yearText) { _, newValue in
-            mutate { $0.draft.expiryYear = optionalInteger(newValue) }
+        .onChange(of: yearText) { _, _ in
+            applyExpiryTexts()
         }
         .onDisappear {
             searchGate.task?.cancel()
@@ -157,7 +157,8 @@ struct EditorSheet: View {
     }
 
     private func save() {
-        guard let image = editor.chosen else { return }
+        applyExpiryTexts()
+        guard editor.canSave, let image = editor.chosen else { return }
         do {
             let id = try store.save(draft: editor.draft, image: image, replacing: replacing)
             searchGate.task?.cancel()
@@ -178,10 +179,24 @@ struct EditorSheet: View {
         editor = model
     }
 
-    private func optionalInteger(_ text: String) -> Int? {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return nil }
-        return Int(trimmed)
+    private func applyExpiryTexts() {
+        let month: Int?
+        let year: Int?
+        switch parsedExpiry(monthText: monthText, yearText: yearText) {
+        case .absent:
+            month = nil
+            year = nil
+        case let .date(parsedMonth, parsedYear):
+            month = parsedMonth
+            year = parsedYear
+        case let .invalid(parsedMonth, parsedYear):
+            month = parsedMonth
+            year = parsedYear
+        }
+        mutate {
+            $0.draft.expiryMonth = month
+            $0.draft.expiryYear = year
+        }
     }
 }
 
