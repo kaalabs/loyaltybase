@@ -6,6 +6,10 @@ let package = Package(
     platforms: [.macOS(.v15)],
     targets: [
         .target(name: "LoyaltyBaseCore"),
+        .executableTarget(
+            name: "LoyaltyBase",
+            dependencies: ["LoyaltyBaseCore"]
+        ),
         .testTarget(
             name: "LoyaltyBaseTests",
             dependencies: ["LoyaltyBaseCore"],
