@@ -1,0 +1,77 @@
+import CoreGraphics
+import XCTest
+@testable import LoyaltyBaseCore
+
+final class CardRendererTests: XCTestCase {
+    func testNameTruncatesToTheLimit() {
+        let width: (String) -> Double = { Double($0.count) }
+        XCTAssertEqual(fittedMemberName("Alex", width: width, limit: 10), "Alex")
+        let fitted = fittedMemberName(String(repeating: "N", count: 40), width: width, limit: 10)
+        XCTAssertLessThanOrEqual(width(fitted), 10)
+        XCTAssertTrue(fitted.hasSuffix("…"))
+    }
+
+    func testBarcodeBandAndQuietZone() {
+        let face = CardFace(
+            image: solidImage(width: 20, height: 20, red: 0, green: 0, blue: 0),
+            memberName: "Alex Lind",
+            expiryDisplay: "08/2028",
+            displayNumber: "4539 2218 0041"
+        )
+        let image = renderCard(face, pixelsPerMillimetre: 8)
+        XCTAssertEqual(image.width, Int((85.60 * 8).rounded()))
+        XCTAssertEqual(image.height, Int((53.98 * 8).rounded()))
+        let quiet = pixelFromTop(image, x: 8, y: Int((43.48 * 8).rounded()))
+        XCTAssertGreaterThan(quiet.0, 250)
+        XCTAssertGreaterThan(quiet.1, 250)
+        XCTAssertGreaterThan(quiet.2, 250)
+
+        let y = Int((43.48 * 8).rounded())
+        let start = Int((Double(image.width) * 0.3).rounded())
+        let end = Int((Double(image.width) * 0.7).rounded())
+        var foundBlack = false
+        for x in start..<end {
+            let pixel = pixelFromTop(image, x: x, y: y)
+            if pixel.0 < 30 && pixel.1 < 30 && pixel.2 < 30 {
+                foundBlack = true
+                break
+            }
+        }
+        XCTAssertTrue(foundBlack)
+    }
+}
+
+private func solidImage(width: Int, height: Int, red: UInt8, green: UInt8, blue: UInt8) -> CGImage {
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let context = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    context.setFillColor(CGColor(red: CGFloat(red) / 255, green: CGFloat(green) / 255, blue: CGFloat(blue) / 255, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    return context.makeImage()!
+}
+
+private func pixelFromTop(_ image: CGImage, x: Int, y: Int) -> (UInt8, UInt8, UInt8, UInt8) {
+    let width = image.width
+    let height = image.height
+    var bytes = [UInt8](repeating: 0, count: width * height * 4)
+    let context = CGContext(
+        data: &bytes,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: width * 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    // CGContext.draw already leaves row 0 as the top of the card.
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    let offset = y * width * 4 + x * 4
+    return (bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3])
+}
