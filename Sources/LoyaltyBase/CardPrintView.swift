@@ -81,16 +81,13 @@ final class CardPrintView: NSView {
 
         for placed in page.cards {
             guard faces.indices.contains(cardIndex) else { return }
-            let rendered = renderCard(faces[cardIndex], pixelsPerMillimetre: 8)
-            cardIndex += 1
             let rect = paperRect(placed.rect, imageableMinX: minX, imageableMaxY: maxY)
-            context.saveGState()
-            context.interpolationQuality = .high
-            context.draw(
-                rendered,
-                in: CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+            drawCard(
+                faces[cardIndex],
+                in: CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height),
+                context: context
             )
-            context.restoreGState()
+            cardIndex += 1
 
             context.setStrokeColor(gray: 0, alpha: 1)
             context.setLineWidth(0.25)

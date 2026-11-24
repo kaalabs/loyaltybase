@@ -53,17 +53,16 @@ public func drawCard(_ face: CardFace, in rect: CGRect, context: CGContext) {
     context.setFillColor(CGColor(gray: 1, alpha: 1))
     context.fill(CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: bandHeight))
 
-    let metrics = barcodeMetrics(displayNumber: face.displayNumber)
-    let payload = metrics.payload
+    let payload = barcodePayload(displayNumber: face.displayNumber)
     if !payload.isEmpty {
-        let quietMM = 10 * 85.60 / Double(metrics.moduleCount)
         let barsHeight = dy(12)
         let barsMaxY = bandTop - dy(1.5)
-        let barRect = CGRect(x: rect.minX + dx(quietMM), y: barsMaxY - barsHeight, width: rect.width - dx(quietMM) * 2, height: barsHeight)
-        if let barcode = code128(payload, pixelHeight: max(1, Int(barsHeight.rounded()))) {
+        if let symbol = code128(payload, pixelHeight: max(1, Int(barsHeight.rounded()))) {
+            let quietMM = 85.60 * 10 / Double(symbol.moduleCount + 20)
+            let barRect = CGRect(x: rect.minX + dx(quietMM), y: barsMaxY - barsHeight, width: rect.width - dx(quietMM) * 2, height: barsHeight)
             context.saveGState()
             context.interpolationQuality = .none
-            context.draw(barcode, in: barRect)
+            context.draw(symbol.image, in: barRect)
             context.restoreGState()
         }
     }
@@ -74,14 +73,16 @@ public func drawCard(_ face: CardFace, in rect: CGRect, context: CGContext) {
     drawDisplayNumber(face.displayNumber, in: CGRect(x: rect.minX + dx(4), y: rect.minY, width: rect.width - dx(8), height: dy(4.5)), context: context, scaleY: scaleY)
 }
 
-private func code128(_ payload: String, pixelHeight: Int) -> CGImage? {
+private func code128(_ payload: String, pixelHeight: Int) -> (image: CGImage, moduleCount: Int)? {
     guard let data = payload.data(using: .ascii),
           let filter = CIFilter(name: "CICode128BarcodeGenerator") else { return nil }
     filter.setValue(data, forKey: "inputMessage")
     filter.setValue(0, forKey: "inputQuietSpace")
     filter.setValue(Float(pixelHeight), forKey: "inputBarcodeHeight")
     guard let output = filter.outputImage else { return nil }
-    return CIContext().createCGImage(output, from: output.extent)
+    let moduleCount = Int(output.extent.width.rounded())
+    guard moduleCount > 0, let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
+    return (image, moduleCount)
 }
 
 private func drawScrim(in context: CGContext, rect: CGRect) {
