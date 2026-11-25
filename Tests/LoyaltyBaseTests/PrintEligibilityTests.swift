@@ -36,4 +36,10 @@ final class PrintEligibilityTests: XCTestCase {
         XCTAssertEqual(deleteConfirmation(programNames: ["Northwind Market"]), "Delete Northwind Market?")
         XCTAssertEqual(deleteConfirmation(programNames: ["A", "B"]), "Delete 2 cards?")
     }
+
+    func testEAN13IsNotTooLong() {
+        let card = PrintCandidate(programName: "Albert Heijn", memberName: "Alex", imageAvailable: true, displayNumber: "2621100000004")
+        XCTAssertTrue(isPrintEligible([card]))
+        XCTAssertEqual(printBlocks([card]), [])
+    }
 }
