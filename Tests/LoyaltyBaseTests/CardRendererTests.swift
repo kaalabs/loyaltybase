@@ -62,6 +62,27 @@ final class CardRendererTests: XCTestCase {
             XCTAssertGreaterThan(Double(whiteRun), legacyInset)
         }
     }
+
+    func testEAN13QuietZonesAreElevenAndSevenModules() {
+        let payload = "2621100000004"
+        let face = CardFace(
+            image: solidImage(width: 20, height: 20, red: 255, green: 255, blue: 255),
+            memberName: "Alex",
+            expiryDisplay: nil,
+            displayNumber: payload
+        )
+        let image = renderCard(face, pixelsPerMillimetre: 8)
+        let modules = ean13ModuleCount(payload)
+        XCTAssertEqual(modules, 95)
+        let y = Int((43.48 * 8).rounded())
+        let left = 11.0 * Double(image.width) / Double(modules + 18)
+        let right = 7.0 * Double(image.width) / Double(modules + 18)
+        XCTAssertEqual(Double(leadingWhiteRun(image, y: y)), left, accuracy: 2)
+        XCTAssertEqual(Double(trailingWhiteRun(image, y: y)), right, accuracy: 2)
+        let firstBar = min(image.width - 1, Int(left.rounded(.up)))
+        let pixel = pixelFromTop(image, x: firstBar, y: y)
+        XCTAssertLessThan(pixel.0, 40)
+    }
 }
 
 private func solidImage(width: Int, height: Int, red: UInt8, green: UInt8, blue: UInt8) -> CGImage {
@@ -86,6 +107,29 @@ private func code128ModuleCount(_ payload: String) -> Int {
     filter.setValue(data, forKey: "inputMessage")
     filter.setValue(0, forKey: "inputQuietSpace")
     return Int(filter.outputImage!.extent.width.rounded())
+}
+
+private func ean13ModuleCount(_ payload: String) -> Int {
+    let data = payload.data(using: .ascii)!
+    let filter = CIFilter(name: "CIEAN13BarcodeGenerator")!
+    filter.setValue(data, forKey: "inputMessage")
+    filter.setValue(0, forKey: "inputQuietSpace")
+    return Int(filter.outputImage!.extent.width.rounded())
+}
+
+private func trailingWhiteRun(_ image: CGImage, y: Int) -> Int {
+    var run = 0
+    var x = image.width - 1
+    while x >= 0 {
+        let pixel = pixelFromTop(image, x: x, y: y)
+        if pixel.0 > 250 && pixel.1 > 250 && pixel.2 > 250 {
+            run += 1
+            x -= 1
+        } else {
+            break
+        }
+    }
+    return run
 }
 
 private func leadingWhiteRun(_ image: CGImage, y: Int) -> Int {
