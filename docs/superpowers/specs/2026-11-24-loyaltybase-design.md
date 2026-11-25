@@ -2,7 +2,7 @@
 
 LoyaltyBase is a native macOS application for one person on this Mac. It keeps a local database of that person's loyalty cards. The person can list, create, change, delete, and print cards.
 
-A card record is a downloaded picture of a loyalty card plus the person's own data. The picture comes from a live image search inside the app. The card number is drawn as a Code 128 barcode on screen and on paper. Printed cards are the size of a real plastic card, 85.60 mm by 53.98 mm (ISO/IEC 7810 ID-1). Scale is never used to squeeze a card onto a page.
+A card record is a downloaded picture of a loyalty card plus the person's own data. The picture comes from a live image search inside the app. The card number is drawn as a barcode on screen and on paper. A payload that is a valid EAN-13 is drawn as EAN-13. Every other payload is drawn as Code 128. Printed cards are the size of a real plastic card, 85.60 mm by 53.98 mm (ISO/IEC 7810 ID-1). Scale is never used to squeeze a card onto a page.
 
 The app is built with Swift and SwiftUI, using the Swift toolchain and the macOS SDK already on this machine. Xcode is not required. The minimum system is macOS 15. The bundle identifier is `app.loyaltybase.LoyaltyBase`.
 
@@ -148,11 +148,17 @@ A white band covers the bottom 18 mm of the card and covers any barcode that was
 - 12 mm of barcode bars
 - the remaining 4.5 mm holds the display number, centered horizontally, in black monospaced type with a 2.4 mm cap height. If that string is wider than 77.60 mm, the cap height shrinks uniformly until it fits. The barcode is not shrunk to make the text fit.
 
-The barcode, including its quiet zones, always spans the full 85.60 mm width of the band. It is Code 128, produced by `CICode128BarcodeGenerator` from the payload. The bitmap is scaled up with nearest-neighbor sampling so bar edges stay sharp. A payload that is not printable uses this same drawing. The bars are thinner. The card is not clipped and not drawn larger than the band.
+The barcode, including its quiet zones, always spans the full 85.60 mm width of the band. The bitmap is scaled up with nearest-neighbor sampling so bar edges stay sharp. The card is not clipped and not drawn larger than the band. The screen and the paper use this same drawing.
+
+A payload is EAN-13 when it has exactly 13 characters, every character is a digit U+0030 through U+0039, and the last digit is the check digit of the first 12. Positions of those 12 digits are counted from the left, starting at 1. Add the digits in the odd positions. Add three times the digits in the even positions. The check digit is the amount that raises that sum to the next multiple of 10, and it is 0 when the sum is already a multiple of 10. `2621100000004` is EAN-13. `2621100000005` is not. Spaces are already removed before this test, so `2621 1000 0000 4` is EAN-13. A hyphen remains in the payload, so `262110000000-4` is not EAN-13.
+
+EAN-13 is produced by `CIEAN13BarcodeGenerator` from those 13 digits, with the filter's quiet space set to 0. The symbol's module count is the pixel width of that bitmap. The left quiet zone is 11 modules and the right quiet zone is 7 modules. The total is the symbol's module count plus 18. The module width is `X = 85.60 / (symbol modules + 18)` millimetres. A 95-module symbol therefore uses 113 modules across the band. An EAN-13 payload is always printable. The too-long warning does not apply to it.
+
+Every payload that is not EAN-13 is Code 128, produced by `CICode128BarcodeGenerator`. A 13-digit number whose check digit does not match is Code 128. It still saves, and it can still be printed when the Code 128 rule below says it is printable.
 
 Code 128 module count for a payload of `n` characters is `11 * n + 35` (start, data, check character, and the 13-module stop). Quiet zones add 10 modules on each side. The total is `11 * n + 55`. The module width is `X = 85.60 / (11 * n + 55)` millimetres.
 
-A payload is printable when `X >= 0.25`. That is true for `n <= 26` and false for `n >= 27`. A card with a longer payload still saves. The detail pane shows "This number is too long to print a barcode a scanner can read." Print stays disabled while that card is selected.
+A Code 128 payload is printable when `X >= 0.25`. That is true for `n <= 26` and false for `n >= 27`. A card with a longer payload still saves. The detail pane shows "This number is too long to print a barcode a scanner can read." Print stays disabled while that card is selected. A Code 128 payload that is not printable uses the same drawing. The bars are thinner.
 
 The member name and expiry sit on the picture, just above the band:
 
@@ -195,7 +201,7 @@ One selected card is a 1 by 1 grid, centered, at ID-1 size.
 | Keychain write or delete fails | The settings message above. The previous token stays. |
 | Image file missing later | Placeholder on screen. Record kept. |
 | Application Support not writable | Save message above. Sheet stays open. |
-| Barcode module width under 0.25 mm | Card saved. Print disabled while it is selected. The too-long warning under the preview names it. |
+| Code 128 module width under 0.25 mm | Card saved. Print disabled while it is selected. The too-long warning under the preview names it. An EAN-13 payload does not take this path. |
 | Selected card's image file missing | Print disabled while it is selected. Placeholder and the missing-image line name it. |
 | Paper cannot hold one card | Print message above. No scaled output. |
 | Delete confirmed | Record removed, then its image file. |
@@ -207,7 +213,7 @@ Tests do not call the live Brave API.
 
 Validation tests cover empty names, an 80-character name, an 81-character name, a 48-character number, a 49-character number, a character outside printable ASCII, a spaces-only number, a 2000-character note, a 2001-character note, expiry month without year, year without month, month 0, and month 13.
 
-Barcode tests cover payload space removal, a hyphen that remains, `n = 26` printable at `X >= 0.25`, and `n = 27` not printable. The expected module formula is `11 * n + 55` across the full 85.60 mm.
+Barcode tests cover payload space removal, a hyphen that remains, `n = 26` printable at `X >= 0.25`, and `n = 27` not printable. The expected Code 128 module formula is `11 * n + 55` across the full 85.60 mm. They also cover `2621100000004` and `2621 1000 0000 4` as EAN-13, `2621100000005` and `262110000000-4` as Code 128, and an EAN-13 payload as printable with module width `85.60 / (symbol modules + 18)`.
 
 Renderer tests draw a card into a bitmap at 8 pixels per millimetre, using the payload `453922180041`. The pixel 1 mm in from the left edge, at the vertical center of the 12 mm bar area, is white (quiet zone). Some pixel in the central 40% of the bar area is black. The private note is not an input to the renderer.
 
@@ -236,7 +242,7 @@ Image-search tests use a saved JSON fixture. They check the query string, `count
 These are not part of this app:
 
 - iCloud or any other sync
-- Barcode types other than Code 128
+- Barcode types other than EAN-13 and Code 128
 - Cropping or filters on the downloaded picture
 - Accounts, sign-in, or Apple Wallet passes
 - A separate export command besides the system print panel
