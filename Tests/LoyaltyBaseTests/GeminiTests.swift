@@ -1,0 +1,509 @@
+import CoreGraphics
+import Foundation
+import XCTest
+@testable import LoyaltyBaseCore
+
+final class GeminiTests: XCTestCase {
+    func testCatalogDefaultsAndResolution() {
+        XCTAssertEqual(GeminiCatalog.defaultVisionModelID, "gemini-4-hydrogen")
+        XCTAssertEqual(GeminiCatalog.defaultImageModelID, "gemini-nano-banana-2.1")
+        XCTAssertEqual(
+            GeminiCatalog.interactionsURL.absoluteString,
+            "https://generativelanguage.googleapis.com/v1beta/interactions"
+        )
+
+        XCTAssertEqual(GeminiCatalog.resolveVisionModel(id: "").id, "gemini-4-hydrogen")
+        XCTAssertEqual(GeminiCatalog.resolveVisionModel(id: "gemini-3.5-flash-lite").name, "Gemini 3.5 Flash-Lite")
+        XCTAssertEqual(GeminiCatalog.resolveVisionModel(id: "gemini-custom-test").name, "gemini-custom-test")
+
+        XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "").id, "gemini-nano-banana-2.1")
+        XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "gemini-3-pro-image").name, "Nano Banana Pro")
+    }
+
+    func testResolveGeminiAPIKeyPrefersKeychainThenEnvVars() {
+        XCTAssertEqual(
+            resolveGeminiAPIKey(
+                keychainToken: "kc_key",
+                environment: ["GEMINI_AI_API_KEY": "env_ai_key", "GEMINI_API_KEY": "env_key"]
+            ),
+            GeminiAPIKeyResolution(key: "kc_key", source: "Keychain")
+        )
+        XCTAssertEqual(
+            resolveGeminiAPIKey(
+                keychainToken: "   ",
+                environment: ["GEMINI_AI_API_KEY": " env_ai_key ", "GEMINI_API_KEY": "env_key"]
+            ),
+            GeminiAPIKeyResolution(key: "env_ai_key", source: "GEMINI_AI_API_KEY")
+        )
+        XCTAssertEqual(
+            resolveGeminiAPIKey(
+                keychainToken: nil,
+                environment: ["GEMINI_API_KEY": "env_key"]
+            ),
+            GeminiAPIKeyResolution(key: "env_key", source: "GEMINI_API_KEY")
+        )
+        XCTAssertNil(resolveGeminiAPIKey(keychainToken: nil, environment: [:]))
+    }
+
+    func testLiveGeminiInteractionsEndToEndIfEnabled() async throws {
+        guard ProcessInfo.processInfo.environment["LOYALTYBASE_RUN_LIVE_GEMINI_TESTS"] == "1" else {
+            return
+        }
+        let resolved = try XCTUnwrap(
+            resolveGeminiAPIKey(keychainToken: nil),
+            "GEMINI_AI_API_KEY or GEMINI_API_KEY must be set when LOYALTYBASE_RUN_LIVE_GEMINI_TESTS=1"
+        )
+
+        // 1. Query planning with gemini-4-hydrogen + structured JSON schema
+        let queryReq = try makeGeminiQueryPlanRequest(
+            programName: "Bever",
+            modelID: GeminiCatalog.defaultVisionModelID,
+            apiKey: resolved.key
+        )
+        let (qStatus, qData) = try await performLive(queryReq)
+        let qTextResult = extractGeminiInteractionText(status: qStatus, body: qData)
+        guard case let .success(qText) = qTextResult else {
+            return XCTFail("Query plan failed HTTP \(qStatus): \(qTextResult) body=\(String(data: qData.prefix(500), encoding: .utf8) ?? "")")
+        }
+        let queries = parseZenQueryPlan(from: qText, fallbackProgramName: "Bever")
+        XCTAssertFalse(queries.isEmpty, "Expected planned queries, got: \(qText)")
+        XCTAssertTrue(queries.contains { $0.lowercased().contains("bever") }, "Expected exact brand spelling in \(queries)")
+
+        // 2. Card extraction with gemini-4-hydrogen on a rendered ID-1 card
+        let syntheticCard = renderCard(
+            CardFace(
+                image: solidImage(width: 400, height: 250),
+                memberName: "Alex Lind",
+                expiryDisplay: "08/2028",
+                displayNumber: "2621 1000 0000 4"
+            ),
+            pixelsPerMillimetre: 6
+        )
+        let extractReq = try makeGeminiCardExtractionRequest(
+            images: [syntheticCard],
+            detectedBarcodes: ["2621100000004"],
+            modelID: GeminiCatalog.defaultVisionModelID,
+            apiKey: resolved.key
+        )
+        let (eStatus, eData) = try await performLive(extractReq)
+        let eTextResult = extractGeminiInteractionText(status: eStatus, body: eData)
+        guard case let .success(eText) = eTextResult else {
+            return XCTFail("Card extraction failed HTTP \(eStatus): \(eTextResult) body=\(String(data: eData.prefix(500), encoding: .utf8) ?? "")")
+        }
+        let extracted = try XCTUnwrap(parseZenCardExtraction(from: eText, detectedBarcodes: ["2621100000004"]))
+        XCTAssertEqual(extracted.memberName, "Alex Lind")
+        XCTAssertEqual(extracted.expiryMonth, 8)
+        XCTAssertEqual(extracted.expiryYear, 2028)
+        XCTAssertEqual(barcodePayload(displayNumber: extracted.cardNumber ?? ""), "2621100000004")
+
+        // 3. Artwork generation with gemini-nano-banana-2.1 (3:2, 1K)
+        let artReq = try makeGeminiCardArtworkRequest(
+            programName: "Nordic Coffee Club",
+            stylePrompt: "minimalist warm terracotta",
+            modelID: GeminiCatalog.defaultImageModelID,
+            apiKey: resolved.key
+        )
+        let (aStatus, aData) = try await performLive(artReq)
+        let aImgResult = extractGeminiInteractionImage(status: aStatus, body: aData)
+        guard case let .success(generated) = aImgResult else {
+            return XCTFail("Artwork generation failed HTTP \(aStatus): \(aImgResult) body=\(String(data: aData.prefix(500), encoding: .utf8) ?? "")")
+        }
+        let preparedArt = try XCTUnwrap(prepareImage(generated.data))
+        let decodedArt = try XCTUnwrap(decodeImage(preparedArt.data))
+        XCTAssertGreaterThan(decodedArt.width, decodedArt.height, "Expected landscape 3:2 card artwork, got \(decodedArt.width)x\(decodedArt.height)")
+
+        // 4. Scan restoration with gemini-nano-banana-2.1
+        let restoreReq = try makeGeminiRestoreArtworkRequest(
+            image: syntheticCard,
+            programName: "Nordic Coffee Club",
+            memberName: "Alex Lind",
+            modelID: GeminiCatalog.defaultImageModelID,
+            apiKey: resolved.key
+        )
+        let (rStatus, rData) = try await performLive(restoreReq)
+        let rImgResult = extractGeminiInteractionImage(status: rStatus, body: rData)
+        guard case let .success(restored) = rImgResult else {
+            return XCTFail("Artwork restore failed HTTP \(rStatus): \(rImgResult) body=\(String(data: rData.prefix(500), encoding: .utf8) ?? "")")
+        }
+        let preparedRestore = try XCTUnwrap(prepareImage(restored.data))
+        let decodedRestore = try XCTUnwrap(decodeImage(preparedRestore.data))
+        XCTAssertGreaterThan(decodedRestore.width, decodedRestore.height)
+    }
+
+    private func performLive(_ req: GeminiHTTPRequest) async throws -> (Int, Data) {
+        var urlRequest = URLRequest(url: req.url, timeoutInterval: req.timeout)
+        urlRequest.httpMethod = "POST"
+        urlRequest.httpBody = req.body
+        for (header, value) in req.headers {
+            urlRequest.setValue(value, forHTTPHeaderField: header)
+        }
+        let (data, response) = try await URLSession.shared.data(for: urlRequest)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        return (status, data)
+    }
+
+    func testQueryPlanRequestUsesInteractionsV1WithStructuredSchema() throws {
+        let request = try makeGeminiQueryPlanRequest(
+            programName: "Albert Heijn",
+            modelID: "gemini-4-hydrogen",
+            apiKey: "  AIzaTestKey123  "
+        )
+        XCTAssertEqual(request.url.absoluteString, "https://generativelanguage.googleapis.com/v1beta/interactions")
+        XCTAssertEqual(request.headers["x-goog-api-key"], "AIzaTestKey123")
+        XCTAssertEqual(request.headers["Content-Type"], "application/json")
+
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        XCTAssertEqual(json["model"] as? String, "gemini-4-hydrogen")
+        XCTAssertEqual(json["store"] as? Bool, false)
+        XCTAssertNotNil(json["system_instruction"] as? String)
+
+        let format = try XCTUnwrap(json["response_format"] as? [String: Any])
+        XCTAssertEqual(format["type"] as? String, "text")
+        XCTAssertEqual(format["mime_type"] as? String, "application/json")
+        let schema = try XCTUnwrap(format["schema"] as? [String: Any])
+        XCTAssertEqual(schema["required"] as? [String], ["queries"])
+    }
+
+    func testVisualRankRequestEmbedsInlineImagesAndSchema() throws {
+        let candidates = [
+            ZenImageInput(index: 0, title: "AH Bonuskaart", pixelWidth: 856, pixelHeight: 540, jpegBase64: "AAAA"),
+            ZenImageInput(index: 1, title: "AH Logo", pixelWidth: 600, pixelHeight: 400, jpegBase64: "BBBB"),
+        ]
+        let request = try makeGeminiVisualRankRequest(
+            programName: "Albert Heijn",
+            candidates: candidates,
+            modelID: "gemini-3.5-flash-lite",
+            apiKey: "AIzaTest"
+        )
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        XCTAssertEqual(json["model"] as? String, "gemini-3.5-flash-lite")
+        XCTAssertEqual(json["store"] as? Bool, false)
+
+        let input = try XCTUnwrap(json["input"] as? [[String: Any]])
+        let imageBlocks = input.filter { ($0["type"] as? String) == "image" }
+        XCTAssertEqual(imageBlocks.count, 2)
+        XCTAssertEqual(imageBlocks[0]["mime_type"] as? String, "image/jpeg")
+        XCTAssertEqual(imageBlocks[0]["data"] as? String, "AAAA")
+        XCTAssertEqual(imageBlocks[1]["data"] as? String, "BBBB")
+
+        let format = try XCTUnwrap(json["response_format"] as? [String: Any])
+        XCTAssertEqual(format["mime_type"] as? String, "application/json")
+    }
+
+    func testCardExtractionRequestSupportsTwoSidesAndNullableSchema() throws {
+        let back = solidImage(width: 400, height: 250)
+        let front = solidImage(width: 400, height: 250)
+        let request = try makeGeminiCardExtractionRequest(
+            images: [back, front],
+            detectedBarcodes: ["2621100000004"],
+            modelID: "gemini-4-hydrogen",
+            apiKey: "AIzaScan"
+        )
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        let input = try XCTUnwrap(json["input"] as? [[String: Any]])
+        let imageBlocks = input.filter { ($0["type"] as? String) == "image" }
+        XCTAssertEqual(imageBlocks.count, 2)
+
+        let textJoined = input.compactMap { $0["text"] as? String }.joined(separator: "\n")
+        XCTAssertTrue(textJoined.contains("2621100000004"))
+        XCTAssertTrue(textJoined.contains("back / barcode side"))
+        XCTAssertTrue(textJoined.contains("front / artwork side"))
+
+        let format = try XCTUnwrap(json["response_format"] as? [String: Any])
+        let schema = try XCTUnwrap(format["schema"] as? [String: Any])
+        let properties = try XCTUnwrap(schema["properties"] as? [String: [String: Any]])
+        XCTAssertEqual(properties["programName"]?["type"] as? [String], ["string", "null"])
+        XCTAssertEqual(properties["expiryMonth"]?["type"] as? [String], ["integer", "null"])
+    }
+
+    func testCardArtworkGenerationRequestUsesNanoBanana3To2FormatAndGoogleSearchGrounding() throws {
+        XCTAssertThrowsError(try makeGeminiCardArtworkRequest(programName: "   ", apiKey: "AIzaArt"))
+
+        let request = try makeGeminiCardArtworkRequest(
+            programName: "Bever",
+            stylePrompt: "minimalist dark green",
+            modelID: "gemini-nano-banana-2.1",
+            apiKey: "AIzaArt"
+        )
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        XCTAssertEqual(json["model"] as? String, "gemini-nano-banana-2.1")
+        XCTAssertEqual(json["store"] as? Bool, false)
+
+        let prompt = try XCTUnwrap(json["input"] as? String)
+        XCTAssertTrue(prompt.contains("Bever"))
+        XCTAssertTrue(prompt.contains("minimalist dark green"))
+
+        let tools = try XCTUnwrap(json["tools"] as? [[String: Any]])
+        XCTAssertEqual(tools.first?["type"] as? String, "google_search")
+        XCTAssertEqual(tools.first?["search_types"] as? [String], ["web_search", "image_search"])
+
+        let format = try XCTUnwrap(json["response_format"] as? [String: Any])
+        XCTAssertEqual(format["type"] as? String, "image")
+        XCTAssertEqual(format["aspect_ratio"] as? String, "3:2")
+        XCTAssertEqual(format["image_size"] as? String, "1K")
+
+        // Nano Banana Pro uses standard google_search without image_search
+        let proRequest = try makeGeminiCardArtworkRequest(
+            programName: "Bever",
+            modelID: "gemini-3-pro-image",
+            apiKey: "AIzaArt"
+        )
+        let proJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: proRequest.body) as? [String: Any])
+        let proTools = try XCTUnwrap(proJSON["tools"] as? [[String: Any]])
+        XCTAssertEqual(proTools.first?["type"] as? String, "google_search")
+        XCTAssertNil(proTools.first?["search_types"])
+
+        // Flash-Lite Image omits google_search tool and relies on brand brief / visual references
+        let liteRequest = try makeGeminiCardArtworkRequest(
+            programName: "Bever",
+            modelID: "gemini-3.1-flash-lite-image",
+            apiKey: "AIzaArt"
+        )
+        let liteJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: liteRequest.body) as? [String: Any])
+        XCTAssertNil(liteJSON["tools"])
+    }
+
+    func testCardArtworkRequestIncludesBrandReferencesAndStyleBrief() throws {
+        let refs = [
+            GeminiArtworkReference(title: "Bever logo", jpegBase64: "REF1"),
+            GeminiArtworkReference(title: "Bever klantenkaart", jpegBase64: "REF2"),
+            GeminiArtworkReference(title: "Bever store badge", jpegBase64: "REF3"),
+            GeminiArtworkReference(title: "Extra fourth ignored", jpegBase64: "REF4"),
+        ]
+        let brief = GeminiBrandStyleBrief(
+            colors: ["Deep forest green (#005A3C)", "Warm orange (#F36F21)", "White"],
+            typography: "Bold geometric sans-serif wordmark",
+            logoDescription: "Stylized outdoor trail emblem next to clean Bever wordmark",
+            designCues: "Clean outdoor retail aesthetic with solid forest green backdrop"
+        )
+        let request = try makeGeminiCardArtworkRequest(
+            programName: "Bever",
+            stylePrompt: "",
+            references: refs,
+            brandBrief: brief,
+            useGoogleSearch: true,
+            modelID: "gemini-nano-banana-2.1",
+            apiKey: "AIzaArt"
+        )
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        let input = try XCTUnwrap(json["input"] as? [[String: Any]])
+        let imageBlocks = input.filter { ($0["type"] as? String) == "image" }
+        XCTAssertEqual(imageBlocks.count, 3, "Should cap visual references at 3")
+        XCTAssertEqual(imageBlocks.compactMap { $0["data"] as? String }, ["REF1", "REF2", "REF3"])
+
+        let promptText = try XCTUnwrap(input.first?["text"] as? String)
+        XCTAssertTrue(promptText.contains("#005A3C"))
+        XCTAssertTrue(promptText.contains("Bold geometric sans-serif wordmark"))
+        XCTAssertTrue(promptText.contains("Bever klantenkaart"))
+    }
+
+    func testBrandStyleBriefRequestAndParser() throws {
+        let req = try makeGeminiBrandStyleBriefRequest(programName: "Albert Heijn", apiKey: "AIzaBrief")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: req.body) as? [String: Any])
+        XCTAssertEqual(json["model"] as? String, "gemini-4-hydrogen")
+        let tools = try XCTUnwrap(json["tools"] as? [[String: Any]])
+        XCTAssertEqual(tools.first?["type"] as? String, "google_search")
+
+        let briefJSON = #"""
+        {
+          "colors": ["Cyan blue (#00ADE6)", "White", "Dark navy"],
+          "typography": "Friendly rounded lowercase sans-serif",
+          "logoDescription": "Interlocking 'ah' monogram inside a rounded blue badge",
+          "designCues": "Bright cyan card front with white 'Bonus' wordmark"
+        }
+        """#
+        let parsed = try XCTUnwrap(parseGeminiBrandStyleBrief(from: briefJSON))
+        XCTAssertEqual(parsed.colors.count, 3)
+        XCTAssertTrue(parsed.promptSummary.contains("#00ADE6"))
+        XCTAssertTrue(parsed.promptSummary.contains("Interlocking 'ah' monogram"))
+    }
+
+    func testExtractInteractionImageCapturesGoogleSearchGroundingMetadata() throws {
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47])
+        let body = """
+        {
+          "id": "v1_grounded_1",
+          "status": "completed",
+          "steps": [
+            {
+              "type": "google_search_call",
+              "id": "gs_1",
+              "arguments": {"queries": ["Albert Heijn logo colors", "Albert Heijn Bonuskaart"]}
+            },
+            {
+              "type": "google_search_result",
+              "call_id": "gs_1",
+              "result": [
+                {
+                  "title": "Albert Heijn",
+                  "url": "https://www.ah.nl/bonuskaart",
+                  "search_suggestions": "<div class=\\"container\\"><a class=\\"chip\\" href=\\"https://www.google.com/search?q=Albert+Heijn\\">Albert Heijn</a></div>"
+                }
+              ]
+            },
+            {
+              "type": "model_output",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Generated on-brand card artwork.",
+                  "annotations": [
+                    {"type": "url_citation", "title": "AH Brand", "url": "https://www.ah.nl"}
+                  ]
+                },
+                {
+                  "type": "image",
+                  "mime_type": "image/png",
+                  "data": "\(pngBytes.base64EncodedString())"
+                }
+              ]
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        guard case let .success(image) = extractGeminiInteractionImage(status: 200, body: body) else {
+            return XCTFail("Expected grounded image extraction success")
+        }
+        XCTAssertEqual(image.data, pngBytes)
+        XCTAssertEqual(image.grounding.searchQueries, ["Albert Heijn logo colors", "Albert Heijn Bonuskaart"])
+        XCTAssertTrue(image.grounding.searchSuggestionsHTML?.contains("google.com/search") == true)
+        XCTAssertEqual(image.grounding.citations.map(\.url.absoluteString), [
+            "https://www.ah.nl/bonuskaart",
+            "https://www.ah.nl",
+        ])
+    }
+
+    func testRestoreArtworkRequestIncludesScanImageAndMemberNameRemoval() throws {
+        let scan = solidImage(width: 500, height: 320)
+        let request = try makeGeminiRestoreArtworkRequest(
+            image: scan,
+            programName: "IKEA Family",
+            memberName: "Alex Lind",
+            modelID: "gemini-nano-banana-2.1",
+            apiKey: "AIzaRestore"
+        )
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        XCTAssertEqual(json["model"] as? String, "gemini-nano-banana-2.1")
+
+        let input = try XCTUnwrap(json["input"] as? [[String: Any]])
+        let text = try XCTUnwrap(input.first?["text"] as? String)
+        XCTAssertTrue(text.contains("IKEA Family"))
+        XCTAssertTrue(text.contains("Alex Lind"))
+        let imageBlock = try XCTUnwrap(input.first { ($0["type"] as? String) == "image" })
+        XCTAssertEqual(imageBlock["mime_type"] as? String, "image/jpeg")
+        XCTAssertFalse((imageBlock["data"] as? String ?? "").isEmpty)
+
+        let format = try XCTUnwrap(json["response_format"] as? [String: Any])
+        XCTAssertEqual(format["type"] as? String, "image")
+        XCTAssertEqual(format["aspect_ratio"] as? String, "3:2")
+    }
+
+    func testExtractInteractionTextSkipsThoughtsAndParsesTrailingModelOutput() throws {
+        let responseBody = #"""
+        {
+          "id": "v1_test_123",
+          "status": "completed",
+          "steps": [
+            {
+              "type": "thought",
+              "summary": [{"type": "text", "text": "Considering queries..."}],
+              "signature": "sig_1"
+            },
+            {
+              "type": "model_output",
+              "content": [
+                {"type": "text", "text": "{\"queries\":[\"Bever klantenkaart\",\"Bever logo\"]}"}
+              ]
+            }
+          ]
+        }
+        """#.data(using: .utf8)!
+
+        guard case let .success(text) = extractGeminiInteractionText(status: 200, body: responseBody) else {
+            return XCTFail("Expected text extraction success")
+        }
+        XCTAssertFalse(text.contains("Considering queries"))
+        let queries = parseZenQueryPlan(from: text, fallbackProgramName: "Bever")
+        XCTAssertEqual(queries, ["Bever klantenkaart", "Bever logo"])
+    }
+
+    func testExtractInteractionTextHandlesErrorsAndFailedStatus() {
+        XCTAssertEqual(extractGeminiInteractionText(status: 401, body: Data()), .failure(.unauthorized))
+        XCTAssertEqual(extractGeminiInteractionText(status: 403, body: Data()), .failure(.forbidden))
+        XCTAssertEqual(extractGeminiInteractionText(status: 429, body: Data()), .failure(.rateLimited))
+
+        let errBody = #"{"error":{"message":"API key expired"}}"#.data(using: .utf8)!
+        XCTAssertEqual(
+            extractGeminiInteractionText(status: 400, body: errBody),
+            .failure(.httpError(400, "API key expired"))
+        )
+
+        let failedInteraction = #"{"id":"v1_fail","status":"failed","errors":[{"message":"Safety filter"}]}"#.data(using: .utf8)!
+        XCTAssertEqual(
+            extractGeminiInteractionText(status: 200, body: failedInteraction),
+            .failure(.httpError(500, "Safety filter"))
+        )
+    }
+
+    func testExtractInteractionImageReturnsLastGeneratedImageOrNoImageError() throws {
+        let firstBytes = Data([0x01, 0x02, 0x03])
+        let lastBytes = Data([0x89, 0x50, 0x4E, 0x47])
+        let body = """
+        {
+          "id": "v1_img_1",
+          "status": "completed",
+          "steps": [
+            {
+              "type": "model_output",
+              "content": [
+                {"type": "image", "mime_type": "image/jpeg", "data": "\(firstBytes.base64EncodedString())"}
+              ]
+            },
+            {
+              "type": "model_output",
+              "content": [
+                {"type": "text", "text": "Here is your card graphic."},
+                {"type": "image", "mime_type": "image/png", "data": "\(lastBytes.base64EncodedString())"}
+              ]
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        guard case let .success(image) = extractGeminiInteractionImage(status: 200, body: body) else {
+            return XCTFail("Expected image extraction success")
+        }
+        XCTAssertEqual(image.data, lastBytes)
+        XCTAssertEqual(image.mimeType, "image/png")
+
+        let textOnlyBody = #"""
+        {
+          "id": "v1_text_only",
+          "status": "completed",
+          "steps": [
+            {"type": "model_output", "content": [{"type": "text", "text": "Unable to draw"}]}
+          ]
+        }
+        """#.data(using: .utf8)!
+        XCTAssertEqual(
+            extractGeminiInteractionImage(status: 200, body: textOnlyBody),
+            .failure(.noImageReturned)
+        )
+    }
+
+    private func solidImage(width: Int, height: Int) -> CGImage {
+        let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 0.4, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()!
+    }
+}

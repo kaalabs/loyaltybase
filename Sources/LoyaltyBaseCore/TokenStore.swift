@@ -17,7 +17,10 @@ public final class MemoryTokenStore: TokenStoring, @unchecked Sendable {
     public init() {}
 
     public func readToken() throws -> String {
-        token
+        if shouldFail {
+            throw TokenStoreError.failed
+        }
+        return token
     }
 
     public func writeToken(_ token: String) throws {
@@ -53,7 +56,7 @@ public struct SettingsEditor {
             token = try store.readToken()
             message = nil
         } catch {
-            message = Copy.keychainFailed
+            message = Copy.keychainReadFailed
         }
     }
 
@@ -65,6 +68,7 @@ public struct SettingsEditor {
             } else {
                 try store.writeToken(trimmed)
             }
+            token = trimmed
             message = nil
         } catch {
             message = Copy.keychainFailed

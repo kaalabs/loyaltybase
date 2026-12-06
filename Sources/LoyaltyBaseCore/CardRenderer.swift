@@ -17,9 +17,18 @@ public struct CardFace {
     }
 }
 
-public func renderCard(_ face: CardFace, pixelsPerMillimetre: Double) -> CGImage {
-    let width = Int((85.60 * pixelsPerMillimetre).rounded())
-    let height = Int((53.98 * pixelsPerMillimetre).rounded())
+private let deviceGrayColorSpace = CGColorSpaceCreateDeviceGray()
+private let deviceGrayWhite = CGColor(colorSpace: deviceGrayColorSpace, components: [1, 1])!
+private let deviceGrayBlack = CGColor(colorSpace: deviceGrayColorSpace, components: [0, 1])!
+
+public func renderCard(
+    _ face: CardFace,
+    pixelsPerMillimetre: Double,
+    template: PrintTemplate = .default
+) -> CGImage {
+    let safePPM = pixelsPerMillimetre.isFinite && pixelsPerMillimetre > 0 ? pixelsPerMillimetre : 1
+    let width = max(1, Int((template.cardWidthMillimetres * safePPM).rounded()))
+    let height = max(1, Int((template.cardHeightMillimetres * safePPM).rounded()))
     let context = CGContext(
         data: nil,
         width: width,
@@ -29,18 +38,50 @@ public func renderCard(_ face: CardFace, pixelsPerMillimetre: Double) -> CGImage
         space: CGColorSpaceCreateDeviceRGB(),
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
     )!
-    drawCard(face, in: CGRect(x: 0, y: 0, width: width, height: height), context: context)
+    // Screen previews have no physical ink/toner spread, so disable BWR on bitmap renders.
+    drawCard(
+        face,
+        in: CGRect(x: 0, y: 0, width: width, height: height),
+        template: template,
+        barWidthReductionMillimetres: 0,
+        context: context
+    )
     return context.makeImage()!
 }
 
-public func drawCard(_ face: CardFace, in rect: CGRect, context: CGContext) {
-    let scaleX = rect.width / 85.60
-    let scaleY = rect.height / 53.98
+public func drawCard(
+    _ face: CardFace,
+    in rect: CGRect,
+    template: PrintTemplate = .default,
+    rotation: CardRotation = .degrees0,
+    barWidthReductionMillimetres: Double = defaultBarWidthReductionMillimetres,
+    context: CGContext
+) {
+    guard rect.width > 0, rect.height > 0,
+          template.cardWidthMillimetres > 0, template.cardHeightMillimetres > 0 else { return }
+    context.saveGState()
+    defer { context.restoreGState() }
+
+    if rotation == .degrees180 {
+        context.concatenate(CGAffineTransform(
+            a: -1, b: 0, c: 0, d: -1,
+            tx: 2 * rect.midX,
+            ty: 2 * rect.midY
+        ))
+    }
+
+    let cardWidthMM = template.cardWidthMillimetres
+    let cardHeightMM = template.cardHeightMillimetres
+    let faceMetrics = template.faceMetrics
+    let scaleX = rect.width / cardWidthMM
+    let scaleY = rect.height / cardHeightMM
     func dx(_ mm: Double) -> CGFloat { CGFloat(mm) * scaleX }
     func dy(_ mm: Double) -> CGFloat { CGFloat(mm) * scaleY }
 
     context.saveGState()
     context.clip(to: rect)
+    context.setFillColor(deviceGrayWhite)
+    context.fill(rect)
     let source = CGSize(width: face.image.width, height: face.image.height)
     let fill = max(rect.width / source.width, rect.height / source.height)
     let drawSize = CGSize(width: source.width * fill, height: source.height * fill)
@@ -48,102 +89,261 @@ public func drawCard(_ face: CardFace, in rect: CGRect, context: CGContext) {
     context.draw(face.image, in: CGRect(x: rect.midX - drawSize.width / 2, y: rect.midY - drawSize.height / 2, width: drawSize.width, height: drawSize.height))
     context.restoreGState()
 
-    let bandHeight = dy(18)
+    let bandHeight = dy(faceMetrics.bandHeightMillimetres)
     let bandTop = rect.minY + bandHeight
-    context.setFillColor(CGColor(gray: 1, alpha: 1))
+    context.setFillColor(deviceGrayWhite)
     context.fill(CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: bandHeight))
 
-    let metrics = barcodeMetrics(displayNumber: face.displayNumber)
+    let metrics = barcodeMetrics(displayNumber: face.displayNumber, template: template)
     if !metrics.payload.isEmpty {
-        let barsHeight = dy(12)
-        let barsMaxY = bandTop - dy(1.5)
-        let filterName = metrics.kind == .ean13 ? "CIEAN13BarcodeGenerator" : "CICode128BarcodeGenerator"
-        if let symbol = barcodeSymbol(filterName: filterName, payload: metrics.payload, pixelHeight: max(1, Int(barsHeight.rounded()))) {
-            let barRect: CGRect
-            switch metrics.kind {
-            case .ean13:
-                let leftMM = 85.60 * 11 / Double(symbol.moduleCount + 18)
-                let rightMM = 85.60 * 7 / Double(symbol.moduleCount + 18)
-                barRect = CGRect(
-                    x: rect.minX + dx(leftMM),
-                    y: barsMaxY - barsHeight,
-                    width: rect.width - dx(leftMM) - dx(rightMM),
-                    height: barsHeight
-                )
-            case .code128:
-                let quietMM = 85.60 * 10 / Double(symbol.moduleCount + 20)
-                barRect = CGRect(x: rect.minX + dx(quietMM), y: barsMaxY - barsHeight, width: rect.width - dx(quietMM) * 2, height: barsHeight)
-            }
-            context.saveGState()
-            context.interpolationQuality = .none
-            context.draw(symbol.image, in: barRect)
-            context.restoreGState()
+        let barsHeight = dy(faceMetrics.barcodeHeightMillimetres)
+        let barsMaxY = bandTop - dy(faceMetrics.barcodeTopPaddingMillimetres)
+        let modules: [Bool]?
+        switch metrics.kind {
+        case .ean13:
+            modules = ean13Modules(metrics.payload)
+        case .code128:
+            modules = code128Modules(metrics.payload)
+                ?? barcodeModules(filterName: "CICode128BarcodeGenerator", payload: metrics.payload)
+        }
+        if let modules, !modules.isEmpty,
+           let placement = barcodePlacement(
+               kind: metrics.kind,
+               symbolModuleCount: modules.count,
+               cardWidthMillimetres: cardWidthMM
+           ) {
+            let barRect = CGRect(
+                x: rect.minX + dx(placement.leftQuietMillimetres),
+                y: barsMaxY - barsHeight,
+                width: dx(placement.barsWidthMillimetres),
+                height: barsHeight
+            )
+            let bwr = dx(max(0, barWidthReductionMillimetres))
+            drawBarcodeModules(modules, in: barRect, barWidthReduction: bwr, context: context)
         }
     }
 
-    drawScrim(in: context, rect: CGRect(x: rect.minX, y: bandTop, width: rect.width, height: dy(12)))
-    let baseline = bandTop + dy(4)
-    drawIdentity(face, cardRect: rect, baseline: baseline, scaleX: scaleX, scaleY: scaleY, context: context)
-    drawDisplayNumber(face.displayNumber, in: CGRect(x: rect.minX + dx(4), y: rect.minY, width: rect.width - dx(8), height: dy(4.5)), context: context, scaleY: scaleY)
+    drawScrim(in: context, rect: CGRect(x: rect.minX, y: bandTop, width: rect.width, height: dy(faceMetrics.scrimHeightMillimetres)))
+    let baseline = bandTop + dy(faceMetrics.identityBaselineOffsetMillimetres)
+    drawIdentity(face, cardRect: rect, baseline: baseline, template: template, scaleX: scaleX, scaleY: scaleY, context: context)
+    let numberInset = faceMetrics.horizontalInsetMillimetres
+    drawDisplayNumber(
+        face.displayNumber,
+        in: CGRect(
+            x: rect.minX + dx(numberInset),
+            y: rect.minY,
+            width: rect.width - dx(numberInset * 2),
+            height: dy(faceMetrics.displayNumberBandHeightMillimetres)
+        ),
+        template: template,
+        context: context,
+        scaleY: scaleY
+    )
 }
 
-private func barcodeSymbol(filterName: String, payload: String, pixelHeight: Int) -> (image: CGImage, moduleCount: Int)? {
+private let sharedCIContext = CIContext(options: [.cacheIntermediates: false])
+
+func barcodeModules(filterName: String, payload: String) -> [Bool]? {
     guard let data = payload.data(using: .ascii),
           let filter = CIFilter(name: filterName) else { return nil }
     filter.setValue(data, forKey: "inputMessage")
     filter.setValue(0, forKey: "inputQuietSpace")
-    filter.setValue(Float(pixelHeight), forKey: "inputBarcodeHeight")
+    filter.setValue(Float(1), forKey: "inputBarcodeHeight")
     guard let output = filter.outputImage else { return nil }
-    let moduleCount = Int(output.extent.width.rounded())
-    guard moduleCount > 0, let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
-    return (image, moduleCount)
+    let width = Int(output.extent.width.rounded())
+    guard width > 0 else { return nil }
+    let sampleY = floor(output.extent.midY)
+    var row = [UInt8](repeating: 255, count: width)
+    sharedCIContext.render(
+        output,
+        toBitmap: &row,
+        rowBytes: width,
+        bounds: CGRect(x: output.extent.minX, y: sampleY, width: CGFloat(width), height: 1),
+        format: .L8,
+        colorSpace: CGColorSpaceCreateDeviceGray()
+    )
+    return row.map { $0 < 128 }
 }
 
-private func drawScrim(in context: CGContext, rect: CGRect) {
-    let colors = [CGColor(gray: 0, alpha: 0.55), CGColor(gray: 0, alpha: 0)] as CFArray
-    let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1])!
+private func drawBarcodeModules(
+    _ modules: [Bool],
+    in barRect: CGRect,
+    barWidthReduction: CGFloat,
+    context: CGContext
+) {
+    guard !modules.isEmpty, barRect.width > 0, barRect.height > 0 else { return }
+    let moduleWidth = barRect.width / CGFloat(modules.count)
+    let clampedBWR = min(max(0, barWidthReduction), moduleWidth * 0.08)
+    let edgeInset = clampedBWR / 2
+    var rects: [CGRect] = []
+    var runStart: Int?
+    for index in modules.indices {
+        if modules[index] {
+            if runStart == nil {
+                runStart = index
+            }
+        } else if let start = runStart {
+            let rawWidth = CGFloat(index - start) * moduleWidth
+            rects.append(CGRect(
+                x: barRect.minX + CGFloat(start) * moduleWidth + edgeInset,
+                y: barRect.minY,
+                width: max(0.01, rawWidth - clampedBWR),
+                height: barRect.height
+            ))
+            runStart = nil
+        }
+    }
+    if let start = runStart {
+        let rawWidth = CGFloat(modules.count - start) * moduleWidth
+        rects.append(CGRect(
+            x: barRect.minX + CGFloat(start) * moduleWidth + edgeInset,
+            y: barRect.minY,
+            width: max(0.01, rawWidth - clampedBWR),
+            height: barRect.height
+        ))
+    }
+    guard !rects.isEmpty else { return }
     context.saveGState()
-    context.clip(to: rect)
-    context.drawLinearGradient(gradient, start: CGPoint(x: rect.midX, y: rect.minY), end: CGPoint(x: rect.midX, y: rect.maxY), options: [])
+    context.setShouldAntialias(false)
+    context.setFillColor(deviceGrayBlack)
+    context.fill(rects)
     context.restoreGState()
 }
 
-private func drawIdentity(_ face: CardFace, cardRect: CGRect, baseline: CGFloat, scaleX: CGFloat, scaleY: CGFloat, context: CGContext) {
+func ean13FallbackSymbol(payload: String, pixelHeight: Int) -> (image: CGImage, moduleCount: Int)? {
+    guard let modules = ean13Modules(payload) else { return nil }
+    let width = modules.count
+    let height = max(1, pixelHeight)
+    var row = [UInt8](repeating: 255, count: width)
+    for (index, isBar) in modules.enumerated() where isBar {
+        row[index] = 0
+    }
+    var bytes = [UInt8]()
+    bytes.reserveCapacity(width * height)
+    for _ in 0..<height {
+        bytes.append(contentsOf: row)
+    }
+    guard let provider = CGDataProvider(data: Data(bytes) as CFData),
+          let image = CGImage(
+              width: width,
+              height: height,
+              bitsPerComponent: 8,
+              bitsPerPixel: 8,
+              bytesPerRow: width,
+              space: CGColorSpaceCreateDeviceGray(),
+              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+              provider: provider,
+              decode: nil,
+              shouldInterpolate: false,
+              intent: .defaultIntent
+          ) else { return nil }
+    return (image, width)
+}
+
+private func drawScrim(in context: CGContext, rect: CGRect) {
+    // A print context paints a gradient's transparent black as solid black.
+    // Bake a high-resolution 1px-wide vertical fade strip so the photo stays visible
+    // under the name without banding on high-DPI printers.
+    let height = max(64, Int((rect.height * 4).rounded(.up)))
+    guard let bitmap = CGContext(
+        data: nil,
+        width: 1,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 4,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { return }
+    let colors = [CGColor(gray: 0, alpha: 0.55), CGColor(gray: 0, alpha: 0)] as CFArray
+    guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) else { return }
+    bitmap.drawLinearGradient(
+        gradient,
+        start: CGPoint(x: 0.5, y: 0),
+        end: CGPoint(x: 0.5, y: CGFloat(height)),
+        options: []
+    )
+    guard let image = bitmap.makeImage() else { return }
+    context.saveGState()
+    context.interpolationQuality = .high
+    context.draw(image, in: rect)
+    context.restoreGState()
+}
+
+private func drawIdentity(
+    _ face: CardFace,
+    cardRect: CGRect,
+    baseline: CGFloat,
+    template: PrintTemplate,
+    scaleX: CGFloat,
+    scaleY: CGFloat,
+    context: CGContext
+) {
+    let faceMetrics = template.faceMetrics
+    let cardWidthMM = template.cardWidthMillimetres
+    let insetMM = faceMetrics.horizontalInsetMillimetres
+    let gapMM = faceMetrics.identityGapMillimetres
+    let nameCapMM = faceMetrics.memberNameCapHeightMillimetres
+    let expiryCapMM = faceMetrics.expiryCapHeightMillimetres
     let expiryWidthMM: Double
     if let expiry = face.expiryDisplay {
-        expiryWidthMM = textWidth(expiry, capHeightMM: 2.6, weight: .regular, scaleY: scaleY)
+        expiryWidthMM = textWidth(expiry, capHeightMM: expiryCapMM, weight: .regular, scaleY: scaleY)
     } else {
         expiryWidthMM = 0
     }
-    let limit = face.expiryDisplay == nil ? 85.60 - 8 : 85.60 - 4 - 4 - expiryWidthMM - 8
-    let name = fittedMemberName(face.memberName, width: { textWidth($0, capHeightMM: 3.2, weight: .semibold, scaleY: scaleY) }, limit: limit)
-    drawLine(name, x: cardRect.minX + 4 * scaleX, baseline: baseline, capHeightMM: 3.2, weight: .semibold, color: CGColor(gray: 1, alpha: 1), scaleY: scaleY, context: context)
+    let limit = face.expiryDisplay == nil
+        ? cardWidthMM - insetMM * 2
+        : cardWidthMM - insetMM * 2 - expiryWidthMM - gapMM
+    let name = fittedMemberName(face.memberName, width: { textWidth($0, capHeightMM: nameCapMM, weight: .semibold, scaleY: scaleY) }, limit: max(0, limit))
+    drawLine(name, x: cardRect.minX + CGFloat(insetMM) * scaleX, baseline: baseline, capHeightMM: nameCapMM, weight: .semibold, color: deviceGrayWhite, scaleY: scaleY, context: context)
     if let expiry = face.expiryDisplay {
-        let width = textWidth(expiry, capHeightMM: 2.6, weight: .regular, scaleY: scaleY) * Double(scaleX)
-        drawLine(expiry, x: cardRect.maxX - 4 * scaleX - CGFloat(width), baseline: baseline, capHeightMM: 2.6, weight: .regular, color: CGColor(gray: 1, alpha: 1), scaleY: scaleY, context: context)
+        let width = textWidth(expiry, capHeightMM: expiryCapMM, weight: .regular, scaleY: scaleY) * Double(scaleY)
+        drawLine(expiry, x: cardRect.maxX - CGFloat(insetMM) * scaleX - CGFloat(width), baseline: baseline, capHeightMM: expiryCapMM, weight: .regular, color: deviceGrayWhite, scaleY: scaleY, context: context)
     }
 }
 
-private func drawDisplayNumber(_ number: String, in rect: CGRect, context: CGContext, scaleY: CGFloat) {
-    var cap = 2.4
+private func drawDisplayNumber(
+    _ number: String,
+    in rect: CGRect,
+    template: PrintTemplate,
+    context: CGContext,
+    scaleY: CGFloat
+) {
+    let faceMetrics = template.faceMetrics
+    var cap = faceMetrics.displayNumberCapHeightMillimetres
+    let maxWidthMM = max(1, template.cardWidthMillimetres - faceMetrics.horizontalInsetMillimetres * 2)
     var width = textWidth(number, capHeightMM: cap, weight: .regular, monospaced: true, scaleY: scaleY)
-    if width > 77.60 && width > 0 {
-        cap *= 77.60 / width
-        width = 77.60
+    if width > maxWidthMM && width > 0 {
+        cap *= maxWidthMM / width
+        width = maxWidthMM
     }
     let pixelWidth = CGFloat(width) * scaleY
-    drawLine(number, x: rect.midX - pixelWidth / 2, baseline: rect.midY - CGFloat(cap) * scaleY / 2, capHeightMM: cap, weight: .regular, color: CGColor(gray: 0, alpha: 1), monospaced: true, scaleY: scaleY, context: context)
+    drawLine(number, x: rect.midX - pixelWidth / 2, baseline: rect.midY - CGFloat(cap) * scaleY / 2, capHeightMM: cap, weight: .regular, color: deviceGrayBlack, monospaced: true, scaleY: scaleY, context: context)
 }
 
 private enum TextWeight { case regular, semibold }
 
 private func font(capHeightMM: Double, weight: TextWeight, monospaced: Bool, scaleY: CGFloat) -> CTFont {
-    let size = CGFloat(capHeightMM) * scaleY / 0.7
-    let name: CFString
-    if monospaced { name = "Menlo" as CFString }
-    else if weight == .semibold { name = "Helvetica-Bold" as CFString }
-    else { name = "Helvetica" as CFString }
-    return CTFontCreateWithName(name, size, nil)
+    let targetCapHeight = CGFloat(capHeightMM) * scaleY
+    let probeSize: CGFloat = 100
+    let probe: CTFont
+    if monospaced {
+        probe = CTFontCreateWithName("Menlo" as CFString, probeSize, nil)
+    } else if let system = CTFontCreateUIFontForLanguage(.system, probeSize, nil) {
+        if weight == .semibold {
+            let traits: [CFString: Any] = [kCTFontWeightTrait: 0.3]
+            let attributes: [CFString: Any] = [kCTFontTraitsAttribute: traits as CFDictionary]
+            let descriptor = CTFontDescriptorCreateCopyWithAttributes(CTFontCopyFontDescriptor(system), attributes as CFDictionary)
+            probe = CTFontCreateWithFontDescriptor(descriptor, probeSize, nil)
+        } else {
+            probe = system
+        }
+    } else {
+        let name = (weight == .semibold ? "Helvetica-Bold" : "Helvetica") as CFString
+        probe = CTFontCreateWithName(name, probeSize, nil)
+    }
+    let measuredCap = CTFontGetCapHeight(probe)
+    let ratio = measuredCap > 0 ? measuredCap / probeSize : 0.7
+    return CTFontCreateCopyWithAttributes(probe, targetCapHeight / ratio, nil, nil)
 }
 
 private func textWidth(_ string: String, capHeightMM: Double, weight: TextWeight, monospaced: Bool = false, scaleY: CGFloat) -> Double {
@@ -160,6 +360,7 @@ private func drawLine(_ string: String, x: CGFloat, baseline: CGFloat, capHeight
         NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String): color
     ]
     let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: attributes))
+    context.textMatrix = .identity
     context.textPosition = CGPoint(x: x, y: baseline)
     CTLineDraw(line, context)
 }

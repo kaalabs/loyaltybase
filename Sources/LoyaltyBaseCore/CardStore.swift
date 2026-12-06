@@ -1,4 +1,5 @@
 import Foundation
+import ImageIO
 import SwiftData
 
 public struct StoredCard: Equatable, Sendable {
@@ -111,6 +112,12 @@ public final class CardStore {
             at: directory.appending(path: "tmp", directoryHint: .isDirectory),
             withIntermediateDirectories: true
         )
+        let tmpDir = directory.appending(path: "tmp", directoryHint: .isDirectory)
+        if let stale = try? fileManager.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+            for item in stale {
+                try? fileManager.removeItem(at: item)
+            }
+        }
         let container = try ModelContainer(
             for: CardEntity.self,
             configurations: ModelConfiguration(
@@ -125,6 +132,106 @@ public final class CardStore {
 
     public func allCards() throws -> [StoredCard] {
         try context.fetch(FetchDescriptor<CardEntity>()).map(storedCard).sorted(by: sortBefore)
+    }
+
+    public func writeTempImage(_ image: PreparedImage) throws -> URL {
+        let filename = "\(UUID().uuidString).\(image.fileExtension)"
+        let url = tempDirectory.appending(path: filename)
+        try image.data.write(to: url, options: .atomic)
+        return url
+    }
+
+    public func removeTempImage(at url: URL) {
+        guard url.standardizedFileURL.deletingLastPathComponent() == tempDirectory.standardizedFileURL else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    public func save(draft: CardDraft, tempImageURL: URL, replacing id: UUID?) throws -> UUID {
+        if let message = validate(draft: draft, hasImage: true).message {
+            throw CardStoreError.invalidDraft(message)
+        }
+        let text = trimmed(draft)
+        let ext = tempImageURL.pathExtension.isEmpty ? "png" : tempImageURL.pathExtension
+        if let id {
+            guard let entity = try entity(id: id) else {
+                throw CardStoreError.missingCard
+            }
+            let filename = "\(UUID().uuidString).\(ext)"
+            let destination = imageURL(filename: filename)
+            try FileManager.default.moveItem(at: tempImageURL, to: destination)
+            let previous = entity.imageFilename
+            entity.programName = text.programName
+            entity.memberName = text.memberName
+            entity.cardNumber = text.cardNumber
+            entity.expiryMonth = draft.expiryMonth
+            entity.expiryYear = draft.expiryYear
+            entity.note = text.note
+            entity.imageFilename = filename
+            entity.updatedAt = Date()
+            do {
+                try context.save()
+            } catch {
+                context.rollback()
+                try? FileManager.default.moveItem(at: destination, to: tempImageURL)
+                throw error
+            }
+            if previous != filename {
+                removeImage(filename: previous)
+            }
+            return id
+        }
+
+        let cardID = UUID()
+        let filename = "\(cardID.uuidString).\(ext)"
+        let destination = imageURL(filename: filename)
+        try FileManager.default.moveItem(at: tempImageURL, to: destination)
+        let now = Date()
+        let entity = CardEntity(
+            id: cardID,
+            programName: text.programName,
+            memberName: text.memberName,
+            cardNumber: text.cardNumber,
+            expiryMonth: draft.expiryMonth,
+            expiryYear: draft.expiryYear,
+            note: text.note,
+            imageFilename: filename,
+            createdAt: now,
+            updatedAt: now
+        )
+        context.insert(entity)
+        do {
+            try context.save()
+        } catch {
+            context.rollback()
+            try? FileManager.default.moveItem(at: destination, to: tempImageURL)
+            throw error
+        }
+        return cardID
+    }
+
+    public func save(draft: CardDraft, keepingExistingImageFor id: UUID) throws -> UUID {
+        guard let entity = try entity(id: id) else {
+            throw CardStoreError.missingCard
+        }
+        let hasReadableImage = imageIsReadable(filename: entity.imageFilename)
+        if let message = validate(draft: draft, hasImage: hasReadableImage).message {
+            throw CardStoreError.invalidDraft(message)
+        }
+        let text = trimmed(draft)
+        entity.programName = text.programName
+        entity.memberName = text.memberName
+        entity.cardNumber = text.cardNumber
+        entity.expiryMonth = draft.expiryMonth
+        entity.expiryYear = draft.expiryYear
+        entity.note = text.note
+        entity.updatedAt = Date()
+        do {
+            try context.save()
+        } catch {
+            context.rollback()
+            throw error
+        }
+        return id
     }
 
     public func save(draft: CardDraft, image: PreparedImage, replacing id: UUID?) throws -> UUID {
@@ -207,11 +314,21 @@ public final class CardStore {
         directory.appending(path: "images", directoryHint: .isDirectory).appending(path: filename)
     }
 
+    public var tempDirectory: URL {
+        directory.appending(path: "tmp", directoryHint: .isDirectory)
+    }
+
     public func imageIsReadable(filename: String) -> Bool {
         let url = imageURL(filename: filename)
-        guard FileManager.default.fileExists(atPath: url.path) else { return false }
-        guard let data = try? Data(contentsOf: url) else { return false }
-        return prepareImage(data) != nil
+        guard FileManager.default.fileExists(atPath: url.path),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetCount(source) > 0,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue else {
+            return false
+        }
+        return width > 0 && height > 0
     }
 
     private var context: ModelContext {

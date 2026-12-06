@@ -1,10 +1,108 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+bump_mode="build"
+explicit_version=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --bump)
+            if [ $# -lt 2 ]; then
+                echo "Error: --bump requires an argument (build|patch|minor|major)." >&2
+                exit 1
+            fi
+            bump_mode="$2"
+            shift 2
+            ;;
+        --version)
+            if [ $# -lt 2 ]; then
+                echo "Error: --version requires an argument (X.Y or X.Y.Z)." >&2
+                exit 1
+            fi
+            bump_mode="set"
+            explicit_version="$2"
+            shift 2
+            ;;
+        --no-bump)
+            bump_mode="none"
+            shift
+            ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: scripts/package-app.sh [options]
+
+Options:
+  --bump <build|patch|minor|major>  Version bump to apply before packaging (default: build)
+  --version <X.Y[.Z]>               Set explicit marketing version and increment build
+  --no-bump                         Package without changing scripts/Info.plist
+EOF
+            exit 0
+            ;;
+        *)
+            echo "Error: unknown option '$1'." >&2
+            exit 1
+            ;;
+    esac
+done
+
+# SwiftData @Model requires the SwiftDataMacros plugin shipped with Xcode.
+# If DEVELOPER_DIR is unset and the active developer dir lacks it, locate Xcode automatically.
+if [ -z "${DEVELOPER_DIR:-}" ]; then
+    active_dev_dir="$(xcode-select -p 2>/dev/null || true)"
+    if [ ! -e "$active_dev_dir/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/libSwiftDataMacros.dylib" ] && \
+       [ ! -e "$active_dev_dir/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftDataMacros.dylib" ]; then
+        for candidate in /Applications/Xcode.app/Contents/Developer /Applications/Xcode-beta.app/Contents/Developer; do
+            if [ -d "$candidate" ]; then
+                export DEVELOPER_DIR="$candidate"
+                break
+            fi
+        done
+    fi
+fi
+
 swift build -c release
+
+case "$bump_mode" in
+    none)
+        ;;
+    set)
+        ./scripts/bump-version.sh set "$explicit_version"
+        ;;
+    build|patch|minor|major)
+        ./scripts/bump-version.sh "$bump_mode"
+        ;;
+    *)
+        echo "Error: invalid --bump mode '$bump_mode' (expected build|patch|minor|major)." >&2
+        exit 1
+        ;;
+esac
+
 rm -rf LoyaltyBase.app
 mkdir -p LoyaltyBase.app/Contents/MacOS
 cp .build/release/LoyaltyBase LoyaltyBase.app/Contents/MacOS/LoyaltyBase
 chmod +x LoyaltyBase.app/Contents/MacOS/LoyaltyBase
 cp scripts/Info.plist LoyaltyBase.app/Contents/Info.plist
-codesign --force --sign - LoyaltyBase.app
+
+tmp_dir=$(mktemp -d)
+trap 'rm -rf "$tmp_dir"' EXIT
+iconset="$tmp_dir/AppIcon.iconset"
+mkdir -p "$iconset"
+src=scripts/AppIcon.png
+sips -z 16 16 "$src" --out "$iconset/icon_16x16.png" >/dev/null
+sips -z 32 32 "$src" --out "$iconset/icon_16x16@2x.png" >/dev/null
+sips -z 32 32 "$src" --out "$iconset/icon_32x32.png" >/dev/null
+sips -z 64 64 "$src" --out "$iconset/icon_32x32@2x.png" >/dev/null
+sips -z 128 128 "$src" --out "$iconset/icon_128x128.png" >/dev/null
+sips -z 256 256 "$src" --out "$iconset/icon_128x128@2x.png" >/dev/null
+sips -z 256 256 "$src" --out "$iconset/icon_256x256.png" >/dev/null
+sips -z 512 512 "$src" --out "$iconset/icon_256x256@2x.png" >/dev/null
+sips -z 512 512 "$src" --out "$iconset/icon_512x512.png" >/dev/null
+sips -z 1024 1024 "$src" --out "$iconset/icon_512x512@2x.png" >/dev/null
+mkdir -p LoyaltyBase.app/Contents/Resources
+iconutil -c icns "$iconset" -o LoyaltyBase.app/Contents/Resources/LoyaltyBase.icns
+
+# Set CODESIGN_IDENTITY (e.g. "Apple Development: ...") to keep a stable Keychain ACL across rebuilds.
+codesign --force --sign "${CODESIGN_IDENTITY:--}" LoyaltyBase.app
+
+echo "Packaged LoyaltyBase.app $(./scripts/bump-version.sh show)"

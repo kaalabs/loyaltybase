@@ -4,11 +4,24 @@ public struct DownloadSlot: Equatable, Sendable {
     public var result: ImageSearchResult
     public var prepared: PreparedImage?
     public var failed: Bool
+    public var aiScore: Int?
+    public var aiReason: String?
+    public var isAIPick: Bool
 
-    public init(result: ImageSearchResult, prepared: PreparedImage?, failed: Bool) {
+    public init(
+        result: ImageSearchResult,
+        prepared: PreparedImage?,
+        failed: Bool,
+        aiScore: Int? = nil,
+        aiReason: String? = nil,
+        isAIPick: Bool = false
+    ) {
         self.result = result
         self.prepared = prepared
         self.failed = failed
+        self.aiScore = aiScore
+        self.aiReason = aiReason
+        self.isAIPick = isAIPick
     }
 }
 
@@ -42,6 +55,7 @@ public struct EditorModel: Equatable, Sendable {
         if draft.programName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return nil
         }
+        searchMessage = nil
         return makeImageSearchRequest(programName: draft.programName, token: trimmedToken)
     }
 
@@ -72,6 +86,69 @@ public struct EditorModel: Equatable, Sendable {
             return
         }
         chosen = prepared
+    }
+
+    /// Reorders slots by OpenCode Zen's visual ranking over the downloaded slots, marks the best
+    /// graphic as the AI pick, auto-selects it as `chosen`, and returns the selected slot's URL.
+    @discardableResult
+    public mutating func applyAIRanking(_ ranking: [ZenRankedCandidate], downloadedIndices: [Int]) -> URL? {
+        var scoreBySlotIndex: [Int: (score: Int, reason: String)] = [:]
+        var rankOrder: [Int] = []
+        for entry in ranking {
+            guard downloadedIndices.indices.contains(entry.index) else { continue }
+            let slotIndex = downloadedIndices[entry.index]
+            guard slots.indices.contains(slotIndex), slots[slotIndex].prepared != nil else { continue }
+            if scoreBySlotIndex[slotIndex] == nil {
+                scoreBySlotIndex[slotIndex] = (entry.score, entry.reason)
+                rankOrder.append(slotIndex)
+            }
+        }
+        guard !rankOrder.isEmpty else { return nil }
+
+        let rankedSet = Set(rankOrder)
+        let unrankedReady = slots.indices.filter { !rankedSet.contains($0) && slots[$0].prepared != nil }
+        let failedOrPending = slots.indices.filter { !rankedSet.contains($0) && slots[$0].prepared == nil }
+        let orderedIndices = rankOrder + unrankedReady + failedOrPending
+
+        let topSlotIndex = rankOrder[0]
+        var reordered: [DownloadSlot] = []
+        reordered.reserveCapacity(slots.count)
+        for index in orderedIndices {
+            var slot = slots[index]
+            if let meta = scoreBySlotIndex[index] {
+                slot.aiScore = meta.score
+                slot.aiReason = meta.reason
+                slot.isAIPick = (index == topSlotIndex)
+            } else {
+                slot.aiScore = nil
+                slot.aiReason = nil
+                slot.isAIPick = false
+            }
+            reordered.append(slot)
+        }
+        slots = reordered
+
+        if let best = slots.first, let bestPrepared = best.prepared {
+            chosen = bestPrepared
+            return best.result.imageURL
+        }
+        return nil
+    }
+
+    public mutating func applyExtractedFields(_ extracted: ExtractedCardFields) {
+        if let programName = extracted.programName {
+            draft.programName = programName
+        }
+        if let memberName = extracted.memberName {
+            draft.memberName = memberName
+        }
+        if let cardNumber = extracted.cardNumber {
+            draft.cardNumber = cardNumber
+        }
+        if let month = extracted.expiryMonth, let year = extracted.expiryYear {
+            draft.expiryMonth = month
+            draft.expiryYear = year
+        }
     }
 
     private var validation: CardValidation {

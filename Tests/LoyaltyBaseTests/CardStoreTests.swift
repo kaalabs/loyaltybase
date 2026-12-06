@@ -1,15 +1,44 @@
+import CoreGraphics
+import ImageIO
 import XCTest
 @testable import LoyaltyBaseCore
 
 @MainActor
 final class CardStoreTests: XCTestCase {
-    private func temporaryStore() throws -> CardStore {
+    private func temporaryStore() throws -> (store: CardStore, directory: URL) {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-        return try CardStore(directory: directory)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        return (try CardStore(directory: directory), directory)
     }
 
-    private func image() -> PreparedImage {
-        PreparedImage(data: Data([0x89, 0x50, 0x4E, 0x47]), fileExtension: "png")
+    private func pngImage(red: UInt8 = 10, green: UInt8 = 20, blue: UInt8 = 30) -> PreparedImage {
+        PreparedImage(data: encodedImage(type: "public.png", red: red, green: green, blue: blue), fileExtension: "png")
+    }
+
+    private func jpegImage(red: UInt8 = 200, green: UInt8 = 100, blue: UInt8 = 50) -> PreparedImage {
+        PreparedImage(data: encodedImage(type: "public.jpeg", red: red, green: green, blue: blue), fileExtension: "jpg")
+    }
+
+    private func encodedImage(type: String, red: UInt8, green: UInt8, blue: UInt8) -> Data {
+        let context = CGContext(
+            data: nil,
+            width: 4,
+            height: 4,
+            bitsPerComponent: 8,
+            bytesPerRow: 16,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        context.setFillColor(CGColor(red: CGFloat(red) / 255, green: CGFloat(green) / 255, blue: CGFloat(blue) / 255, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        let cg = context.makeImage()!
+        let data = NSMutableData()
+        let destination = CGImageDestinationCreateWithData(data, type as CFString, 1, nil)!
+        CGImageDestinationAddImage(destination, cg, nil)
+        CGImageDestinationFinalize(destination)
+        return data as Data
     }
 
     private func draft(_ program: String, _ member: String, number: String = "1234") -> CardDraft {
@@ -17,10 +46,10 @@ final class CardStoreTests: XCTestCase {
     }
 
     func testSortAndPayload() throws {
-        let store = try temporaryStore()
-        _ = try store.save(draft: draft("Harbor", "Mia"), image: image(), replacing: nil)
-        _ = try store.save(draft: draft("Harbor", "Alex"), image: image(), replacing: nil)
-        _ = try store.save(draft: draft("Northwind", "Zoe", number: "12 34"), image: image(), replacing: nil)
+        let (store, _) = try temporaryStore()
+        _ = try store.save(draft: draft("Harbor", "Mia"), image: pngImage(), replacing: nil)
+        _ = try store.save(draft: draft("Harbor", "Alex"), image: pngImage(), replacing: nil)
+        _ = try store.save(draft: draft("Northwind", "Zoe", number: "12 34"), image: pngImage(), replacing: nil)
         let cards = try store.allCards()
         XCTAssertEqual(cards.map(\.programName), ["Harbor", "Harbor", "Northwind"])
         XCTAssertEqual(cards.map(\.memberName), ["Alex", "Mia", "Zoe"])
@@ -31,10 +60,10 @@ final class CardStoreTests: XCTestCase {
     }
 
     func testReplaceDeletesTheOldFileOnlyAfterSave() throws {
-        let store = try temporaryStore()
-        let id = try store.save(draft: draft("Harbor", "Alex"), image: image(), replacing: nil)
+        let (store, _) = try temporaryStore()
+        let id = try store.save(draft: draft("Harbor", "Alex"), image: pngImage(), replacing: nil)
         let original = try store.allCards()[0].imageFilename
-        let replacement = PreparedImage(data: Data([1, 2, 3, 4]), fileExtension: "jpg")
+        let replacement = jpegImage()
         _ = try store.save(draft: draft("Harbor", "Alex", number: "999"), image: replacement, replacing: id)
         let cards = try store.allCards()
         XCTAssertEqual(cards.count, 1)
@@ -42,12 +71,60 @@ final class CardStoreTests: XCTestCase {
         XCTAssertEqual(cards[0].cardNumber, "999")
         XCTAssertNotEqual(cards[0].imageFilename, original)
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.imageURL(filename: original).path))
-        XCTAssertTrue(store.imageIsReadable(filename: cards[0].imageFilename) || FileManager.default.fileExists(atPath: store.imageURL(filename: cards[0].imageFilename).path))
+        XCTAssertTrue(store.imageIsReadable(filename: cards[0].imageFilename))
+    }
+
+    func testTempImageMovesIntoImagesOnSaveAndRemovesOnCancel() throws {
+        let (store, _) = try temporaryStore()
+        let cancelled = try store.writeTempImage(pngImage())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cancelled.path))
+        store.removeTempImage(at: cancelled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cancelled.path))
+
+        let savedTemp = try store.writeTempImage(jpegImage())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedTemp.path))
+        let id = try store.save(draft: draft("Harbor", "Alex"), tempImageURL: savedTemp, replacing: nil)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: savedTemp.path))
+        let cards = try store.allCards()
+        XCTAssertEqual(cards.count, 1)
+        XCTAssertEqual(cards[0].id, id)
+        XCTAssertTrue(store.imageIsReadable(filename: cards[0].imageFilename))
+        XCTAssertTrue(cards[0].imageFilename.hasSuffix(".jpg"))
+    }
+
+    func testEditKeepingExistingImageDoesNotRewriteImageFile() throws {
+        let (store, _) = try temporaryStore()
+        let id = try store.save(draft: draft("Harbor", "Alex"), image: pngImage(), replacing: nil)
+        let originalFilename = try store.allCards()[0].imageFilename
+        let originalURL = store.imageURL(filename: originalFilename)
+        let originalInode = try FileManager.default.attributesOfItem(atPath: originalURL.path)[.systemFileNumber] as? NSNumber
+
+        _ = try store.save(draft: draft("Harbor", "Alex", number: "5678"), keepingExistingImageFor: id)
+        let updated = try store.allCards()[0]
+        XCTAssertEqual(updated.cardNumber, "5678")
+        XCTAssertEqual(updated.imageFilename, originalFilename)
+        let updatedInode = try FileManager.default.attributesOfItem(atPath: originalURL.path)[.systemFileNumber] as? NSNumber
+        XCTAssertEqual(updatedInode, originalInode)
+    }
+
+    func testInitSweepsStaleFilesFromTempDirectory() throws {
+        let (store, directory) = try temporaryStore()
+        let stale = try store.writeTempImage(pngImage())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stale.path))
+        _ = try CardStore(directory: directory)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+    }
+
+    func testImageIsReadableRejectsCorruptFile() throws {
+        let (store, _) = try temporaryStore()
+        let badFilename = "corrupt.jpg"
+        try Data([1, 2, 3, 4]).write(to: store.imageURL(filename: badFilename))
+        XCTAssertFalse(store.imageIsReadable(filename: badFilename))
     }
 
     func testDeleteRemovesTheRecordEvenIfNoted() throws {
-        let store = try temporaryStore()
-        let id = try store.save(draft: draft("Harbor", "Alex"), image: image(), replacing: nil)
+        let (store, _) = try temporaryStore()
+        let id = try store.save(draft: draft("Harbor", "Alex"), image: pngImage(), replacing: nil)
         let filename = try store.allCards()[0].imageFilename
         try store.delete(ids: [id])
         XCTAssertTrue(try store.allCards().isEmpty)
@@ -55,8 +132,8 @@ final class CardStoreTests: XCTestCase {
     }
 
     func testInvalidDraftDoesNotWrite() throws {
-        let store = try temporaryStore()
-        XCTAssertThrowsError(try store.save(draft: draft(" ", "Alex"), image: image(), replacing: nil))
+        let (store, _) = try temporaryStore()
+        XCTAssertThrowsError(try store.save(draft: draft(" ", "Alex"), image: pngImage(), replacing: nil))
         XCTAssertTrue(try store.allCards().isEmpty)
     }
 }

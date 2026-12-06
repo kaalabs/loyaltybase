@@ -10,7 +10,7 @@ final class PrintEligibilityTests: XCTestCase {
 
     func testMissingImageAndLongNumber() {
         let missing = PrintCandidate(programName: "Harbor", memberName: "Mia", imageAvailable: false, displayNumber: "1234")
-        let long = PrintCandidate(programName: "Harbor", memberName: "Alex", imageAvailable: true, displayNumber: String(repeating: "9", count: 27))
+        let long = PrintCandidate(programName: "Harbor", memberName: "Alex", imageAvailable: true, displayNumber: String(repeating: "A", count: 27))
         XCTAssertFalse(isPrintEligible([missing]))
         XCTAssertFalse(isPrintEligible([long]))
         XCTAssertEqual(printBlocks([missing, long]), [
@@ -28,7 +28,7 @@ final class PrintEligibilityTests: XCTestCase {
     }
 
     func testBothFailuresOnOneCard() {
-        let card = PrintCandidate(programName: "P", memberName: "M", imageAvailable: false, displayNumber: String(repeating: "9", count: 27))
+        let card = PrintCandidate(programName: "P", memberName: "M", imageAvailable: false, displayNumber: String(repeating: "A", count: 27))
         XCTAssertEqual(printBlocks([card]), [PrintBlock(programName: "P", memberName: "M", imageMissing: true, barcodeTooLong: true)])
     }
 
@@ -41,5 +41,54 @@ final class PrintEligibilityTests: XCTestCase {
         let card = PrintCandidate(programName: "Albert Heijn", memberName: "Alex", imageAvailable: true, displayNumber: "2621100000004")
         XCTAssertTrue(isPrintEligible([card]))
         XCTAssertEqual(printBlocks([card]), [])
+    }
+
+    func testEligibilityAndCompatibleTemplatesVaryByTemplateWidth() {
+        let twentyAlpha = PrintCandidate(
+            programName: "Club",
+            memberName: "Alex",
+            imageAvailable: true,
+            displayNumber: String(repeating: "A", count: 20)
+        )
+        XCTAssertFalse(isPrintEligible([twentyAlpha], template: .pocketPage))
+        XCTAssertTrue(isPrintEligible([twentyAlpha], template: .compact))
+        XCTAssertTrue(isPrintEligible([twentyAlpha], template: .standardID1))
+        XCTAssertEqual(compatibleTemplates(for: [twentyAlpha]), [.compact, .standardID1])
+        XCTAssertTrue(isPrintActionAvailable([twentyAlpha]))
+
+        let twentyFourDigits = PrintCandidate(
+            programName: "Numeric Club",
+            memberName: "Alex",
+            imageAvailable: true,
+            displayNumber: String(repeating: "5", count: 24)
+        )
+        XCTAssertEqual(compatibleTemplates(for: [twentyFourDigits]), PrintTemplate.builtIn)
+
+        let twentySixAlpha = PrintCandidate(
+            programName: "Club",
+            memberName: "Alex",
+            imageAvailable: true,
+            displayNumber: String(repeating: "A", count: 26)
+        )
+        XCTAssertEqual(compatibleTemplates(for: [twentySixAlpha]), [.standardID1])
+        XCTAssertTrue(isPrintActionAvailable([twentySixAlpha]))
+
+        let twentySevenAlpha = PrintCandidate(
+            programName: "Club",
+            memberName: "Alex",
+            imageAvailable: true,
+            displayNumber: String(repeating: "A", count: 27)
+        )
+        XCTAssertEqual(compatibleTemplates(for: [twentySevenAlpha]), [])
+        XCTAssertFalse(isPrintActionAvailable([twentySevenAlpha]))
+
+        let missingImage = PrintCandidate(
+            programName: "Club",
+            memberName: "Alex",
+            imageAvailable: false,
+            displayNumber: "1234"
+        )
+        XCTAssertEqual(compatibleTemplates(for: [missingImage]), [])
+        XCTAssertFalse(isPrintActionAvailable([missingImage]))
     }
 }

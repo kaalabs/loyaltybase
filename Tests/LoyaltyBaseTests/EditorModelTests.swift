@@ -16,6 +16,14 @@ final class EditorModelTests: XCTestCase {
         XCTAssertEqual(model.slots.count, 1)
     }
 
+    func testBeginSearchClearsPreviousSearchMessage() {
+        var model = model()
+        model.searchMessage = Copy.tokenMissing
+        let request = model.beginSearch(token: "valid-token")
+        XCTAssertNotNil(request)
+        XCTAssertNil(model.searchMessage)
+    }
+
     func testFailureKeepsTheGridAndSuccessReplacesIt() {
         var model = model()
         let first = ImageSearchResult(title: "One", imageURL: URL(string: "https://example.com/one.jpg")!)
@@ -51,5 +59,39 @@ final class EditorModelTests: XCTestCase {
         XCTAssertTrue(model.slots[0].failed)
         model.choose(url: url)
         XCTAssertNil(model.chosen)
+    }
+
+    func testApplyAIRankingReordersMarksBestAndAutoSelects() {
+        var model = model()
+        let u0 = URL(string: "https://example.com/0.jpg")!
+        let u1 = URL(string: "https://example.com/1.jpg")!
+        let u2 = URL(string: "https://example.com/2.jpg")!
+        model.apply(.success(results: [
+            ImageSearchResult(title: "Low", imageURL: u0),
+            ImageSearchResult(title: "Broken", imageURL: u1),
+            ImageSearchResult(title: "Best", imageURL: u2),
+        ], message: nil))
+
+        let img0 = PreparedImage(data: Data([1, 2]), fileExtension: "jpg")
+        let img2 = PreparedImage(data: Data([3, 4]), fileExtension: "png")
+        model.noteDownload(url: u0, prepared: img0)
+        model.noteDownload(url: u1, prepared: nil)
+        model.noteDownload(url: u2, prepared: img2)
+
+        // downloadedIndices maps candidate 0 -> slot 0, candidate 1 -> slot 2
+        let picked = model.applyAIRanking([
+            ZenRankedCandidate(index: 1, score: 94, reason: "Official flat card art"),
+            ZenRankedCandidate(index: 0, score: 40, reason: "Cluttered photo"),
+        ], downloadedIndices: [0, 2])
+
+        XCTAssertEqual(picked, u2)
+        XCTAssertEqual(model.chosen, img2)
+        XCTAssertEqual(model.slots.map(\.result.imageURL), [u2, u0, u1])
+        XCTAssertTrue(model.slots[0].isAIPick)
+        XCTAssertEqual(model.slots[0].aiScore, 94)
+        XCTAssertEqual(model.slots[0].aiReason, "Official flat card art")
+        XCTAssertFalse(model.slots[1].isAIPick)
+        XCTAssertEqual(model.slots[1].aiScore, 40)
+        XCTAssertTrue(model.slots[2].failed)
     }
 }

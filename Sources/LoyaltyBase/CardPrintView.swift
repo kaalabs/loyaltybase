@@ -1,11 +1,52 @@
 import AppKit
 import LoyaltyBaseCore
 
+enum PrintConfirmBlock {
+    case paperTooSmall(PrintTemplate)
+    case paperTooSmallForBooklet(PrintTemplate)
+    case barcodesTooDense(PrintTemplate, [PrintBlock])
+}
+
+final class CardPrintPanel: NSPrintPanel {
+    private let candidates: [PrintCandidate]
+    private(set) var confirmBlock: PrintConfirmBlock?
+
+    init(candidates: [PrintCandidate]) {
+        self.candidates = candidates
+        super.init()
+        options.insert([.showsPreview, .showsPaperSize, .showsOrientation])
+        options.remove(.showsScaling)
+    }
+
+    override func runModal(with printInfo: NSPrintInfo) -> Int {
+        confirmBlock = nil
+        let result = super.runModal(with: printInfo)
+        guard result == NSApplication.ModalResponse.OK.rawValue else {
+            return result
+        }
+        let template = printInfo.printTemplate
+        let booklet = printInfo.isBookletEnabled
+        let sheet = printInfo.printSheetMillimetres
+        if case .paperTooSmall = layoutCards(count: candidates.count, sheet: sheet, template: template, booklet: booklet) {
+            confirmBlock = booklet ? .paperTooSmallForBooklet(template) : .paperTooSmall(template)
+            return NSApplication.ModalResponse.cancel.rawValue
+        }
+        let denseBlocks = printBlocks(candidates, template: template).filter(\.barcodeTooLong)
+        if !denseBlocks.isEmpty {
+            confirmBlock = .barcodesTooDense(template, denseBlocks)
+            return NSApplication.ModalResponse.cancel.rawValue
+        }
+        PrintTemplatePreferences.selectedTemplate = template
+        return result
+    }
+}
+
 final class CardPrintView: NSView {
     private let faces: [CardFace]
     private let configuredPrintInfo: NSPrintInfo
     private var pages: [PrintPage] = []
     private(set) var paperTooSmall = false
+    var onPageLayoutChange: (() -> Void)?
 
     init(faces: [CardFace], printInfo: NSPrintInfo) {
         self.faces = faces
@@ -38,12 +79,10 @@ final class CardPrintView: NSView {
         info.verticalPagination = .clip
         let paper = info.paperSize
         setFrameSize(paper)
-        let imageable = info.imageablePageBounds
-        let page = PageMillimetres(
-            width: millimetres(fromPoints: imageable.width),
-            height: millimetres(fromPoints: imageable.height)
-        )
-        switch layoutCards(count: faces.count, page: page) {
+        let sheet = info.printSheetMillimetres
+        let template = info.printTemplate
+        let booklet = info.isBookletEnabled
+        switch layoutCards(count: faces.count, sheet: sheet, template: template, booklet: booklet) {
         case .paperTooSmall:
             paperTooSmall = true
             pages = []
@@ -53,6 +92,7 @@ final class CardPrintView: NSView {
             pages = laidOut
             range.pointee = NSRange(location: 1, length: laidOut.count)
         }
+        onPageLayoutChange?()
         return true
     }
 
@@ -74,6 +114,7 @@ final class CardPrintView: NSView {
         let page = pages[pageIndex]
         guard !page.cards.isEmpty else { return }
 
+        let template = info.printTemplate
         let imageable = info.imageablePageBounds
         let minX = imageable.minX
         let maxY = imageable.maxY
@@ -85,29 +126,55 @@ final class CardPrintView: NSView {
             drawCard(
                 faces[cardIndex],
                 in: CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height),
+                template: template,
+                rotation: placed.rotation,
                 context: context
             )
             cardIndex += 1
-
-            context.setStrokeColor(gray: 0, alpha: 1)
-            context.setLineWidth(0.25)
-            context.setLineCap(.butt)
-            context.beginPath()
-            for mark in placed.cropMarks {
-                context.move(
-                    to: CGPoint(
-                        x: minX + points(fromMillimetres: mark.x1),
-                        y: maxY - points(fromMillimetres: mark.y1)
-                    )
-                )
-                context.addLine(
-                    to: CGPoint(
-                        x: minX + points(fromMillimetres: mark.x2),
-                        y: maxY - points(fromMillimetres: mark.y2)
-                    )
-                )
-            }
-            context.strokePath()
+            strokeMarks(placed.cropMarks, gray: 0, imageableMinX: minX, imageableMaxY: maxY, context: context)
         }
+
+        for targetPage in page.targetPages {
+            strokeMarks(targetPage.cropMarks, gray: 0, lineWidth: 0.25, imageableMinX: minX, imageableMaxY: maxY, context: context)
+        }
+
+        strokeMarks(page.foldMarks, gray: 0.55, lineWidth: 0.5, imageableMinX: minX, imageableMaxY: maxY, context: context)
+        strokeMarks(page.trimMarks, gray: 0.25, lineWidth: 0.5, dashPattern: [4, 3], imageableMinX: minX, imageableMaxY: maxY, context: context)
+    }
+
+    private func strokeMarks(
+        _ marks: [MillimetreSegment],
+        gray: CGFloat,
+        lineWidth: CGFloat = 0.25,
+        dashPattern: [CGFloat] = [],
+        imageableMinX minX: Double,
+        imageableMaxY maxY: Double,
+        context: CGContext
+    ) {
+        guard !marks.isEmpty else { return }
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.setStrokeColor(gray: gray, alpha: 1)
+        context.setLineWidth(lineWidth)
+        context.setLineCap(.butt)
+        if !dashPattern.isEmpty {
+            context.setLineDash(phase: 0, lengths: dashPattern)
+        }
+        context.beginPath()
+        for mark in marks {
+            context.move(
+                to: CGPoint(
+                    x: minX + points(fromMillimetres: mark.x1),
+                    y: maxY - points(fromMillimetres: mark.y1)
+                )
+            )
+            context.addLine(
+                to: CGPoint(
+                    x: minX + points(fromMillimetres: mark.x2),
+                    y: maxY - points(fromMillimetres: mark.y2)
+                )
+            )
+        }
+        context.strokePath()
     }
 }

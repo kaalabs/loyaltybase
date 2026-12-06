@@ -26,17 +26,32 @@ public struct PrintBlock: Equatable, Sendable {
     }
 }
 
-public func printBlocks(_ cards: [PrintCandidate]) -> [PrintBlock] {
+public func printBlocks(_ cards: [PrintCandidate], template: PrintTemplate = .default) -> [PrintBlock] {
     cards.compactMap { card in
-        let tooLong = !barcodeMetrics(displayNumber: card.displayNumber).isPrintable
+        let tooLong = !barcodeMetrics(displayNumber: card.displayNumber, template: template).isPrintable
         let missing = !card.imageAvailable
         guard missing || tooLong else { return nil }
         return PrintBlock(programName: card.programName, memberName: card.memberName, imageMissing: missing, barcodeTooLong: tooLong)
     }
 }
 
-public func isPrintEligible(_ cards: [PrintCandidate]) -> Bool {
-    !cards.isEmpty && printBlocks(cards).isEmpty
+public func isPrintEligible(_ cards: [PrintCandidate], template: PrintTemplate = .default) -> Bool {
+    !cards.isEmpty && printBlocks(cards, template: template).isEmpty
+}
+
+public func compatibleTemplates(
+    for cards: [PrintCandidate],
+    in templates: [PrintTemplate] = PrintTemplate.builtIn
+) -> [PrintTemplate] {
+    guard !cards.isEmpty else { return [] }
+    return templates.filter { isPrintEligible(cards, template: $0) }
+}
+
+public func isPrintActionAvailable(
+    _ cards: [PrintCandidate],
+    templates: [PrintTemplate] = PrintTemplate.builtIn
+) -> Bool {
+    !compatibleTemplates(for: cards, in: templates).isEmpty
 }
 
 public func deleteConfirmation(programNames: [String]) -> String {

@@ -3,9 +3,13 @@ public func fittedMemberName(_ name: String, width: (String) -> Double, limit: D
     let ellipsis = "…"
     var count = name.count
     while count > 0 {
-        let candidate = String(name.prefix(count)) + ellipsis
+        var prefix = name.prefix(count)
+        while let last = prefix.last, last.isWhitespace {
+            prefix = prefix.dropLast()
+        }
+        let candidate = String(prefix) + ellipsis
         if width(candidate) <= limit { return candidate }
-        count -= 1
+        count = prefix.count - 1
     }
     return ellipsis
 }

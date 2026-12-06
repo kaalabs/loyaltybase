@@ -42,6 +42,7 @@ public struct KeychainTokenStore: TokenStoring {
         }
         var query = baseQuery()
         query[kSecValueData as String] = data
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let addStatus = SecItemAdd(query as CFDictionary, nil)
         guard addStatus == errSecSuccess else {
             throw TokenStoreError.failed

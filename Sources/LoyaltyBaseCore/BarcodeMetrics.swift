@@ -17,26 +17,36 @@ public func barcodePayload(displayNumber: String) -> String {
     displayNumber.replacingOccurrences(of: "\u{0020}", with: "")
 }
 
-public func barcodeMetrics(displayNumber: String) -> BarcodeMetrics {
+public func barcodeMetrics(
+    displayNumber: String,
+    cardWidthMillimetres: Double = PrintTemplate.default.cardWidthMillimetres
+) -> BarcodeMetrics {
+    let safeWidth = cardWidthMillimetres.isFinite && cardWidthMillimetres > 0 ? cardWidthMillimetres : 0
     let payload = barcodePayload(displayNumber: displayNumber)
     if let _ = ean13CheckDigit(payload) {
+        let width = safeWidth / 113
         return BarcodeMetrics(
             payload: payload,
             kind: .ean13,
             moduleCount: 113,
-            moduleWidthMillimetres: 85.60 / 113,
-            isPrintable: true
+            moduleWidthMillimetres: width,
+            isPrintable: width >= minimumPrintableModuleWidthMillimetres
         )
     }
-    let moduleCount = 11 * payload.count + 55
-    let width = 85.60 / Double(moduleCount)
+    let symbolModules = code128Modules(payload)?.count ?? (11 * payload.count + 35)
+    let moduleCount = symbolModules + 20
+    let width = safeWidth / Double(moduleCount)
     return BarcodeMetrics(
         payload: payload,
         kind: .code128,
         moduleCount: moduleCount,
         moduleWidthMillimetres: width,
-        isPrintable: width >= 0.25
+        isPrintable: width >= minimumPrintableModuleWidthMillimetres
     )
+}
+
+public func barcodeMetrics(displayNumber: String, template: PrintTemplate) -> BarcodeMetrics {
+    barcodeMetrics(displayNumber: displayNumber, cardWidthMillimetres: template.cardWidthMillimetres)
 }
 
 private func ean13CheckDigit(_ payload: String) -> Int? {
