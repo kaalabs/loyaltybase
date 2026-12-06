@@ -46,9 +46,11 @@ public func resolveGeminiAPIKey(
 
 public enum GeminiCatalog {
     public static let interactionsURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/interactions")!
+    public static let decisionsURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/decisions")!
 
     public static let defaultVisionModelID = "gemini-4-hydrogen"
     public static let defaultImageModelID = "gemini-nano-banana-2.1"
+    public static let decisionModelID = "gemini-decision-1"
 
     public static let visionModels: [GeminiModel] = [
         GeminiModel(id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", subtitle: "Fast, balanced"),
@@ -144,6 +146,7 @@ public func makeGeminiArtworkReference(title: String, image: CGImage) -> GeminiA
 }
 
 public struct GeminiBrandStyleBrief: Equatable, Sendable {
+    public var foundOnWeb: Bool
     public var colors: [String]
     public var typography: String
     public var logoDescription: String
@@ -151,12 +154,14 @@ public struct GeminiBrandStyleBrief: Equatable, Sendable {
     public var grounding: GeminiGroundingMetadata
 
     public init(
+        foundOnWeb: Bool = true,
         colors: [String] = [],
         typography: String = "",
         logoDescription: String = "",
         designCues: String = "",
         grounding: GeminiGroundingMetadata = GeminiGroundingMetadata()
     ) {
+        self.foundOnWeb = foundOnWeb
         self.colors = colors
         self.typography = typography
         self.logoDescription = logoDescription
@@ -251,41 +256,58 @@ public enum GeminiError: Error, Equatable, Sendable {
 
 // MARK: - Interactions API Request Builders
 
+enum GeminiThinkingTask {
+    case queryPlan
+    case visualRank(candidateCount: Int)
+    case cardExtraction
+    case brandStyleBrief
+}
+
+func geminiThinkingLevel(forModelID modelID: String, task: GeminiThinkingTask) -> String? {
+    let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let effective = lower.isEmpty ? GeminiCatalog.defaultVisionModelID : lower
+
+    // Flash-Lite / 3.0 Flash models support "minimal" thinking for low-latency structured tasks.
+    if effective.contains("flash-lite") || effective.hasPrefix("gemini-3-flash") || effective.hasPrefix("gemini-3.6-flash") {
+        switch task {
+        case .queryPlan, .cardExtraction, .brandStyleBrief:
+            return "minimal"
+        case .visualRank:
+            return "low"
+        }
+    }
+
+    // Gemini 4 models and Gemini 3.8 Flash support low / medium / high (not minimal).
+    if effective.hasPrefix("gemini-4") || effective.hasPrefix("gemini-3.8") {
+        switch task {
+        case .queryPlan, .cardExtraction, .brandStyleBrief:
+            return "low"
+        case let .visualRank(candidateCount):
+            return candidateCount > 12 ? "medium" : "low"
+        }
+    }
+
+    return nil
+}
+
 public func makeGeminiQueryPlanRequest(
     programName: String,
     modelID: String = GeminiCatalog.defaultVisionModelID,
     apiKey: String
 ) throws -> GeminiHTTPRequest {
-    let trimmed = programName.trimmingCharacters(in: .whitespacesAndNewlines)
-    let systemInstruction = """
-    You help a macOS loyalty card app find the cleanest loyalty card graphic for a program.
-    CRITICAL: Preserve the EXACT spelling of the program name in every query. NEVER translate, anglicize, respell, or autocorrect it (for example, keep "Bever" literally as "Bever", NEVER "Beaver").
-    Provide 2 complementary plain unquoted search queries (NO double quotes inside queries and NO site: operators):
-    1. Exact program name + official loyalty/membership card front (use the brand's local/native card term if non-English, e.g. "Bever klantenkaart", "Albert Heijn Bonuskaart", "IKEA Family card").
-    2. Exact program name + clean official logo (e.g. "\(trimmed) logo").
-    """
-    let schema: [String: Any] = [
-        "type": "object",
-        "properties": [
-            "queries": [
-                "type": "array",
-                "items": ["type": "string"],
-                "description": "Two complementary web image search queries preserving the exact program name spelling.",
-            ],
-        ],
-        "required": ["queries"],
-    ]
+    let structured = AIPrompts.queryPlanSchema(includeArrayBounds: true)
     return try makeGeminiInteractionRequest(
         modelID: modelID,
         apiKey: apiKey,
-        systemInstruction: systemInstruction,
-        input: "Loyalty program name (keep exact spelling): \(trimmed)",
+        systemInstruction: AIPrompts.queryPlanSystemPrompt,
+        input: AIPrompts.queryPlanUserPrompt(programName: programName),
         responseFormat: [
             "type": "text",
             "mime_type": "application/json",
-            "schema": schema,
+            "schema": structured.schema,
         ],
-        maxOutputTokens: 1024,
+        thinkingLevel: geminiThinkingLevel(forModelID: modelID, task: .queryPlan),
+        maxOutputTokens: nil,
         timeout: 25
     )
 }
@@ -297,76 +319,226 @@ public func makeGeminiVisualRankRequest(
     apiKey: String
 ) throws -> GeminiHTTPRequest {
     guard !candidates.isEmpty else { throw GeminiError.invalidResponse }
-    let trimmed = programName.trimmingCharacters(in: .whitespacesAndNewlines)
-    let systemInstruction = """
-    Each attached image is an actual rendered preview of a printed loyalty card for "\(trimmed)" (already center-cropped to ID-1 card size with the white barcode strip and name overlaid).
-    Score each rendered card preview on 3 criteria:
-    - brand (0-40): Must match the EXACT brand name "\(trimmed)" (0 if wrong brand, unrelated, or a translation/lookalike spelling such as "Beaver" when asked for "Bever").
-    - clean (0-35): Looks clean, sharp, and uncluttered with the barcode strip (penalize busy/noisy backgrounds, clipped logos, watermarks, or hand-held photos).
-    - fit (0-25): Looks like a sharp, well-composed loyalty card front — BOTH clean official card designs AND clean, well-framed brand logos on an uncluttered background score high here (penalize clipped/cut-off logos, tiny unreadable icons, or random storefronts).
-    Include every candidate index from 0 to \(max(0, candidates.count - 1)) sorted best to worst, with a short 3-6 word reason.
-    """
 
-    let metadataLines = candidates.map { item in
-        let ratio = item.pixelHeight > 0 ? String(format: "%.2f", Double(item.pixelWidth) / Double(item.pixelHeight)) : "?"
-        let cleanTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let titlePart = cleanTitle.isEmpty ? "untitled" : cleanTitle
-        return "Candidate \(item.index): \(item.pixelWidth)x\(item.pixelHeight) (aspect \(ratio)) — \(titlePart)"
-    }.joined(separator: "\n")
-
-    var inputBlocks: [[String: Any]] = [
-        [
-            "type": "text",
-            "text": """
-            Program: \(trimmed)
-            Candidates attached in index order:
-            \(metadataLines)
-            """,
-        ],
-    ]
+    // Place rendered candidate images before the concluding task instructions with low media resolution
+    // (280 tokens/image vs 1,120 default) since thumbnails are 300x189 rendered previews.
+    var inputBlocks: [[String: Any]] = []
+    inputBlocks.reserveCapacity(candidates.count * 2 + 1)
     for item in candidates {
-        inputBlocks.append(["type": "text", "text": "Candidate \(item.index):"])
+        inputBlocks.append(["type": "text", "text": AIPrompts.visualRankCandidateLabel(item)])
         inputBlocks.append([
             "type": "image",
             "data": item.jpegBase64,
             "mime_type": "image/jpeg",
+            "resolution": AIImageDetail.low.rawValue,
         ])
     }
+    inputBlocks.append([
+        "type": "text",
+        "text": AIPrompts.visualRankClosingPrompt(programName: programName, candidateCount: candidates.count),
+    ])
 
-    let schema: [String: Any] = [
-        "type": "object",
-        "properties": [
-            "ranked": [
-                "type": "array",
-                "items": [
-                    "type": "object",
-                    "properties": [
-                        "index": ["type": "integer"],
-                        "brand": ["type": "integer"],
-                        "clean": ["type": "integer"],
-                        "fit": ["type": "integer"],
-                        "reason": ["type": "string"],
-                    ],
-                    "required": ["index", "brand", "clean", "fit", "reason"],
-                ],
-            ],
-        ],
-        "required": ["ranked"],
-    ]
+    let structured = AIPrompts.visualRankSchema()
 
     return try makeGeminiInteractionRequest(
         modelID: modelID,
         apiKey: apiKey,
-        systemInstruction: systemInstruction,
+        systemInstruction: AIPrompts.visualRankSystemPrompt,
         input: inputBlocks,
         responseFormat: [
             "type": "text",
             "mime_type": "application/json",
-            "schema": schema,
+            "schema": structured.schema,
         ],
-        maxOutputTokens: 4096,
+        thinkingLevel: geminiThinkingLevel(forModelID: modelID, task: .visualRank(candidateCount: candidates.count)),
+        maxOutputTokens: nil,
         timeout: 60
     )
+}
+
+// MARK: - Decisions API (Gemini Decision 1) Visual Ranking
+
+/// Builds a `POST /v1beta/decisions` request for `gemini-decision-1` that evaluates every rendered
+/// card preview across 3 calibrated linear rubrics (`brand`, `clean`, `fit`) in a single pass with
+/// zero output tokens.
+public func makeGeminiDecisionVisualRankRequest(
+    programName: String,
+    candidates: [ZenImageInput],
+    modelID: String = GeminiCatalog.decisionModelID,
+    apiKey: String
+) throws -> GeminiHTTPRequest {
+    guard !candidates.isEmpty else { throw GeminiError.invalidResponse }
+    let trimmed = programName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+    let effectiveModel = trimmedModel.isEmpty ? GeminiCatalog.decisionModelID : trimmedModel
+
+    // Decisions API supports up to 1,000 questions per call (3 questions per candidate -> max 333).
+    let cappedCandidates = Array(candidates.prefix(333))
+
+    var inputBlocks: [[String: Any]] = [
+        [
+            "type": "text",
+            "text": "Rendered ID-1 loyalty card previews for program \"\(trimmed)\". Each preview already shows the final center-crop with the white barcode strip and member-name overlay applied.\n",
+        ],
+    ]
+    var questions: [String: Any] = [:]
+    questions.reserveCapacity(cappedCandidates.count * 3)
+
+    let brandCriteria = [
+        "Off-brand, unrelated photo, generic template, or a misspelled/translated brand name.",
+        "Ambiguous or only tangentially related to the requested brand.",
+        "Matches the exact requested brand, but shows a storefront, generic photo, or secondary graphic.",
+        "Unmistakably the exact requested brand's official loyalty card design or crisp official logo.",
+    ]
+    let cleanCriteria = [
+        "Cluttered, noisy, watermarked, blurry, or a hand-held or skewed photo.",
+        "Noticeable background clutter, low contrast, or visual artifacts near the barcode strip.",
+        "Mostly clean, legible, and usable alongside the white barcode strip.",
+        "Crisp, flat, uncluttered, and high-contrast with the white barcode strip and member-name scrim.",
+    ]
+    let fitCriteria = [
+        "Clipped or cut-off logo, tiny unreadable icon, or random storefront.",
+        "Awkward framing or logo crowded against the card edges or bottom overlay.",
+        "Acceptable card-front composition in the visible upper card area.",
+        "Well-balanced official card front or cleanly centered brand logo/wordmark in the upper area.",
+    ]
+
+    for item in cappedCandidates {
+        inputBlocks.append([
+            "type": "text",
+            "text": "\n\(AIPrompts.visualRankCandidateLabel(item))\n",
+        ])
+        inputBlocks.append([
+            "type": "image",
+            "data": item.jpegBase64,
+            "mime_type": "image/jpeg",
+            "resolution": AIImageDetail.low.rawValue,
+        ])
+
+        // Decision models never see question keys, so each instruction explicitly names the candidate and program.
+        questions["c\(item.index)_brand"] = [
+            "type": "score",
+            "instructions": "Evaluate Candidate \(item.index) visually (using its title only as a secondary hint if no brand text is visible). How well does Candidate \(item.index) match the exact loyalty program name \"\(trimmed)\" without accepting translations or lookalike spellings?",
+            "criteria": brandCriteria,
+        ]
+        questions["c\(item.index)_clean"] = [
+            "type": "score",
+            "instructions": "Evaluate Candidate \(item.index) visually. How clean, sharp, flat, and uncluttered does Candidate \(item.index) look as a printed card with the white barcode strip and member-name overlay?",
+            "criteria": cleanCriteria,
+        ]
+        questions["c\(item.index)_fit"] = [
+            "type": "score",
+            "instructions": "Evaluate Candidate \(item.index) visually. How well framed and composed is Candidate \(item.index) as a loyalty card front in the visible upper area above the barcode strip?",
+            "criteria": fitCriteria,
+        ]
+    }
+
+    let payload: [String: Any] = [
+        "model": effectiveModel,
+        "input": inputBlocks,
+        "questions": questions,
+    ]
+    let body = try JSONSerialization.data(withJSONObject: payload)
+    let headers: [String: String] = [
+        "x-goog-api-key": trimmedKey,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    ]
+    return GeminiHTTPRequest(
+        url: GeminiCatalog.decisionsURL,
+        headers: headers,
+        body: body,
+        timeout: 45
+    )
+}
+
+public func extractGeminiDecisionVisualRanking(
+    status: Int,
+    body: Data,
+    candidateCount: Int
+) -> Result<[ZenRankedCandidate], GeminiError> {
+    if let httpFailure = geminiHTTPFailure(status: status, body: body) {
+        return .failure(httpFailure)
+    }
+    guard candidateCount > 0,
+          let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+          let answers = json["answers"] as? [String: [String: Any]] else {
+        return .failure(.invalidResponse)
+    }
+
+    var scored: [(candidate: ZenRankedCandidate, rawTotal: Double)] = []
+    scored.reserveCapacity(candidateCount)
+
+    for index in 0..<candidateCount {
+        guard let brandRaw = parseDecisionScore(answers["c\(index)_brand"]),
+              let cleanRaw = parseDecisionScore(answers["c\(index)_clean"]),
+              let fitRaw = parseDecisionScore(answers["c\(index)_fit"]) else {
+            continue
+        }
+        let brandNorm = min(1.0, max(0.0, brandRaw / 3.0))
+        let cleanNorm = min(1.0, max(0.0, cleanRaw / 3.0))
+        let fitNorm = min(1.0, max(0.0, fitRaw / 3.0))
+
+        let brand = brandNorm * 40.0
+        let clean = cleanNorm * 35.0
+        let fit = fitNorm * 25.0
+        var total = brand + clean + fit
+        // Match the on-brand gate used by Interactions/Zen ranking so off-brand graphics never outrank real cards.
+        if brand < 20.0 {
+            total = min(total, brand)
+        }
+
+        let intScore = min(100, max(0, Int(total.rounded())))
+        let reason = decisionVisualReason(brand: brand, clean: clean, fit: fit)
+        scored.append((ZenRankedCandidate(index: index, score: intScore, reason: reason), total))
+    }
+
+    guard !scored.isEmpty else {
+        return .failure(.invalidResponse)
+    }
+
+    let sorted = scored.sorted { lhs, rhs in
+        if lhs.candidate.score != rhs.candidate.score {
+            return lhs.candidate.score > rhs.candidate.score
+        }
+        if abs(lhs.rawTotal - rhs.rawTotal) > 0.0001 {
+            return lhs.rawTotal > rhs.rawTotal
+        }
+        return lhs.candidate.index < rhs.candidate.index
+    }
+    return .success(sorted.map(\.candidate))
+}
+
+private func parseDecisionScore(_ answer: [String: Any]?) -> Double? {
+    guard let answer else { return nil }
+    if let val = answer["score"] as? Double, val.isFinite {
+        return val
+    }
+    if let num = answer["score"] as? NSNumber {
+        let d = num.doubleValue
+        return d.isFinite ? d : nil
+    }
+    return nil
+}
+
+private func decisionVisualReason(brand: Double, clean: Double, fit: Double) -> String {
+    if brand < 20.0 {
+        return "Off-brand or unrelated graphic"
+    }
+    if brand >= 30.0 && clean >= 26.0 && fit >= 18.0 {
+        return "Crisp on-brand card design"
+    }
+    if brand >= 30.0 && clean >= 22.0 {
+        return "Clean brand graphic, slight crop"
+    }
+    if brand >= 30.0 && clean < 22.0 {
+        return "Exact brand, cluttered or noisy"
+    }
+    if clean >= 26.0 && fit >= 18.0 {
+        return "Clean framing, secondary brand cue"
+    }
+    return "Usable brand graphic, minor flaws"
 }
 
 public func makeGeminiCardExtractionRequest(
@@ -383,80 +555,42 @@ public func makeGeminiCardExtractionRequest(
         guard let jpeg = makeVisionThumbnailJPEG(image, maxDimension: 1280, quality: 0.82) else {
             throw GeminiError.invalidResponse
         }
-        let title: String
-        if images.count == 1 {
-            title = "Scanned loyalty card"
-        } else if idx == 0 {
-            title = "Scanned loyalty card (back / barcode side)"
-        } else if idx == 1 {
-            title = "Scanned loyalty card (front / artwork side)"
-        } else {
-            title = "Scanned loyalty card (side \(idx + 1))"
-        }
+        let title = AIPrompts.cardSideTitle(index: idx, totalCount: images.count)
         encodedImages.append((idx, title, jpeg.base64EncodedString()))
     }
 
-    let systemInstruction = """
-    You extract structured loyalty card details from one or more photos or screenshots of a physical or digital loyalty/membership card.
-    Rules:
-    - If multiple images are attached, they show different sides (front and back) of the SAME loyalty card; combine details visible on either side (for example, member name or brand on the front with barcode/number on the back).
-    - programName: official brand/program name (e.g. "Albert Heijn", "IKEA Family", "Flying Blue"), max 80 characters.
-    - memberName: cardholder's name if printed on either side of the card, otherwise null. Never invent a name.
-    - cardNumber: membership/card number using printable ASCII only (spaces and hyphens allowed), max 48 characters. If a machine-decoded barcode value is supplied below, treat its characters as authoritative; you may include visual spacing printed on the card only if removing spaces matches the decoded barcode exactly.
-    - expiryMonth & expiryYear: provide both if an expiry / valid-thru date is visible on either side (expand 2-digit years like 08/28 to 2028), otherwise set both to null.
-    - Set any field that is not clearly visible to null. Do not guess or fabricate values.
-    """
-
-    let barcodeNote = detectedBarcodes.isEmpty
-        ? "On-device barcode scanner: no barcode detected."
-        : "On-device barcode scanner decoded: \(detectedBarcodes.joined(separator: ", "))"
-
-    let sideNote: String
-    if encodedImages.count > 1 {
-        let sideLabels = encodedImages.map { "Side \($0.index): \($0.title)" }.joined(separator: "\n")
-        sideNote = """
-        Extract and combine the loyalty card fields from the attached front and back card images:
-        \(sideLabels)
-        """
-    } else {
-        sideNote = "Extract the loyalty card fields from the attached image."
-    }
-
-    var inputBlocks: [[String: Any]] = [
-        ["type": "text", "text": "\(sideNote)\n\(barcodeNote)"],
-    ]
+    // Place card scan image(s) before the closing barcode context and task instruction, with explicit
+    // high media resolution for small printed names, numbers, and expiry dates.
+    var inputBlocks: [[String: Any]] = []
+    inputBlocks.reserveCapacity(encodedImages.count * 2 + 1)
     for item in encodedImages {
         inputBlocks.append(["type": "text", "text": "\(item.title):"])
         inputBlocks.append([
             "type": "image",
             "data": item.jpegBase64,
             "mime_type": "image/jpeg",
+            "resolution": AIImageDetail.high.rawValue,
         ])
     }
+    inputBlocks.append([
+        "type": "text",
+        "text": AIPrompts.cardExtractionClosingPrompt(sideCount: encodedImages.count, detectedBarcodes: detectedBarcodes),
+    ])
 
-    let schema: [String: Any] = [
-        "type": "object",
-        "properties": [
-            "programName": ["type": ["string", "null"], "description": "Official brand or loyalty program name, or null."],
-            "memberName": ["type": ["string", "null"], "description": "Printed cardholder name, or null."],
-            "cardNumber": ["type": ["string", "null"], "description": "Printable ASCII membership/card number, or null."],
-            "expiryMonth": ["type": ["integer", "null"], "description": "Expiry month 1-12, or null."],
-            "expiryYear": ["type": ["integer", "null"], "description": "4-digit expiry year, or null."],
-        ],
-        "required": ["programName", "memberName", "cardNumber", "expiryMonth", "expiryYear"],
-    ]
+    let structured = AIPrompts.cardExtractionSchema(useAnyOfNullability: false)
 
     return try makeGeminiInteractionRequest(
         modelID: modelID,
         apiKey: apiKey,
-        systemInstruction: systemInstruction,
+        systemInstruction: AIPrompts.cardExtractionSystemPrompt,
         input: inputBlocks,
         responseFormat: [
             "type": "text",
             "mime_type": "application/json",
-            "schema": schema,
+            "schema": structured.schema,
         ],
-        maxOutputTokens: 1536,
+        thinkingLevel: geminiThinkingLevel(forModelID: modelID, task: .cardExtraction),
+        maxOutputTokens: nil,
         timeout: 45
     )
 }
@@ -470,52 +604,62 @@ public func makeGeminiBrandStyleBriefRequest(
     guard !trimmed.isEmpty else { throw GeminiError.invalidResponse }
 
     let systemInstruction = """
-    You are a brand design researcher helping a loyalty card app create recognizable, on-brand card artwork.
-    Use Google Search to inspect the real brand and loyalty program "\(trimmed)" (preserve the EXACT spelling; never translate or respell it).
-    Summarize its authentic visual identity concisely so an image generator can reproduce familiar brand cues:
-    - colors: 2 to 4 signature brand colors (include hex codes or exact color names, e.g. "Albert Heijn cyan blue (#00ADE6)", "white", "deep navy").
-    - typography: wordmark/font style (serif vs geometric sans-serif, weight, casing, distinctive letterforms).
-    - logoDescription: concise visual description of the official logo mark, emblem, or icon.
-    - designCues: familiar patterns, shapes, or layout style used on its official loyalty card, app, or storefronts.
-    If the brand is obscure or personal and not found on the web, infer a tasteful, fitting visual direction from the name without inventing false facts.
+    You are a brand design researcher producing concise, drawable visual briefs for a flat 2D loyalty-card image generator.
+
+    Use Google Search to inspect the exact brand and loyalty program provided in <program_name> (preserve its exact spelling verbatim; never translate or respell it).
+
+    Populate each field with concrete, visual, print-design details (1-2 concise sentences per text field):
+    - foundOnWeb: true if you verified this specific brand's visual identity via web search; false if the brand is obscure or personal and the visual direction is inferred.
+    - colors: 2 to 4 signature colors with hex codes and surface roles (e.g. "primary background: Albert Heijn cyan (#00ADE6)", "wordmark: pure white (#FFFFFF)", "accent: deep navy (#003B73)").
+    - typography: wordmark lettering traits (serif vs geometric/rounded sans-serif, weight, casing, distinctive letterforms).
+    - logoDescription: simple geometric description of the official mark, monogram, or icon so an illustrator can draw it accurately.
+    - designCues: signature flat graphic motifs, patterns, or official loyalty-card surface styling (focus on background, color blocks, and emblem styling rather than barcodes or card numbers).
+
+    If foundOnWeb is false, provide a tasteful, fitting visual direction from the name without inventing false historical facts.
     """
 
     let schema: [String: Any] = [
         "type": "object",
         "properties": [
+            "foundOnWeb": [
+                "type": "boolean",
+                "description": "True if the brand's real visual identity was verified via web search; false if inferred.",
+            ],
             "colors": [
                 "type": "array",
                 "items": ["type": "string"],
-                "description": "2-4 signature brand colors.",
+                "description": "2-4 signature brand colors with hex codes and surface roles.",
             ],
             "typography": [
                 "type": "string",
-                "description": "Brand wordmark and font style.",
+                "description": "Concise visual description of brand wordmark and font style.",
             ],
             "logoDescription": [
                 "type": "string",
-                "description": "Visual description of the official logo or emblem.",
+                "description": "Concise geometric visual description of the official logo or emblem.",
             ],
             "designCues": [
                 "type": "string",
-                "description": "Recognizable visual motifs or loyalty card styling cues.",
+                "description": "Recognizable flat graphic motifs or loyalty card styling cues.",
             ],
         ],
-        "required": ["colors", "typography", "logoDescription", "designCues"],
+        "required": ["foundOnWeb", "colors", "typography", "logoDescription", "designCues"],
+        "additionalProperties": false,
     ]
 
     return try makeGeminiInteractionRequest(
         modelID: modelID,
         apiKey: apiKey,
         systemInstruction: systemInstruction,
-        input: "Research the official brand colors, typography, logo, and loyalty card styling for: \(trimmed)",
+        input: "<program_name>\(trimmed)</program_name>\nResearch the official brand colors, typography, logo, and loyalty card styling for this program.",
         tools: [["type": "google_search"]],
         responseFormat: [
             "type": "text",
             "mime_type": "application/json",
             "schema": schema,
         ],
-        maxOutputTokens: 1024,
+        thinkingLevel: geminiThinkingLevel(forModelID: modelID, task: .brandStyleBrief),
+        maxOutputTokens: nil,
         timeout: 30
     )
 }
@@ -532,6 +676,7 @@ public func parseGeminiBrandStyleBrief(
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
     let brief = GeminiBrandStyleBrief(
+        foundOnWeb: decoded.foundOnWeb ?? true,
         colors: Array(colors.prefix(5)),
         typography: decoded.typography?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
         logoDescription: decoded.logoDescription?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
@@ -558,17 +703,20 @@ public func makeGeminiCardArtworkRequest(
 
     let trimmedStyle = stylePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
     let styleClause = trimmedStyle.isEmpty
-        ? "Keep the design faithful to the brand's authentic modern retail loyalty-card visual identity."
-        : "Apply this extra user style direction while preserving the brand's recognizable colors, logo cues, and typography feel: \(trimmedStyle)."
+        ? "Clean, authentic, contemporary retail loyalty-card graphic design with crisp flat edges and balanced contrast."
+        : "Interpret this aesthetic preference while keeping the flat full-bleed canvas, open lower 55%, and recognizable brand identity: <style_preference>\(trimmedStyle)</style_preference>."
 
     var brandContextSections: [String] = []
     if groundingTools != nil {
         brandContextSections.append(
-            "First use Google Search / Image Search to inspect the real brand \"\(trimmedProgram)\" (exact spelling — NEVER translate or respell it): study its official logo, signature color palette, wordmark typography, and loyalty/membership card styling."
+            "Use Google Search and Image Search to inspect the authentic visual identity of \"\(trimmedProgram)\" (preserving the exact spelling \"\(trimmedProgram)\")—its official logo mark, signature color palette, wordmark typography, and retail card styling."
         )
     }
     if let brandBrief, !brandBrief.isEmpty {
-        brandContextSections.append("Verified brand design cues from web search:\n\(brandBrief.promptSummary)")
+        let heading = brandBrief.foundOnWeb
+            ? "Verified brand visual identity from web search:"
+            : "Suggested visual direction (brand not found on web):"
+        brandContextSections.append("\(heading)\n\(brandBrief.promptSummary)")
     }
     if !clampedRefs.isEmpty {
         let refDescriptions = clampedRefs.enumerated().map { idx, ref in
@@ -576,32 +724,34 @@ public func makeGeminiCardArtworkRequest(
             return "Reference \(idx + 1): \(cleanTitle.isEmpty ? "brand visual reference" : cleanTitle)"
         }.joined(separator: "\n")
         brandContextSections.append("""
-        Visual web-search references for "\(trimmedProgram)" are attached below. Draw directly from their authentic color palette, font/wordmark style, logo mark, and visual motifs so the card is immediately recognizable to someone who knows "\(trimmedProgram)":
+        The preceding reference image(s) show authentic brand visuals for "\(trimmedProgram)". Extract only their true brand colors, logo mark geometry, and wordmark typography style; ignore any photo environments, hands, shadows, or existing printed card numbers in those references:
         \(refDescriptions)
         """)
     }
 
-    let brandBlock = brandContextSections.isEmpty ? "" : "\n" + brandContextSections.joined(separator: "\n\n") + "\n"
+    let brandBlock = brandContextSections.isEmpty ? "" : "\n\n" + brandContextSections.joined(separator: "\n\n")
 
+    // Semantic positive prompting aligned with Nano Banana guidelines and CardRenderer's actual
+    // ID-1 overlay geometry (bottom ~55-59% is covered by the white barcode band + dark member-name scrim).
     let prompt = """
-    Create a crisp, print-ready, full-bleed edge-to-edge loyalty card background artwork for "\(trimmedProgram)".\(brandBlock)
-    Brand recognition requirements:
-    - Preserve the EXACT spelling of "\(trimmedProgram)" on any wordmark or label (never anglicize or respell it).
-    - Use the program's familiar signature brand colors, typography/wordmark character, logo/emblem cues, and distinctive graphic motifs so a user recognizes "\(trimmedProgram)" immediately at a glance in their wallet.
-    - \(styleClause)
+    Create flat, orthographic, print-ready 2D digital artwork for the background layer of a physical loyalty card for "\(trimmedProgram)".\(brandBlock)
 
-    Layout requirements:
-    - Compose the main emblem, recognizable wordmark "\(trimmedProgram)", and primary brand visual identity comfortably inside the upper 60% of the frame with generous margins from the left, right, and top edges.
-    - Keep the bottom 35% of the frame visually calm, smooth, and uncluttered (a clean solid or soft gradient continuation of the brand background) so a printed white barcode strip and member name overlay sit cleanly over it without clipping any artwork or text.
-    - Flat, straight-on, edge-to-edge graphic design filling 100% of the canvas — NO rounded card borders, NO mockup table, NO drop shadows, NO perspective tilt.
-    - Do NOT draw any barcode, QR code, card number, expiry date, chip, magnetic stripe, or person's name.
+    Step-by-step composition:
+    1. Full-bleed background: Fill 100% of the rectangular canvas edge-to-edge with sharp 90-degree corners, rendered as a direct flat 2D vector-style print export. Use \(trimmedProgram)'s signature brand background color, subtle tonal motif, or smooth gradient.
+    2. Upper focal zone (10% to 45% from the top edge, with generous 10% left and right margins): Compose the recognizable brand emblem and crisp, high-contrast wordmark reading exactly "\(trimmedProgram)" (preserving exact spelling verbatim) in the brand's authentic typographic style so the card is immediately recognizable in a wallet.
+    3. Open lower field (bottom 55% of the canvas): Continue the background color or smooth gradient as a completely blank, uninterrupted, visually calm surface reserved for the app to print member details and a white barcode strip over it later.
+
+    Aesthetic direction:
+    \(styleClause)
     """
 
     let input: Any
     if clampedRefs.isEmpty {
         input = prompt
     } else {
-        var blocks: [[String: Any]] = [["type": "text", "text": prompt]]
+        // Place reference images before the generation instructions so Nano Banana grounds visual cues first.
+        var blocks: [[String: Any]] = []
+        blocks.reserveCapacity(clampedRefs.count * 2 + 1)
         for (idx, ref) in clampedRefs.enumerated() {
             let cleanTitle = ref.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let label = cleanTitle.isEmpty ? "Brand reference \(idx + 1):" : "Brand reference \(idx + 1) (\(cleanTitle)):"
@@ -612,6 +762,7 @@ public func makeGeminiCardArtworkRequest(
                 "mime_type": "image/jpeg",
             ])
         }
+        blocks.append(["type": "text", "text": prompt])
         input = blocks
     }
 
@@ -626,6 +777,7 @@ public func makeGeminiCardArtworkRequest(
             "aspect_ratio": "3:2",
             "image_size": "1K",
         ],
+        thinkingLevel: nil,
         maxOutputTokens: nil,
         timeout: 90
     )
@@ -645,31 +797,34 @@ public func makeGeminiRestoreArtworkRequest(
     let trimmedProgram = programName.trimmingCharacters(in: .whitespacesAndNewlines)
     let trimmedMember = memberName.trimmingCharacters(in: .whitespacesAndNewlines)
 
-    var detailClauses: [String] = []
-    if !trimmedProgram.isEmpty {
-        detailClauses.append("This card belongs to the loyalty program \"\(trimmedProgram)\" — preserve its exact brand logo, spelling, colors, and design.")
-    }
-    if !trimmedMember.isEmpty {
-        detailClauses.append("Completely remove the printed cardholder name \"\(trimmedMember)\" and fill seamlessly with the card's background.")
-    }
+    let programClause = trimmedProgram.isEmpty
+        ? ""
+        : " for \"\(trimmedProgram)\" (keep the exact spelling \"\(trimmedProgram)\")"
+    let memberClause = trimmedMember.isEmpty
+        ? ""
+        : " (including \"\(trimmedMember)\")"
 
     let prompt = """
-    Restore this scanned loyalty card photo into a crisp, clean, print-ready, full-bleed edge-to-edge card background graphic.
-    \(detailClauses.joined(separator: " "))
-    Restoration requirements:
-    - Straighten to a flat, perfectly rectangular edge-to-edge graphic filling 100% of the frame (remove any table, fingers, rounded corner gaps, or outer borders).
-    - Remove all glare, harsh reflections, shadows, dust, scratches, and camera grain while keeping logos and brand artwork razor-sharp and true to the original colors.
-    - Remove any printed barcodes, QR codes, membership numbers, expiry dates, and cardholder names, seamlessly extending the card's natural background texture or color across the bottom 35% of the frame so the app can print a fresh barcode strip cleanly over it.
-    - Keep the brand logo and main visual elements centered cleanly in the upper 60% of the canvas.
+    Restore the preceding loyalty card scan into a crisp, flat, print-ready 2D full-bleed background graphic filling 100% of the rectangular canvas with sharp 90-degree corners.
+
+    Preserve faithfully:
+    - Keep the card's authentic brand artwork, graphic motifs, true printed colors (normalized under even, neutral studio lighting), and exact logo/wordmark spelling\(programClause).
+    - Maintain the authentic layout and placement of the brand artwork within the upper half of the card rather than inventing a new design.
+
+    Restore and clean:
+    - Remove glare, specular reflections, uneven shadows, dust, scratches, scuffs, moiré, and camera grain so logos and typography are razor-sharp.
+    - If any perspective skew, rounded corner gaps, outer borders, fingers, or table surfaces remain around the card, straighten and extend the card surface edge-to-edge across the full rectangular frame.
+    - Seamlessly inpaint and remove all variable and personal markings—including printed barcodes, QR codes, membership numbers, expiry or "member since" dates, signature or magnetic strips, and any printed cardholder name\(memberClause)—extending the card's natural background color, gradient, or subtle texture smoothly across the lower 55% of the canvas so the app can print a fresh barcode strip and member name cleanly over it.
     """
 
+    // Place the source image first, followed by the editing instructions (official Nano Banana editing pattern).
     let inputBlocks: [[String: Any]] = [
-        ["type": "text", "text": prompt],
         [
             "type": "image",
             "data": jpeg.base64EncodedString(),
             "mime_type": "image/jpeg",
         ],
+        ["type": "text", "text": prompt],
     ]
 
     return try makeGeminiInteractionRequest(
@@ -682,6 +837,7 @@ public func makeGeminiRestoreArtworkRequest(
             "aspect_ratio": "3:2",
             "image_size": "1K",
         ],
+        thinkingLevel: nil,
         maxOutputTokens: nil,
         timeout: 90
     )
@@ -775,6 +931,7 @@ public func extractGeminiInteractionImage(status: Int, body: Data) -> Result<Gem
 // MARK: - Private Helpers
 
 private struct GeminiBrandStyleBriefPayload: Decodable {
+    var foundOnWeb: Bool?
     var colors: [String]?
     var typography: String?
     var logoDescription: String?
@@ -851,6 +1008,7 @@ private func makeGeminiInteractionRequest(
     input: Any,
     tools: [[String: Any]]? = nil,
     responseFormat: [String: Any],
+    thinkingLevel: String? = nil,
     maxOutputTokens: Int?,
     timeout: TimeInterval
 ) throws -> GeminiHTTPRequest {
@@ -876,10 +1034,15 @@ private func makeGeminiInteractionRequest(
     if let tools, !tools.isEmpty {
         payload["tools"] = tools
     }
+    var generationConfig: [String: Any] = [:]
+    if let thinkingLevel, !thinkingLevel.isEmpty {
+        generationConfig["thinking_level"] = thinkingLevel
+    }
     if let maxOutputTokens {
-        payload["generation_config"] = [
-            "max_output_tokens": maxOutputTokens,
-        ]
+        generationConfig["max_output_tokens"] = maxOutputTokens
+    }
+    if !generationConfig.isEmpty {
+        payload["generation_config"] = generationConfig
     }
 
     let body = try JSONSerialization.data(withJSONObject: payload)

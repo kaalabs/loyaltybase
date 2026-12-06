@@ -54,6 +54,34 @@ final class CardExtractionTests: XCTestCase {
             XCTAssertEqual(request.headers["Authorization"], "Bearer oc_sk_scan")
             let body = try XCTUnwrap(String(data: request.body, encoding: .utf8))
             XCTAssertTrue(body.contains("2621100000004"), "Missing barcode hint for \(model.apiFamily)")
+            XCTAssertFalse(body.contains("Candidate 0:"), "Card scan should use side title, not Candidate 0:, for \(model.apiFamily)")
+
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+            switch model.apiFamily {
+            case .chatCompletions:
+                let messages = try XCTUnwrap(json["messages"] as? [[String: Any]])
+                let content = try XCTUnwrap(messages[1]["content"] as? [[String: Any]])
+                let img = try XCTUnwrap(content.first { ($0["type"] as? String) == "image_url" }?["image_url"] as? [String: Any])
+                XCTAssertEqual(img["detail"] as? String, "high")
+            case .responses:
+                let input = try XCTUnwrap(json["input"] as? [[String: Any]])
+                let content = try XCTUnwrap(input.first?["content"] as? [[String: Any]])
+                let img = try XCTUnwrap(content.first { ($0["type"] as? String) == "input_image" })
+                XCTAssertEqual(img["detail"] as? String, "high")
+                let textCfg = try XCTUnwrap(json["text"] as? [String: Any])
+                let fmt = try XCTUnwrap(textCfg["format"] as? [String: Any])
+                let schema = try XCTUnwrap(fmt["schema"] as? [String: Any])
+                let props = try XCTUnwrap(schema["properties"] as? [String: [String: Any]])
+                XCTAssertNotNil(props["programName"]?["anyOf"], "OpenAI strict schema should use anyOf for nullable fields")
+            case .messages:
+                let outputCfg = try XCTUnwrap(json["output_config"] as? [String: Any])
+                let fmt = try XCTUnwrap(outputCfg["format"] as? [String: Any])
+                let schema = try XCTUnwrap(fmt["schema"] as? [String: Any])
+                XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
+            case .generateContent:
+                let genCfg = try XCTUnwrap(json["generationConfig"] as? [String: Any])
+                XCTAssertNotNil(genCfg["responseJsonSchema"] as? [String: Any])
+            }
         }
     }
 
@@ -76,6 +104,8 @@ final class CardExtractionTests: XCTestCase {
         XCTAssertTrue(textJoined.contains("back / barcode side"))
         XCTAssertTrue(textJoined.contains("front / artwork side"))
         XCTAssertTrue(textJoined.contains("2621100000004"))
+        XCTAssertFalse(textJoined.contains("Candidate 0"), "Multi-side scan should not label sides as Candidate 0")
+        XCTAssertEqual(content.last?["type"] as? String, "text", "Closing extraction prompt should come after images")
     }
 
     func testParseZenCardExtractionPreservesBarcodeSpacingAndFixesOCRTypos() throws {

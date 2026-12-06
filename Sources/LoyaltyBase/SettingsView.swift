@@ -16,6 +16,7 @@ struct SettingsView: View {
     @State private var geminiStatus: String?
     @State private var geminiVisionModelID = GeminiPreferences.visionModelID
     @State private var geminiImageModelID = GeminiPreferences.imageModelID
+    @State private var geminiUseDecisionRanking = GeminiPreferences.useDecisionRanking
     @State private var preferredVisionProvider = GeminiPreferences.preferredVisionProvider
 
     @State private var zenEditor = SettingsEditor(token: "", message: nil)
@@ -74,6 +75,11 @@ struct SettingsView: View {
                         Text(model.displayLabel).tag(model.id)
                     }
                 }
+
+                Toggle("Use Gemini Decision 1 for visual ranking", isOn: $geminiUseDecisionRanking)
+                Text("Evaluates card search candidates in one calibrated 0-output-token pass (automatically falls back to the vision model if unavailable).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
                 Picker("Scanning & search provider", selection: $preferredVisionProvider) {
                     ForEach(AIVisionProvider.allCases) { provider in
@@ -195,6 +201,10 @@ struct SettingsView: View {
             GeminiPreferences.imageModelID = newValue
             NotificationCenter.default.post(name: .loyaltyBaseSettingsChanged, object: nil)
         }
+        .onChange(of: geminiUseDecisionRanking) { _, newValue in
+            GeminiPreferences.useDecisionRanking = newValue
+            NotificationCenter.default.post(name: .loyaltyBaseSettingsChanged, object: nil)
+        }
         .onChange(of: preferredVisionProvider) { _, newValue in
             GeminiPreferences.preferredVisionProvider = newValue
             NotificationCenter.default.post(name: .loyaltyBaseSettingsChanged, object: nil)
@@ -223,6 +233,7 @@ struct SettingsView: View {
             }
             geminiVisionModelID = GeminiPreferences.visionModelID
             geminiImageModelID = GeminiPreferences.imageModelID
+            geminiUseDecisionRanking = GeminiPreferences.useDecisionRanking
             preferredVisionProvider = GeminiPreferences.preferredVisionProvider
 
             var braveCopy = braveEditor

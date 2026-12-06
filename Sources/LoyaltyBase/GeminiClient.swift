@@ -41,6 +41,7 @@ enum GeminiPreferences {
     private static let visionModelIDKey = "geminiVisionModelID"
     private static let imageModelIDKey = "geminiImageModelID"
     private static let preferredVisionProviderKey = "preferredAIVisionProvider"
+    private static let useDecisionRankingKey = "geminiUseDecisionRanking"
 
     static var visionModelID: String {
         get {
@@ -87,6 +88,18 @@ enum GeminiPreferences {
         }
     }
 
+    static var useDecisionRanking: Bool {
+        get {
+            guard UserDefaults.standard.object(forKey: useDecisionRankingKey) != nil else {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: useDecisionRankingKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: useDecisionRankingKey)
+        }
+    }
+
     static var selectedVisionModel: GeminiModel {
         GeminiCatalog.resolveVisionModel(id: visionModelID)
     }
@@ -112,13 +125,22 @@ struct AIBackendError: Error, Equatable, Sendable {
 }
 
 enum ActiveAIVisionBackend: Sendable {
-    case gemini(model: GeminiModel, apiKey: String)
+    case gemini(model: GeminiModel, apiKey: String, useDecisionRanking: Bool)
     case openCodeZen(model: ZenModel, token: String)
 
     var modelDisplayName: String {
         switch self {
-        case let .gemini(model, _):
+        case let .gemini(model, _, _):
             return model.name
+        case let .openCodeZen(model, _):
+            return model.name
+        }
+    }
+
+    var rankingModelDisplayName: String {
+        switch self {
+        case let .gemini(model, _, useDecisionRanking):
+            return useDecisionRanking ? "Gemini Decision 1" : model.name
         case let .openCodeZen(model, _):
             return model.name
         }
@@ -153,7 +175,11 @@ enum ActiveAIVisionBackend: Sendable {
 
         switch (hasGemini, hasZen, GeminiPreferences.preferredVisionProvider) {
         case (true, true, .gemini), (true, false, _):
-            return .gemini(model: GeminiPreferences.selectedVisionModel, apiKey: geminiKey)
+            return .gemini(
+                model: GeminiPreferences.selectedVisionModel,
+                apiKey: geminiKey,
+                useDecisionRanking: GeminiPreferences.useDecisionRanking
+            )
         case (true, true, .openCodeZen), (false, true, _):
             return .openCodeZen(model: OpenCodeZenPreferences.selectedModel, token: zenToken)
         case (false, false, _):
@@ -163,7 +189,7 @@ enum ActiveAIVisionBackend: Sendable {
 
     func planQueries(programName: String) async -> Result<[String], AIBackendError>? {
         switch self {
-        case let .gemini(model, apiKey):
+        case let .gemini(model, apiKey, _):
             return await GeminiClient.planQueries(
                 programName: programName,
                 modelID: model.id,
@@ -183,12 +209,13 @@ enum ActiveAIVisionBackend: Sendable {
         candidates: [ZenImageInput]
     ) async -> Result<[ZenRankedCandidate], AIBackendError>? {
         switch self {
-        case let .gemini(model, apiKey):
+        case let .gemini(model, apiKey, useDecisionRanking):
             return await GeminiClient.rankCandidates(
                 programName: programName,
                 candidates: candidates,
                 modelID: model.id,
-                apiKey: apiKey
+                apiKey: apiKey,
+                useDecisionModel: useDecisionRanking
             )?.mapError(AIBackendError.init(gemini:))
         case let .openCodeZen(model, token):
             return await OpenCodeZenClient.rankCandidates(
@@ -205,7 +232,7 @@ enum ActiveAIVisionBackend: Sendable {
         detectedBarcodes: [String]
     ) async -> Result<ExtractedCardFields, AIBackendError>? {
         switch self {
-        case let .gemini(model, apiKey):
+        case let .gemini(model, apiKey, _):
             return await GeminiClient.extractCardFields(
                 from: images,
                 detectedBarcodes: detectedBarcodes,
@@ -250,9 +277,41 @@ enum GeminiClient {
         programName: String,
         candidates: [ZenImageInput],
         modelID: String,
-        apiKey: String
+        apiKey: String,
+        useDecisionModel: Bool = true
     ) async -> Result<[ZenRankedCandidate], GeminiError>? {
         guard !candidates.isEmpty else { return .failure(.invalidResponse) }
+
+        if useDecisionModel,
+           let decisionRequest = try? makeGeminiDecisionVisualRankRequest(
+               programName: programName,
+               candidates: candidates,
+               apiKey: apiKey
+           ) {
+            guard let raw = await perform(decisionRequest, modelID: GeminiCatalog.decisionModelID, operation: "rankCandidatesDecision") else {
+                return nil
+            }
+            switch raw {
+            case let .success((status, data)):
+                let decisionResult = extractGeminiDecisionVisualRanking(
+                    status: status,
+                    body: data,
+                    candidateCount: candidates.count
+                )
+                switch decisionResult {
+                case let .success(ranked):
+                    return .success(combineVisualAndLocalScores(ranked, candidates: candidates))
+                case .failure(.unauthorized), .failure(.forbidden), .failure(.rateLimited):
+                    return decisionResult
+                case let .failure(error):
+                    let preview = String(data: data.prefix(240), encoding: .utf8) ?? ""
+                    logger.notice("gemini-decision-1 unavailable (\(String(describing: error), privacy: .public), HTTP \(status)); falling back to \(modelID, privacy: .public). body=\(preview, privacy: .public)")
+                }
+            case let .failure(error):
+                logger.notice("gemini-decision-1 network error (\(String(describing: error), privacy: .public)); falling back to \(modelID, privacy: .public)")
+            }
+        }
+
         guard let httpRequest = try? makeGeminiVisualRankRequest(
             programName: programName,
             candidates: candidates,

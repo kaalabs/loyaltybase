@@ -153,16 +153,7 @@ public func makeZenCardExtractionRequest(
         guard let jpeg = makeVisionThumbnailJPEG(image, maxDimension: 1280, quality: 0.82) else {
             throw ZenError.invalidResponse
         }
-        let title: String
-        if images.count == 1 {
-            title = "Scanned loyalty card"
-        } else if idx == 0 {
-            title = "Scanned loyalty card (back / barcode side)"
-        } else if idx == 1 {
-            title = "Scanned loyalty card (front / artwork side)"
-        } else {
-            title = "Scanned loyalty card (side \(idx + 1))"
-        }
+        let title = AIPrompts.cardSideTitle(index: idx, totalCount: images.count)
         inputs.append(ZenImageInput(
             index: idx,
             title: title,
@@ -172,47 +163,23 @@ public func makeZenCardExtractionRequest(
         ))
     }
 
-    let systemPrompt = """
-    You extract structured loyalty card details from one or more photos or screenshots of a physical or digital loyalty/membership card.
-    Return ONLY a valid JSON object with these exact keys:
-    {
-      "programName": "string or null",
-      "memberName": "string or null",
-      "cardNumber": "string or null",
-      "expiryMonth": integer 1-12 or null,
-      "expiryYear": 4-digit integer or null
-    }
-    Rules:
-    - If multiple images are attached, they show different sides (front and back) of the SAME loyalty card; combine details visible on either side (for example, member name or brand on the front with barcode/number on the back).
-    - programName: official brand/program name (e.g. "Albert Heijn", "IKEA Family", "Flying Blue"), max 80 characters.
-    - memberName: cardholder's name if printed on either side of the card, otherwise null. Never invent a name.
-    - cardNumber: membership/card number using printable ASCII only (spaces and hyphens allowed), max 48 characters. If a machine-decoded barcode value is supplied below, treat its characters as authoritative; you may include visual spacing printed on the card only if removing spaces matches the decoded barcode exactly.
-    - expiryMonth & expiryYear: provide both if an expiry / valid-thru date is visible on either side (expand 2-digit years like 08/28 to 2028), otherwise set both to null.
-    - Set any field that is not clearly visible to null. Do not guess or fabricate values.
-    """
-
-    let barcodeNote: String
-    if detectedBarcodes.isEmpty {
-        barcodeNote = "On-device barcode scanner: no barcode detected."
-    } else {
-        barcodeNote = "On-device barcode scanner decoded: \(detectedBarcodes.joined(separator: ", "))"
-    }
-
-    let sideNote: String
-    if images.count > 1 {
-        let sideLabels = inputs.map { "Candidate \($0.index): \($0.title)" }.joined(separator: "\n")
-        sideNote = """
-        Extract and combine the loyalty card fields from the attached front and back card images:
-        \(sideLabels)
+    let systemPrompt = AIPrompts.zenSystemPrompt(
+        AIPrompts.cardExtractionSystemPrompt,
+        jsonFormatHint: """
+        {
+          "programName": "string or null",
+          "memberName": "string or null",
+          "cardNumber": "string or null",
+          "expiryMonth": integer 1-12 or null,
+          "expiryYear": 4-digit integer or null
+        }
         """
-    } else {
-        sideNote = "Extract the loyalty card fields from the attached image."
-    }
+    )
 
-    let userPrompt = """
-    \(sideNote)
-    \(barcodeNote)
-    """
+    let userPrompt = AIPrompts.cardExtractionClosingPrompt(
+        sideCount: inputs.count,
+        detectedBarcodes: detectedBarcodes
+    )
 
     return try makeZenInferenceRequest(
         model: model,
@@ -220,9 +187,12 @@ public func makeZenCardExtractionRequest(
         systemPrompt: systemPrompt,
         userText: userPrompt,
         images: inputs,
+        imageDetail: .high,
+        imageLabel: { "\($0.title):" },
         maxTokens: 1536,
         timeout: 45,
-        preferJSON: true
+        preferJSON: true,
+        jsonSchema: AIPrompts.cardExtractionSchema(useAnyOfNullability: true)
     )
 }
 

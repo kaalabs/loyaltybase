@@ -341,25 +341,20 @@ public func combineVisualAndLocalScores(
 }
 
 public func makeZenQueryPlanRequest(programName: String, model: ZenModel, token: String) throws -> ZenHTTPRequest {
-    let trimmed = programName.trimmingCharacters(in: .whitespacesAndNewlines)
-    let systemPrompt = """
-    You help a macOS loyalty card app find the cleanest loyalty card graphic for a program.
-    Return ONLY JSON: {"queries":["query 1","query 2"]} (plain unquoted strings — NO double quotes inside queries and NO site: operators).
-    CRITICAL: Preserve the EXACT spelling of the program name in every query. NEVER translate, anglicize, respell, or autocorrect it (for example, keep "Bever" literally as "Bever", NEVER "Beaver").
-    Provide 2 complementary queries:
-    1. Exact program name + official loyalty/membership card front (use the brand's local/native card term if non-English, e.g. "Bever klantenkaart", "Albert Heijn Bonuskaart", "IKEA Family card").
-    2. Exact program name + clean official logo (e.g. "\(trimmed) logo").
-    """
-    let userPrompt = "Loyalty program name (keep exact spelling): \(trimmed)"
+    let systemPrompt = AIPrompts.zenSystemPrompt(
+        AIPrompts.queryPlanSystemPrompt,
+        jsonFormatHint: #"{"queries":["query 1","query 2"]}"#
+    )
     return try makeZenInferenceRequest(
         model: model,
         token: token,
         systemPrompt: systemPrompt,
-        userText: userPrompt,
+        userText: AIPrompts.queryPlanUserPrompt(programName: programName),
         images: [],
         maxTokens: 1024,
         timeout: 25,
-        preferJSON: true
+        preferJSON: true,
+        jsonSchema: AIPrompts.queryPlanSchema(includeArrayBounds: false)
     )
 }
 
@@ -369,31 +364,14 @@ public func makeZenVisualRankRequest(
     model: ZenModel,
     token: String
 ) throws -> ZenHTTPRequest {
-    let trimmed = programName.trimmingCharacters(in: .whitespacesAndNewlines)
-    let systemPrompt = """
-    Each attached image is an actual rendered preview of a printed loyalty card for "\(trimmed)" (already center-cropped to ID-1 card size with the white barcode strip and name overlaid).
-    Score each rendered card preview on 3 criteria:
-    - brand (0-40): Must match the EXACT brand name "\(trimmed)" (0 if wrong brand, unrelated, or a translation/lookalike spelling such as "Beaver" when asked for "Bever").
-    - clean (0-35): Looks clean, sharp, and uncluttered with the barcode strip (penalize busy/noisy backgrounds, clipped logos, watermarks, or hand-held photos).
-    - fit (0-25): Looks like a sharp, well-composed loyalty card front — BOTH clean official card designs AND clean, well-framed brand logos on an uncluttered background score high here (penalize clipped/cut-off logos, tiny unreadable icons, or random storefronts).
-
-    Return ONLY raw JSON (no markdown fences, no commentary):
-    {"ranked":[{"index":0,"brand":36,"clean":30,"fit":22,"reason":"Short 3-6 word reason"}]}
-    Include every candidate index from 0 to \(max(0, candidates.count - 1)) sorted best to worst.
-    """
-
-    let metadataLines = candidates.map { item in
-        let ratio = item.pixelHeight > 0 ? String(format: "%.2f", Double(item.pixelWidth) / Double(item.pixelHeight)) : "?"
-        let cleanTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let titlePart = cleanTitle.isEmpty ? "untitled" : cleanTitle
-        return "Candidate \(item.index): \(item.pixelWidth)x\(item.pixelHeight) (aspect \(ratio)) — \(titlePart)"
-    }.joined(separator: "\n")
-
-    let userPrompt = """
-    Program: \(trimmed)
-    Candidates attached in index order:
-    \(metadataLines)
-    """
+    let systemPrompt = AIPrompts.zenSystemPrompt(
+        AIPrompts.visualRankSystemPrompt,
+        jsonFormatHint: #"{"ranked":[{"index":0,"reason":"Crisp official card front","brand":36,"clean":30,"fit":22}]}"#
+    )
+    let userPrompt = AIPrompts.visualRankClosingPrompt(
+        programName: programName,
+        candidateCount: candidates.count
+    )
 
     return try makeZenInferenceRequest(
         model: model,
@@ -401,9 +379,12 @@ public func makeZenVisualRankRequest(
         systemPrompt: systemPrompt,
         userText: userPrompt,
         images: candidates,
+        imageDetail: .low,
+        imageLabel: AIPrompts.visualRankCandidateLabel,
         maxTokens: 4096,
         timeout: 60,
-        preferJSON: true
+        preferJSON: true,
+        jsonSchema: AIPrompts.visualRankSchema()
     )
 }
 
@@ -535,9 +516,15 @@ func makeZenInferenceRequest(
     systemPrompt: String,
     userText: String,
     images: [ZenImageInput],
+    imageDetail: AIImageDetail = .high,
+    imageLabel: (ZenImageInput) -> String = { item in
+        let clean = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? "Image \(item.index):" : "\(clean):"
+    },
     maxTokens: Int,
     timeout: TimeInterval,
-    preferJSON: Bool = false
+    preferJSON: Bool = false,
+    jsonSchema: AIStructuredSchema? = nil
 ) throws -> ZenHTTPRequest {
     let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
     var headers: [String: String] = [
@@ -552,14 +539,19 @@ func makeZenInferenceRequest(
     switch model.apiFamily {
     case .chatCompletions:
         url = URL(string: "\(ZenCatalog.inferenceBaseURL)/openai/v1/chat/completions")!
-        var userContent: [[String: Any]] = [["type": "text", "text": userText]]
+        // Place labeled images before the concluding task text (recommended for multimodal models).
+        var userContent: [[String: Any]] = []
         for image in images {
-            userContent.append(["type": "text", "text": "Candidate \(image.index):"])
+            userContent.append(["type": "text", "text": imageLabel(image)])
             userContent.append([
                 "type": "image_url",
-                "image_url": ["url": "data:image/jpeg;base64,\(image.jpegBase64)"],
+                "image_url": [
+                    "url": "data:image/jpeg;base64,\(image.jpegBase64)",
+                    "detail": imageDetail.rawValue,
+                ],
             ])
         }
+        userContent.append(["type": "text", "text": userText])
         let userMessageContent: Any = images.isEmpty ? userText : userContent
         payload = [
             "model": model.id,
@@ -569,17 +561,31 @@ func makeZenInferenceRequest(
                 ["role": "user", "content": userMessageContent],
             ],
         ]
+        if let jsonSchema {
+            payload["response_format"] = [
+                "type": "json_schema",
+                "json_schema": [
+                    "name": jsonSchema.name,
+                    "strict": true,
+                    "schema": jsonSchema.schema,
+                ],
+            ]
+        } else if preferJSON {
+            payload["response_format"] = ["type": "json_object"]
+        }
 
     case .responses:
         url = URL(string: "\(ZenCatalog.inferenceBaseURL)/openai/v1/responses")!
-        var content: [[String: Any]] = [["type": "input_text", "text": userText]]
+        var content: [[String: Any]] = []
         for image in images {
-            content.append(["type": "input_text", "text": "Candidate \(image.index):"])
+            content.append(["type": "input_text", "text": imageLabel(image)])
             content.append([
                 "type": "input_image",
                 "image_url": "data:image/jpeg;base64,\(image.jpegBase64)",
+                "detail": imageDetail.rawValue,
             ])
         }
+        content.append(["type": "input_text", "text": userText])
         payload = [
             "model": model.id,
             "instructions": systemPrompt,
@@ -591,13 +597,23 @@ func makeZenInferenceRequest(
         if let effort = model.lowReasoningEffort {
             payload["reasoning"] = ["effort": effort]
         }
+        if let jsonSchema {
+            payload["text"] = [
+                "format": [
+                    "type": "json_schema",
+                    "name": jsonSchema.name,
+                    "strict": true,
+                    "schema": jsonSchema.schema,
+                ],
+            ]
+        }
 
     case .messages:
         url = URL(string: "\(ZenCatalog.inferenceBaseURL)/anthropic/v1/messages")!
         headers["anthropic-version"] = "2023-06-01"
-        var content: [[String: Any]] = [["type": "text", "text": userText]]
+        var content: [[String: Any]] = []
         for image in images {
-            content.append(["type": "text", "text": "Candidate \(image.index):"])
+            content.append(["type": "text", "text": imageLabel(image)])
             content.append([
                 "type": "image",
                 "source": [
@@ -607,6 +623,7 @@ func makeZenInferenceRequest(
                 ],
             ])
         }
+        content.append(["type": "text", "text": userText])
         let userMessageContent: Any = images.isEmpty ? userText : content
         payload = [
             "model": model.id,
@@ -616,13 +633,21 @@ func makeZenInferenceRequest(
                 ["role": "user", "content": userMessageContent],
             ],
         ]
+        if let jsonSchema {
+            payload["output_config"] = [
+                "format": [
+                    "type": "json_schema",
+                    "schema": jsonSchema.schema,
+                ],
+            ]
+        }
 
     case .generateContent:
         let encodedID = model.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? model.id
         url = URL(string: "\(ZenCatalog.inferenceBaseURL)/google/v1beta/models/\(encodedID):generateContent")!
-        var parts: [[String: Any]] = [["text": userText]]
+        var parts: [[String: Any]] = []
         for image in images {
-            parts.append(["text": "Candidate \(image.index):"])
+            parts.append(["text": imageLabel(image)])
             parts.append([
                 "inlineData": [
                     "mimeType": "image/jpeg",
@@ -630,8 +655,12 @@ func makeZenInferenceRequest(
                 ],
             ])
         }
+        parts.append(["text": userText])
         var generationConfig: [String: Any] = ["maxOutputTokens": maxTokens]
-        if preferJSON {
+        if let jsonSchema {
+            generationConfig["responseMimeType"] = "application/json"
+            generationConfig["responseJsonSchema"] = jsonSchema.schema
+        } else if preferJSON {
             generationConfig["responseMimeType"] = "application/json"
         }
         payload = [

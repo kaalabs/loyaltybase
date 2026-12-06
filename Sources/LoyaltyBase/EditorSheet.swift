@@ -1132,7 +1132,7 @@ struct EditorSheet: View {
                 return
             }
 
-            searchStatus = "Ranking \(rawCandidates.count) graphics with \(activeBackend.modelDisplayName)…"
+            searchStatus = "Ranking \(rawCandidates.count) graphics with \(activeBackend.rankingModelDisplayName)…"
 
             let previewMember = editor.draft.memberName.trimmingCharacters(in: .whitespacesAndNewlines)
             let previewNumber = editor.draft.cardNumber.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -124,6 +124,38 @@ final class OpenCodeZenTests: XCTestCase {
                 XCTAssertEqual(request.headers["anthropic-version"], "2023-06-01")
             }
 
+            // Verify native strict JSON schema enforcement across all 4 API families
+            let reqJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+            switch model.apiFamily {
+            case .chatCompletions:
+                let rf = try XCTUnwrap(reqJSON["response_format"] as? [String: Any])
+                XCTAssertEqual(rf["type"] as? String, "json_schema")
+                let js = try XCTUnwrap(rf["json_schema"] as? [String: Any])
+                XCTAssertEqual(js["strict"] as? Bool, true)
+                let schema = try XCTUnwrap(js["schema"] as? [String: Any])
+                XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
+            case .responses:
+                let textCfg = try XCTUnwrap(reqJSON["text"] as? [String: Any])
+                let fmt = try XCTUnwrap(textCfg["format"] as? [String: Any])
+                XCTAssertEqual(fmt["type"] as? String, "json_schema")
+                XCTAssertEqual(fmt["strict"] as? Bool, true)
+                let schema = try XCTUnwrap(fmt["schema"] as? [String: Any])
+                XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
+            case .messages:
+                let outputCfg = try XCTUnwrap(reqJSON["output_config"] as? [String: Any])
+                let fmt = try XCTUnwrap(outputCfg["format"] as? [String: Any])
+                XCTAssertEqual(fmt["type"] as? String, "json_schema")
+                let schema = try XCTUnwrap(fmt["schema"] as? [String: Any])
+                XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
+                let props = try XCTUnwrap(schema["properties"] as? [String: [String: Any]])
+                XCTAssertNil(props["queries"]?["minItems"], "Anthropic strict schema must omit unsupported minItems")
+            case .generateContent:
+                let genCfg = try XCTUnwrap(reqJSON["generationConfig"] as? [String: Any])
+                XCTAssertEqual(genCfg["responseMimeType"] as? String, "application/json")
+                let schema = try XCTUnwrap(genCfg["responseJsonSchema"] as? [String: Any])
+                XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
+            }
+
             let extracted = extractZenResponseText(apiFamily: model.apiFamily, status: 200, body: responseBody)
             guard case let .success(text) = extracted else {
                 return XCTFail("Expected success for \(model.apiFamily), got \(extracted)")
@@ -157,6 +189,33 @@ final class OpenCodeZenTests: XCTestCase {
             let bodyString = try XCTUnwrap(String(data: request.body, encoding: .utf8))
             XCTAssertTrue(bodyString.contains("AAAA"), "Missing base64 image payload for \(model.apiFamily)")
             XCTAssertTrue(bodyString.contains("856x540"), "Missing dimensions metadata for \(model.apiFamily)")
+
+            let reqJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+            switch model.apiFamily {
+            case .chatCompletions:
+                let messages = try XCTUnwrap(reqJSON["messages"] as? [[String: Any]])
+                XCTAssertFalse((messages[0]["content"] as? String ?? "").contains("Albert Heijn"))
+                let content = try XCTUnwrap(messages[1]["content"] as? [[String: Any]])
+                XCTAssertEqual(content.last?["type"] as? String, "text")
+                let img = try XCTUnwrap(content.first { ($0["type"] as? String) == "image_url" }?["image_url"] as? [String: Any])
+                XCTAssertEqual(img["detail"] as? String, "low")
+            case .responses:
+                XCTAssertFalse((reqJSON["instructions"] as? String ?? "").contains("Albert Heijn"))
+                let input = try XCTUnwrap(reqJSON["input"] as? [[String: Any]])
+                let content = try XCTUnwrap(input.first?["content"] as? [[String: Any]])
+                XCTAssertEqual(content.last?["type"] as? String, "input_text")
+                let img = try XCTUnwrap(content.first { ($0["type"] as? String) == "input_image" })
+                XCTAssertEqual(img["detail"] as? String, "low")
+            case .messages:
+                XCTAssertFalse((reqJSON["system"] as? String ?? "").contains("Albert Heijn"))
+                let messages = try XCTUnwrap(reqJSON["messages"] as? [[String: Any]])
+                let content = try XCTUnwrap(messages.first?["content"] as? [[String: Any]])
+                XCTAssertEqual(content.last?["type"] as? String, "text")
+            case .generateContent:
+                let contents = try XCTUnwrap(reqJSON["contents"] as? [[String: Any]])
+                let parts = try XCTUnwrap(contents.first?["parts"] as? [[String: Any]])
+                XCTAssertNotNil(parts.last?["text"] as? String)
+            }
         }
     }
 

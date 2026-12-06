@@ -7,9 +7,14 @@ final class GeminiTests: XCTestCase {
     func testCatalogDefaultsAndResolution() {
         XCTAssertEqual(GeminiCatalog.defaultVisionModelID, "gemini-4-hydrogen")
         XCTAssertEqual(GeminiCatalog.defaultImageModelID, "gemini-nano-banana-2.1")
+        XCTAssertEqual(GeminiCatalog.decisionModelID, "gemini-decision-1")
         XCTAssertEqual(
             GeminiCatalog.interactionsURL.absoluteString,
             "https://generativelanguage.googleapis.com/v1beta/interactions"
+        )
+        XCTAssertEqual(
+            GeminiCatalog.decisionsURL.absoluteString,
+            "https://generativelanguage.googleapis.com/v1beta/decisions"
         )
 
         XCTAssertEqual(GeminiCatalog.resolveVisionModel(id: "").id, "gemini-4-hydrogen")
@@ -155,13 +160,41 @@ final class GeminiTests: XCTestCase {
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
         XCTAssertEqual(json["model"] as? String, "gemini-4-hydrogen")
         XCTAssertEqual(json["store"] as? Bool, false)
-        XCTAssertNotNil(json["system_instruction"] as? String)
+        let systemInstruction = try XCTUnwrap(json["system_instruction"] as? String)
+        let otherReq = try makeGeminiQueryPlanRequest(
+            programName: "Stena Line",
+            modelID: "gemini-4-hydrogen",
+            apiKey: "AIzaTestKey123"
+        )
+        let otherJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: otherReq.body) as? [String: Any])
+        XCTAssertEqual(systemInstruction, otherJSON["system_instruction"] as? String, "System prompt should remain byte-identical across program names for prefix caching")
+        XCTAssertFalse(systemInstruction.contains("Stena Line"))
+        let inputText = try XCTUnwrap(json["input"] as? String)
+        XCTAssertTrue(inputText.contains("<program_name>Albert Heijn</program_name>"))
+
+        let genConfig = try XCTUnwrap(json["generation_config"] as? [String: Any])
+        XCTAssertEqual(genConfig["thinking_level"] as? String, "low")
+        XCTAssertNil(genConfig["max_output_tokens"], "Gemini 4 should not set low hardcoded max_output_tokens")
 
         let format = try XCTUnwrap(json["response_format"] as? [String: Any])
         XCTAssertEqual(format["type"] as? String, "text")
         XCTAssertEqual(format["mime_type"] as? String, "application/json")
         let schema = try XCTUnwrap(format["schema"] as? [String: Any])
         XCTAssertEqual(schema["required"] as? [String], ["queries"])
+        XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
+        let properties = try XCTUnwrap(schema["properties"] as? [String: [String: Any]])
+        XCTAssertEqual(properties["queries"]?["minItems"] as? Int, 2)
+        XCTAssertEqual(properties["queries"]?["maxItems"] as? Int, 2)
+
+        // Flash-Lite uses "minimal" thinking for lightweight query planning
+        let liteReq = try makeGeminiQueryPlanRequest(
+            programName: "Albert Heijn",
+            modelID: "gemini-3.5-flash-lite",
+            apiKey: "AIzaTestKey123"
+        )
+        let liteJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: liteReq.body) as? [String: Any])
+        let liteConfig = try XCTUnwrap(liteJSON["generation_config"] as? [String: Any])
+        XCTAssertEqual(liteConfig["thinking_level"] as? String, "minimal")
     }
 
     func testVisualRankRequestEmbedsInlineImagesAndSchema() throws {
@@ -178,16 +211,96 @@ final class GeminiTests: XCTestCase {
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
         XCTAssertEqual(json["model"] as? String, "gemini-3.5-flash-lite")
         XCTAssertEqual(json["store"] as? Bool, false)
+        let systemInstruction = try XCTUnwrap(json["system_instruction"] as? String)
+        XCTAssertFalse(systemInstruction.contains("Albert Heijn"), "Visual rank system prompt should remain static")
+
+        let genConfig = try XCTUnwrap(json["generation_config"] as? [String: Any])
+        XCTAssertEqual(genConfig["thinking_level"] as? String, "low")
+        XCTAssertNil(genConfig["max_output_tokens"])
 
         let input = try XCTUnwrap(json["input"] as? [[String: Any]])
         let imageBlocks = input.filter { ($0["type"] as? String) == "image" }
         XCTAssertEqual(imageBlocks.count, 2)
         XCTAssertEqual(imageBlocks[0]["mime_type"] as? String, "image/jpeg")
+        XCTAssertEqual(imageBlocks[0]["resolution"] as? String, "low")
         XCTAssertEqual(imageBlocks[0]["data"] as? String, "AAAA")
+        XCTAssertEqual(imageBlocks[1]["resolution"] as? String, "low")
         XCTAssertEqual(imageBlocks[1]["data"] as? String, "BBBB")
+
+        // Concluding instruction block appears after the images
+        let closingText = try XCTUnwrap(input.last?["text"] as? String)
+        XCTAssertTrue(closingText.contains("<program_name>Albert Heijn</program_name>"))
+        XCTAssertTrue(closingText.contains("ascending index order"))
 
         let format = try XCTUnwrap(json["response_format"] as? [String: Any])
         XCTAssertEqual(format["mime_type"] as? String, "application/json")
+        let schema = try XCTUnwrap(format["schema"] as? [String: Any])
+        XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
+    }
+
+    func testDecisionVisualRankRequestAndCalibratedExtraction() throws {
+        let candidates = [
+            ZenImageInput(index: 0, title: "Random beaver photo", pixelWidth: 800, pixelHeight: 500, jpegBase64: "AAAA"),
+            ZenImageInput(index: 1, title: "Bever klantenkaart", pixelWidth: 856, pixelHeight: 540, jpegBase64: "BBBB"),
+            ZenImageInput(index: 2, title: "Bever logo", pixelWidth: 700, pixelHeight: 450, jpegBase64: "CCCC"),
+        ]
+        let request = try makeGeminiDecisionVisualRankRequest(
+            programName: "Bever",
+            candidates: candidates,
+            apiKey: "  AIzaDecision  "
+        )
+        XCTAssertEqual(request.url.absoluteString, "https://generativelanguage.googleapis.com/v1beta/decisions")
+        XCTAssertEqual(request.headers["x-goog-api-key"], "AIzaDecision")
+
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        XCTAssertEqual(json["model"] as? String, "gemini-decision-1")
+
+        let input = try XCTUnwrap(json["input"] as? [[String: Any]])
+        let imageBlocks = input.filter { ($0["type"] as? String) == "image" }
+        XCTAssertEqual(imageBlocks.count, 3)
+        XCTAssertTrue(imageBlocks.allSatisfy { ($0["resolution"] as? String) == "low" })
+
+        let questions = try XCTUnwrap(json["questions"] as? [String: [String: Any]])
+        XCTAssertEqual(questions.count, 9)
+        let q1Brand = try XCTUnwrap(questions["c1_brand"])
+        XCTAssertEqual(q1Brand["type"] as? String, "score")
+        XCTAssertEqual((q1Brand["criteria"] as? [String])?.count, 4)
+        XCTAssertTrue((q1Brand["instructions"] as? String)?.contains("Candidate 1") == true)
+        XCTAssertTrue((q1Brand["instructions"] as? String)?.contains("Bever") == true)
+
+        // Parse calibrated Decision 1 answers:
+        // Candidate 0 is very clean/well-framed but off-brand (brand score 0.3/3 -> 4/40 -> capped at 4)
+        // Candidate 1 is an official card (2.9/3 brand, 2.8/3 clean, 2.7/3 fit -> ~94)
+        // Candidate 2 is a clean logo (2.6/3 brand, 2.5/3 clean, 2.4/3 fit -> ~84)
+        let responseBody = #"""
+        {
+          "answers": {
+            "c0_brand": {"type": "score", "score": 0.3, "confidence": 0.91},
+            "c0_clean": {"type": "score", "score": 2.9, "confidence": 0.94},
+            "c0_fit":   {"type": "score", "score": 2.8, "confidence": 0.89},
+            "c1_brand": {"type": "score", "score": 2.9, "confidence": 0.95},
+            "c1_clean": {"type": "score", "score": 2.8, "confidence": 0.90},
+            "c1_fit":   {"type": "score", "score": 2.7, "confidence": 0.88},
+            "c2_brand": {"type": "score", "score": 2.6, "confidence": 0.82},
+            "c2_clean": {"type": "score", "score": 2.5, "confidence": 0.84},
+            "c2_fit":   {"type": "score", "score": 2.4, "confidence": 0.80}
+          }
+        }
+        """#.data(using: .utf8)!
+
+        guard case let .success(ranked) = extractGeminiDecisionVisualRanking(status: 200, body: responseBody, candidateCount: 3) else {
+            return XCTFail("Expected decision ranking success")
+        }
+        XCTAssertEqual(ranked.map(\.index), [1, 2, 0])
+        XCTAssertGreaterThanOrEqual(ranked[0].score, 90)
+        XCTAssertLessThan(ranked[2].score, 10, "Off-brand card should be capped by the brand < 20 gate")
+        XCTAssertEqual(ranked[2].reason, "Off-brand or unrelated graphic")
+        XCTAssertEqual(ranked[0].reason, "Crisp on-brand card design")
+
+        XCTAssertEqual(
+            extractGeminiDecisionVisualRanking(status: 401, body: Data(), candidateCount: 3),
+            .failure(.unauthorized)
+        )
     }
 
     func testCardExtractionRequestSupportsTwoSidesAndNullableSchema() throws {
@@ -200,17 +313,26 @@ final class GeminiTests: XCTestCase {
             apiKey: "AIzaScan"
         )
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+        let genConfig = try XCTUnwrap(json["generation_config"] as? [String: Any])
+        XCTAssertEqual(genConfig["thinking_level"] as? String, "low")
+        XCTAssertNil(genConfig["max_output_tokens"])
+
         let input = try XCTUnwrap(json["input"] as? [[String: Any]])
         let imageBlocks = input.filter { ($0["type"] as? String) == "image" }
         XCTAssertEqual(imageBlocks.count, 2)
+        XCTAssertTrue(imageBlocks.allSatisfy { ($0["resolution"] as? String) == "high" })
 
         let textJoined = input.compactMap { $0["text"] as? String }.joined(separator: "\n")
         XCTAssertTrue(textJoined.contains("2621100000004"))
         XCTAssertTrue(textJoined.contains("back / barcode side"))
         XCTAssertTrue(textJoined.contains("front / artwork side"))
+        // Closing barcode/extraction prompt appears after images
+        let lastText = try XCTUnwrap(input.last?["text"] as? String)
+        XCTAssertTrue(lastText.contains("<detected_barcodes>"))
 
         let format = try XCTUnwrap(json["response_format"] as? [String: Any])
         let schema = try XCTUnwrap(format["schema"] as? [String: Any])
+        XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
         let properties = try XCTUnwrap(schema["properties"] as? [String: [String: Any]])
         XCTAssertEqual(properties["programName"]?["type"] as? [String], ["string", "null"])
         XCTAssertEqual(properties["expiryMonth"]?["type"] as? [String], ["integer", "null"])
@@ -291,21 +413,52 @@ final class GeminiTests: XCTestCase {
         XCTAssertEqual(imageBlocks.count, 3, "Should cap visual references at 3")
         XCTAssertEqual(imageBlocks.compactMap { $0["data"] as? String }, ["REF1", "REF2", "REF3"])
 
-        let promptText = try XCTUnwrap(input.first?["text"] as? String)
+        let promptText = try XCTUnwrap(input.last?["text"] as? String)
         XCTAssertTrue(promptText.contains("#005A3C"))
         XCTAssertTrue(promptText.contains("Bold geometric sans-serif wordmark"))
         XCTAssertTrue(promptText.contains("Bever klantenkaart"))
+        XCTAssertTrue(promptText.contains("Verified brand visual identity from web search:"))
+        XCTAssertTrue(promptText.contains("bottom 55%"))
+
+        // Inferred (non-web) brief should not claim web verification
+        let inferredBrief = GeminiBrandStyleBrief(
+            foundOnWeb: false,
+            colors: ["Warm slate (#334155)"],
+            typography: "Clean sans-serif",
+            logoDescription: "Minimal monogram",
+            designCues: "Subtle geometric grid"
+        )
+        let inferredReq = try makeGeminiCardArtworkRequest(
+            programName: "Local Book Club",
+            brandBrief: inferredBrief,
+            useGoogleSearch: false,
+            modelID: "gemini-3.1-flash-lite-image",
+            apiKey: "AIzaArt"
+        )
+        let inferredJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: inferredReq.body) as? [String: Any])
+        let inferredPrompt = try XCTUnwrap(inferredJSON["input"] as? String)
+        XCTAssertTrue(inferredPrompt.contains("Suggested visual direction"))
+        XCTAssertFalse(inferredPrompt.contains("Verified brand visual identity"))
     }
 
     func testBrandStyleBriefRequestAndParser() throws {
         let req = try makeGeminiBrandStyleBriefRequest(programName: "Albert Heijn", apiKey: "AIzaBrief")
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: req.body) as? [String: Any])
         XCTAssertEqual(json["model"] as? String, "gemini-4-hydrogen")
+        let sys = try XCTUnwrap(json["system_instruction"] as? String)
+        let otherBriefReq = try makeGeminiBrandStyleBriefRequest(programName: "Stena Line", apiKey: "AIzaBrief")
+        let otherBriefJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: otherBriefReq.body) as? [String: Any])
+        XCTAssertEqual(sys, otherBriefJSON["system_instruction"] as? String, "Brand brief system prompt should be byte-identical across program names")
+        XCTAssertFalse(sys.contains("Stena Line"))
+        let genConfig = try XCTUnwrap(json["generation_config"] as? [String: Any])
+        XCTAssertEqual(genConfig["thinking_level"] as? String, "low")
+        XCTAssertNil(genConfig["max_output_tokens"])
         let tools = try XCTUnwrap(json["tools"] as? [[String: Any]])
         XCTAssertEqual(tools.first?["type"] as? String, "google_search")
 
         let briefJSON = #"""
         {
+          "foundOnWeb": true,
           "colors": ["Cyan blue (#00ADE6)", "White", "Dark navy"],
           "typography": "Friendly rounded lowercase sans-serif",
           "logoDescription": "Interlocking 'ah' monogram inside a rounded blue badge",
@@ -313,9 +466,22 @@ final class GeminiTests: XCTestCase {
         }
         """#
         let parsed = try XCTUnwrap(parseGeminiBrandStyleBrief(from: briefJSON))
+        XCTAssertTrue(parsed.foundOnWeb)
         XCTAssertEqual(parsed.colors.count, 3)
         XCTAssertTrue(parsed.promptSummary.contains("#00ADE6"))
         XCTAssertTrue(parsed.promptSummary.contains("Interlocking 'ah' monogram"))
+
+        let inferredJSON = #"""
+        {
+          "foundOnWeb": false,
+          "colors": ["Forest green (#1B4332)"],
+          "typography": "Clean sans-serif",
+          "logoDescription": "Simple pine leaf emblem",
+          "designCues": "Solid forest green backdrop"
+        }
+        """#
+        let parsedInferred = try XCTUnwrap(parseGeminiBrandStyleBrief(from: inferredJSON))
+        XCTAssertFalse(parsedInferred.foundOnWeb)
     }
 
     func testExtractInteractionImageCapturesGoogleSearchGroundingMetadata() throws {
@@ -387,9 +553,11 @@ final class GeminiTests: XCTestCase {
         XCTAssertEqual(json["model"] as? String, "gemini-nano-banana-2.1")
 
         let input = try XCTUnwrap(json["input"] as? [[String: Any]])
-        let text = try XCTUnwrap(input.first?["text"] as? String)
+        XCTAssertEqual(input.first?["type"] as? String, "image", "Source scan image should precede editing prompt")
+        let text = try XCTUnwrap(input.last?["text"] as? String)
         XCTAssertTrue(text.contains("IKEA Family"))
         XCTAssertTrue(text.contains("Alex Lind"))
+        XCTAssertTrue(text.contains("lower 55%"))
         let imageBlock = try XCTUnwrap(input.first { ($0["type"] as? String) == "image" })
         XCTAssertEqual(imageBlock["mime_type"] as? String, "image/jpeg")
         XCTAssertFalse((imageBlock["data"] as? String ?? "").isEmpty)
