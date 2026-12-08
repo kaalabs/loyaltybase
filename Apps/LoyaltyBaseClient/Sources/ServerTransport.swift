@@ -1,6 +1,9 @@
 import Foundation
+import OSLog
 import TailscaleKit
 import UIKit
+
+private let tailscaleLogger = Logger(subsystem: "app.loyaltybase.LoyaltyBaseClient", category: "Tailscale")
 
 protocol ServerTransport: Sendable {
     func data(for request: URLRequest) async throws -> (Data, URLResponse)
@@ -88,13 +91,17 @@ final class TailscaleSessionManager: ObservableObject {
         return appSupport.appending(path: "LoyaltyBaseClient/tailscale-state", directoryHint: .isDirectory)
     }
 
-    func start(controlURL: String?, authKey: String?) async {
-        let resolvedControl = {
-            let trimmed = controlURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return trimmed.isEmpty ? kDefaultControlURL : trimmed
-        }()
+    func isRunning(forControlURL controlURL: String?) -> Bool {
+        guard case .running = state, node != nil, proxiedSession != nil else {
+            return false
+        }
+        return activeControlURL == Self.normalizedControlURL(controlURL)
+    }
 
-        // Already running with matching control server.
+    func start(controlURL: String?, authKey: String?) async {
+        let resolvedControl = Self.normalizedControlURL(controlURL)
+
+        // Already started/running with matching control server.
         if node != nil, activeControlURL == resolvedControl {
             return
         }
@@ -103,6 +110,7 @@ final class TailscaleSessionManager: ObservableObject {
         state = .starting
         loginURL = nil
         activeControlURL = resolvedControl
+        tailscaleLogger.info("Starting embedded Tailscale node (controlURL: \(resolvedControl, privacy: .public))")
 
         do {
             try prepareStateDirectory()
@@ -119,42 +127,63 @@ final class TailscaleSessionManager: ObservableObject {
             self.node = createdNode
             self.localAPI = api
 
-            let consumer = IPNBusObserver(
-                onNotify: { [weak self] notify in
-                    Task { @MainActor [weak self] in
-                        await self?.handleIPNNotify(notify)
-                    }
-                },
-                onError: { [weak self] error in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.node != nil else { return }
-                        if case .running = self.state { return }
-                        self.state = .failed(error.localizedDescription)
-                    }
-                }
-            )
-
-            self.busProcessor = try await api.watchIPNBus(
-                mask: [.initialState, .noPrivateKeys],
-                consumer: consumer
-            )
+            await startWatchingIPNBus(api: api, node: createdNode)
 
             // Bring node up in background; watchIPNBus will report NeedsLogin or Running.
             self.upTask = Task { [weak self] in
                 do {
                     try await createdNode.up()
+                    tailscaleLogger.info("Embedded TailscaleNode.up() succeeded")
                     await self?.establishProxiedSession(for: createdNode)
                 } catch {
+                    tailscaleLogger.error("Embedded TailscaleNode.up() failed: \(error.localizedDescription, privacy: .public)")
                     await MainActor.run {
-                        guard let self, self.node != nil else { return }
+                        guard let self, self.node === createdNode else { return }
                         if case .needsLogin = self.state { return }
                         self.state = .failed(error.localizedDescription)
                     }
                 }
             }
         } catch {
+            tailscaleLogger.error("Could not start embedded Tailscale: \(error.localizedDescription, privacy: .public)")
             state = .failed("Could not start embedded Tailscale: \(error.localizedDescription)")
         }
+    }
+
+    private func startWatchingIPNBus(api: LocalAPIClient, node watchedNode: TailscaleNode) async {
+        let consumer = IPNBusObserver(
+            onNotify: { [weak self] notify in
+                Task { @MainActor [weak self] in
+                    await self?.handleIPNNotify(notify)
+                }
+            },
+            onError: { [weak self] error in
+                Task { @MainActor [weak self] in
+                    guard let self, self.node === watchedNode else { return }
+                    tailscaleLogger.info("IPNBus stream ended while state=\(String(describing: self.state), privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    // watch-ipn-bus long-poll can time out after 60s while waiting for interactive login;
+                    // quietly re-subscribe instead of failing the node.
+                    if case .running = self.state { return }
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard self.node === watchedNode, let currentAPI = self.localAPI else { return }
+                    await self.startWatchingIPNBus(api: currentAPI, node: watchedNode)
+                }
+            }
+        )
+
+        do {
+            self.busProcessor = try await api.watchIPNBus(
+                mask: [.initialState, .noPrivateKeys],
+                consumer: consumer
+            )
+        } catch {
+            tailscaleLogger.error("Failed to start IPNBus watcher: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private static func normalizedControlURL(_ controlURL: String?) -> String {
+        let trimmed = controlURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? kDefaultControlURL : trimmed
     }
 
     func stop() async {

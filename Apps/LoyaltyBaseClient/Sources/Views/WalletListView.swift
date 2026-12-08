@@ -106,8 +106,12 @@ struct WalletListView: View {
                 Text(syncEngine.pairingErrorMessage ?? "")
             }
             .onChange(of: syncEngine.status) { _, newStatus in
-                if case let .tailscaleLoginRequired(url) = newStatus, let url, activeLoginURL == nil {
-                    activeLoginURL = IdentifiableURL(url: url)
+                if case let .tailscaleLoginRequired(url) = newStatus, let url {
+                    if activeLoginURL?.url != url {
+                        activeLoginURL = IdentifiableURL(url: url)
+                    }
+                } else if activeLoginURL != nil {
+                    activeLoginURL = nil
                 }
             }
         }
@@ -132,7 +136,13 @@ struct WalletListView: View {
                 }
                 .buttonStyle(.borderedProminent)
             } else if syncEngine.pendingPairingURI != nil {
-                ProgressView("Connecting over Tailscale…")
+                VStack(spacing: 12) {
+                    ProgressView("Connecting over Tailscale…")
+                    Button("Cancel") {
+                        syncEngine.cancelPendingPairing()
+                    }
+                    .buttonStyle(.bordered)
+                }
             } else {
                 Button {
                     showScanner = true
@@ -194,9 +204,12 @@ struct WalletListView: View {
                 return "Online · Synced \(lastSynced.formatted(.relative(presentation: .named)))"
             }
             return "Online"
-        case let .offline(lastSynced, _):
+        case let .offline(lastSynced, reason):
             if let lastSynced {
                 return "Offline · Last synced \(lastSynced.formatted(.relative(presentation: .named)))"
+            }
+            if let reason, !reason.isEmpty {
+                return "Offline · \(reason)"
             }
             return "Offline"
         case .deviceRevoked:

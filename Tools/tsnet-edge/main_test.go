@@ -97,3 +97,23 @@ func TestEdgeProxyFailsClosedWhenWhoIsErrors(t *testing.T) {
 		t.Fatalf("expected JSON error body")
 	}
 }
+
+func TestIsValidOwnerLogin(t *testing.T) {
+	cases := []struct {
+		login string
+		fqdn  string
+		want  bool
+	}{
+		{"kaalabs@github", "loyaltybase.tailb31ee7.ts.net", true},
+		{"alice@example.com", "loyaltybase.tailb31ee7.ts.net", true},
+		{"loyaltybase.tailb31ee7.ts.net", "loyaltybase.tailb31ee7.ts.net", false},
+		{"other.tailb31ee7.ts.net", "loyaltybase.tailb31ee7.ts.net", false},
+		{"", "loyaltybase.tailb31ee7.ts.net", false},
+		{"   ", "loyaltybase.tailb31ee7.ts.net", false},
+	}
+	for _, tc := range cases {
+		if got := isValidOwnerLogin(tc.login, tc.fqdn); got != tc.want {
+			t.Errorf("isValidOwnerLogin(%q, %q) = %v, want %v", tc.login, tc.fqdn, got, tc.want)
+		}
+	}
+}

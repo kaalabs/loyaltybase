@@ -367,26 +367,26 @@ public final class EdgeSupervisor: ObservableObject {
             }
 
         case "https_disabled":
-            if let login = event.ownerLogin, !login.isEmpty {
-                try? store.setOwnerTailscaleLogin(login)
+            if let login = event.ownerLogin {
+                persistOwnerLoginIfAppropriate(login, fqdn: event.fqdn)
             }
             let message = event.message ?? "Enable MagicDNS and HTTPS Certificates in your Tailscale admin console."
             status = .httpsDisabled(
                 message: message,
-                ownerLogin: event.ownerLogin,
+                ownerLogin: (try? store.ownerTailscaleLogin()) ?? event.ownerLogin,
                 tailscaleIPs: event.tailscaleIPs ?? []
             )
 
         case "running":
             restartCount = 0
             lastError = nil
-            let owner = event.ownerLogin ?? ""
-            if !owner.isEmpty {
-                try? store.setOwnerTailscaleLogin(owner)
-            }
+            let fqdn = event.fqdn ?? ""
+            let emittedOwner = event.ownerLogin ?? ""
+            persistOwnerLoginIfAppropriate(emittedOwner, fqdn: fqdn)
+            let effectiveOwner = (try? store.ownerTailscaleLogin()) ?? emittedOwner
             let info = EdgeEndpointInfo(
-                fqdn: event.fqdn ?? "",
-                ownerLogin: owner,
+                fqdn: fqdn,
+                ownerLogin: effectiveOwner,
                 httpsEnabled: event.httpsEnabled ?? true,
                 tailscaleIPs: event.tailscaleIPs ?? []
             )
@@ -436,6 +436,40 @@ public final class EdgeSupervisor: ObservableObject {
             : stderrOutput
         lastError = message
         status = .failed(message)
+    }
+
+    private func persistOwnerLoginIfAppropriate(_ candidate: String, fqdn: String?) {
+        let normalizedFQDN = fqdn?.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
+        let existing = (try? store.ownerTailscaleLogin())?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let existingLooksLikeHostname = isLikelyTailscaleHostname(existing, fqdn: normalizedFQDN)
+
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, !isLikelyTailscaleHostname(trimmed, fqdn: normalizedFQDN) {
+            if existing.isEmpty || existingLooksLikeHostname {
+                try? store.setOwnerTailscaleLogin(trimmed)
+            }
+            return
+        }
+
+        // If the stored value was previously corrupted to a MagicDNS hostname and the helper
+        // emitted an empty or hostname-like login on warm restart, self-heal from an existing
+        // active paired device (which was already WhoIs-verified during pairing).
+        if existingLooksLikeHostname,
+           let devices = try? store.pairedDevices(),
+           let activeLogin = devices.first(where: {
+               $0.revokedAt == nil && !isLikelyTailscaleHostname($0.tailscaleLogin, fqdn: normalizedFQDN) && !$0.tailscaleLogin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+           })?.tailscaleLogin.trimmingCharacters(in: .whitespacesAndNewlines) {
+            try? store.setOwnerTailscaleLogin(activeLogin)
+        }
+    }
+
+    private func isLikelyTailscaleHostname(_ value: String, fqdn: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if !fqdn.isEmpty && trimmed.caseInsensitiveCompare(fqdn) == .orderedSame {
+            return true
+        }
+        return trimmed.lowercased().hasSuffix(".ts.net") && !trimmed.contains("@")
     }
 
     private func resolvedHelperURL(for configuration: EdgeConfiguration) -> URL {

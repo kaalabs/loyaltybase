@@ -1,6 +1,7 @@
 .superpowers/
 .worktrees/
 .build/
+.swiftpm/
 .DS_Store
 LoyaltyBase.app/
 Apps/LoyaltyBaseClient/Frameworks/TailscaleKit.xcframework/

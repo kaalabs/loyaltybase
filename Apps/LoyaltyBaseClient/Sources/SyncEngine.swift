@@ -1,7 +1,10 @@
 import Combine
 import Foundation
 import LoyaltyBaseCore
+import OSLog
 import UIKit
+
+private let syncLogger = Logger(subsystem: "app.loyaltybase.LoyaltyBaseClient", category: "Sync")
 
 enum WalletSyncStatus: Equatable {
     case unpaired
@@ -28,6 +31,7 @@ final class SyncEngine: ObservableObject {
     private let directTransport = DirectURLSessionTransport()
     private var sseTask: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
+    private var claimTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
     private var isActiveInForeground = false
 
@@ -74,6 +78,8 @@ final class SyncEngine: ObservableObject {
         sseTask = nil
         syncTask?.cancel()
         syncTask = nil
+        claimTask?.cancel()
+        claimTask = nil
 
         if !connectionStore.useSystemTailscaleVPN {
             Task {
@@ -85,7 +91,7 @@ final class SyncEngine: ObservableObject {
     func startTransportAndSync() {
         if connectionStore.useSystemTailscaleVPN {
             if let uri = pendingPairingURI {
-                Task { await claimPairing(uri: uri) }
+                triggerClaimPairing(uri: uri)
             } else if connectionStore.profile != nil {
                 triggerSyncAndSSE()
             }
@@ -93,6 +99,15 @@ final class SyncEngine: ObservableObject {
         }
 
         let controlURL = pendingPairingURI?.controlURL?.absoluteString ?? connectionStore.effectiveControlURL
+        if tailscaleManager.isRunning(forControlURL: controlURL) {
+            if let uri = pendingPairingURI {
+                triggerClaimPairing(uri: uri)
+            } else if connectionStore.profile != nil {
+                triggerSyncAndSSE()
+            }
+            return
+        }
+
         let authKey = (try? ClientKeychain.tailscaleAuthKeyStore.readToken())
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { $0.isEmpty ? nil : $0 }
@@ -109,6 +124,16 @@ final class SyncEngine: ObservableObject {
             connectionStore.customControlURL = control.absoluteString
         }
         startTransportAndSync()
+    }
+
+    func cancelPendingPairing() {
+        claimTask?.cancel()
+        claimTask = nil
+        pendingPairingURI = nil
+        pairingErrorMessage = nil
+        status = connectionStore.profile == nil
+            ? .unpaired
+            : .offline(lastSynced: cache.snapshot.lastSyncedAt, reason: nil)
     }
 
     func syncNow() async {
@@ -218,7 +243,7 @@ final class SyncEngine: ObservableObject {
             status = .tailscaleLoginRequired(url)
         case .running:
             if let uri = pendingPairingURI {
-                Task { await claimPairing(uri: uri) }
+                triggerClaimPairing(uri: uri)
             } else if connectionStore.profile != nil, isActiveInForeground {
                 triggerSyncAndSSE()
             }
@@ -228,6 +253,13 @@ final class SyncEngine: ObservableObject {
             } else {
                 pairingErrorMessage = message
             }
+        }
+    }
+
+    private func triggerClaimPairing(uri: PairingURI) {
+        claimTask?.cancel()
+        claimTask = Task { [weak self] in
+            await self?.claimPairing(uri: uri)
         }
     }
 
@@ -242,55 +274,79 @@ final class SyncEngine: ObservableObject {
         status = .syncing
         pairingErrorMessage = nil
 
-        do {
-            var request = URLRequest(url: uri.serverURL.appending(path: "api/v1/pair/claim"))
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let platform = UIDevice.current.userInterfaceIdiom == .pad ? "ipados" : "ios"
-            let payload = PairClaimRequestDTO(
-                code: uri.code,
-                deviceName: UIDevice.current.name,
-                platform: platform
-            )
-            request.httpBody = try SyncJSONCoding.makeEncoder().encode(payload)
+        let maxAttempts = 4
+        var lastTransportError: Error?
 
-            let (data, response) = try await transport.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                pairingErrorMessage = "Unexpected response from Mac server."
-                return
-            }
-            guard http.statusCode == 200 else {
-                pairingErrorMessage = "Pairing failed (HTTP \(http.statusCode)). Generate a fresh QR code on your Mac and try again."
+        for attempt in 1...maxAttempts {
+            if Task.isCancelled { return }
+            do {
+                syncLogger.info("Claiming pairing code from \(uri.serverURL.absoluteString, privacy: .public) (attempt \(attempt)/\(maxAttempts))")
+                var request = URLRequest(url: uri.serverURL.appending(path: "api/v1/pair/claim"))
+                request.httpMethod = "POST"
+                request.timeoutInterval = 20
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                let platform = UIDevice.current.userInterfaceIdiom == .pad ? "ipados" : "ios"
+                let payload = PairClaimRequestDTO(
+                    code: uri.code,
+                    deviceName: UIDevice.current.name,
+                    platform: platform
+                )
+                request.httpBody = try SyncJSONCoding.makeEncoder().encode(payload)
+
+                let (data, response) = try await transport.data(for: request)
+                guard let http = response as? HTTPURLResponse else {
+                    pairingErrorMessage = "Unexpected response from Mac server."
+                    pendingPairingURI = nil
+                    status = connectionStore.profile == nil ? .unpaired : .offline(lastSynced: cache.snapshot.lastSyncedAt, reason: nil)
+                    return
+                }
+                guard http.statusCode == 200 else {
+                    syncLogger.error("Pairing claim rejected with HTTP \(http.statusCode)")
+                    pairingErrorMessage = "Pairing failed (HTTP \(http.statusCode)). Generate a fresh QR code on your Mac and try again."
+                    pendingPairingURI = nil
+                    status = connectionStore.profile == nil ? .unpaired : .offline(lastSynced: cache.snapshot.lastSyncedAt, reason: nil)
+                    return
+                }
+
+                let claimed = try SyncJSONCoding.makeDecoder().decode(PairClaimResponseDTO.self, from: data)
+                guard claimed.serverID == uri.serverID else {
+                    pairingErrorMessage = "Server fingerprint mismatch."
+                    pendingPairingURI = nil
+                    status = connectionStore.profile == nil ? .unpaired : .offline(lastSynced: cache.snapshot.lastSyncedAt, reason: nil)
+                    return
+                }
+
+                try connectionStore.saveDeviceToken(claimed.deviceToken)
+                if cache.snapshot.serverID != claimed.serverID {
+                    cache.clearAll()
+                    cards = []
+                }
+                connectionStore.profile = PairedServerProfile(
+                    serverURL: uri.serverURL,
+                    serverID: claimed.serverID,
+                    deviceID: claimed.deviceID,
+                    controlURL: uri.controlURL
+                )
                 pendingPairingURI = nil
-                status = connectionStore.profile == nil ? .unpaired : .offline(lastSynced: cache.snapshot.lastSyncedAt, reason: nil)
+                syncLogger.info("Pairing succeeded for device \(claimed.deviceID.uuidString, privacy: .public)")
+                triggerSyncAndSSE()
                 return
+            } catch {
+                if Task.isCancelled { return }
+                lastTransportError = error
+                syncLogger.warning("Pairing attempt \(attempt) failed: \(error.localizedDescription, privacy: .public)")
+                if attempt < maxAttempts {
+                    // tsnet's SOCKS5 dialer has a 5s connect timeout; the first WireGuard peer handshake
+                    // right after Tailscale login can exceed 5s before succeeding on retry.
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                }
             }
-
-            let claimed = try SyncJSONCoding.makeDecoder().decode(PairClaimResponseDTO.self, from: data)
-            guard claimed.serverID == uri.serverID else {
-                pairingErrorMessage = "Server fingerprint mismatch."
-                pendingPairingURI = nil
-                return
-            }
-
-            try connectionStore.saveDeviceToken(claimed.deviceToken)
-            if cache.snapshot.serverID != claimed.serverID {
-                cache.clearAll()
-                cards = []
-            }
-            connectionStore.profile = PairedServerProfile(
-                serverURL: uri.serverURL,
-                serverID: claimed.serverID,
-                deviceID: claimed.deviceID,
-                controlURL: uri.controlURL
-            )
-            pendingPairingURI = nil
-            triggerSyncAndSSE()
-        } catch {
-            pairingErrorMessage = "Could not reach Mac server over Tailscale: \(error.localizedDescription)"
-            pendingPairingURI = nil
-            status = connectionStore.profile == nil ? .unpaired : .offline(lastSynced: cache.snapshot.lastSyncedAt, reason: nil)
         }
+
+        let detail = lastTransportError?.localizedDescription ?? "Unknown error"
+        pairingErrorMessage = "Could not reach Mac server over Tailscale: \(detail)"
+        pendingPairingURI = nil
+        status = connectionStore.profile == nil ? .unpaired : .offline(lastSynced: cache.snapshot.lastSyncedAt, reason: nil)
     }
 
     private func triggerSyncAndSSE() {

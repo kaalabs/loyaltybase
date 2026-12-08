@@ -152,4 +152,48 @@ final class EdgeSupervisorTests: XCTestCase {
 
         await supervisor.stop()
     }
+
+    func testSupervisorIgnoresHostnameOwnerLoginAndHealsCorruptedStore() async throws {
+        let dir = makeTempDir()
+        let store = try CardStore(directory: dir.appending(path: "store"))
+        // Simulate a corrupted store where a warm restart previously saved the MagicDNS FQDN.
+        try store.setOwnerTailscaleLogin("loyaltybase.tail999.ts.net")
+        _ = try store.registerPairedDevice(
+            name: "iPhone",
+            platform: "iOS",
+            tailscaleLogin: "remco@github",
+            tailscaleNodeID: "node-1",
+            rawBearerToken: "token-123"
+        )
+
+        let supervisor = EdgeSupervisor(store: store)
+        let mockHelper = try writeMockHelper(in: dir, script: """
+        #!/bin/sh
+        echo '{"event":"running","fqdn":"loyaltybase.tail999.ts.net","ownerLogin":"loyaltybase.tail999.ts.net","httpsEnabled":true,"tailscaleIPs":["100.64.0.9"]}'
+        cat >/dev/null
+        """)
+
+        let config = EdgeConfiguration(
+            stateDirectory: dir.appending(path: "ts-state"),
+            socketPath: dir.appending(path: "edge.sock").path,
+            serverVersion: "2.1.0",
+            helperURL: mockHelper,
+            maxAutoRestarts: 0
+        )
+
+        await supervisor.start(configuration: config)
+        let deadline = Date().addingTimeInterval(2.0)
+        while !supervisor.status.isRunning && Date() < deadline {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        XCTAssertEqual(try store.ownerTailscaleLogin(), "remco@github")
+        if case let .running(endpoint) = supervisor.status {
+            XCTAssertEqual(endpoint.ownerLogin, "remco@github")
+        } else {
+            XCTFail("Expected .running status, got \(supervisor.status)")
+        }
+
+        await supervisor.stop()
+    }
 }

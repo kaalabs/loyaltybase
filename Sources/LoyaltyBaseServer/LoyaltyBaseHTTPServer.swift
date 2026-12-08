@@ -425,6 +425,12 @@ private final class POSIXSocketChannel: ConnectionChannel, @unchecked Sendable {
     init(fd: Int32, ioQueue: DispatchQueue) {
         self.fd = fd
         self.ioQueue = ioQueue
+        // Accepted AF_UNIX sockets inherit O_NONBLOCK from the listener on macOS/BSD.
+        // Clear O_NONBLOCK so blocking read/write on ioQueue drains payloads > 8 KB cleanly.
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0, (flags & O_NONBLOCK) != 0 {
+            _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
+        }
         var noSigPipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
     }

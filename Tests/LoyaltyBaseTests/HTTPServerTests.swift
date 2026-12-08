@@ -383,6 +383,35 @@ final class HTTPServerTests: XCTestCase {
         XCTAssertEqual(info.serverVersion, "2.1.0")
         XCTAssertEqual(info.latestRevision, 0)
 
+        // Verify payloads larger than macOS's 8 KB AF_UNIX socket buffer transfer completely without EAGAIN truncation.
+        let largeNote = String(repeating: "A", count: 1500)
+        try await MainActor.run {
+            for i in 0..<12 {
+                _ = try store.save(
+                    draft: Self.draft("Program \(i)", "Member \(i)", number: "100000\(i)", note: largeNote),
+                    image: Self.pngImage(),
+                    replacing: nil
+                )
+            }
+        }
+        let changesRequest = [
+            "GET /api/v1/changes?since=0 HTTP/1.1",
+            "Host: localhost",
+            "X-LB-Edge-Secret: unix-secret",
+            "X-LB-TS-User-Login: owner@example.com",
+            "X-LB-TS-Is-Tagged: false",
+            "Authorization: Bearer \(token)",
+            "",
+            "",
+        ].joined(separator: "\r\n")
+        let rawChanges = try sendOverUnixSocket(path: socketPath, payload: Data(changesRequest.utf8))
+        let delimiter = Data([13, 10, 13, 10])
+        let sep = try XCTUnwrap(rawChanges.range(of: delimiter))
+        let changesBody = Data(rawChanges[sep.upperBound...])
+        XCTAssertGreaterThan(changesBody.count, 16 * 1024)
+        let decodedChanges = try SyncJSONCoding.makeDecoder().decode(ChangesResponseDTO.self, from: changesBody)
+        XCTAssertEqual(decodedChanges.upserted.count, 12)
+
         await server.stop()
         XCTAssertFalse(FileManager.default.fileExists(atPath: socketPath))
     }

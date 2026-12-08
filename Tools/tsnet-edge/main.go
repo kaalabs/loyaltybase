@@ -150,12 +150,29 @@ func peerIdentityFromWhoIs(resp *apitype.WhoIsResponse) (peerIdentity, error) {
 	}, nil
 }
 
-func ownerLoginFromStatus(st *ipnstate.Status) string {
+func isValidOwnerLogin(login, fqdn string) bool {
+	trimmed := strings.TrimSpace(login)
+	if trimmed == "" {
+		return false
+	}
+	if fqdn != "" && strings.EqualFold(trimmed, strings.TrimSuffix(fqdn, ".")) {
+		return false
+	}
+	if strings.HasSuffix(strings.ToLower(trimmed), ".ts.net") && !strings.Contains(trimmed, "@") {
+		return false
+	}
+	return true
+}
+
+func ownerLoginFromStatus(st *ipnstate.Status, fqdn string) string {
 	if st == nil || st.Self == nil {
 		return ""
 	}
 	if user, ok := st.User[st.Self.UserID]; ok {
-		return strings.TrimSpace(user.LoginName)
+		candidate := strings.TrimSpace(user.LoginName)
+		if isValidOwnerLogin(candidate, fqdn) {
+			return candidate
+		}
 	}
 	return ""
 }
@@ -279,13 +296,40 @@ func main() {
 		os.Exit(1)
 	}
 
-	ownerLogin := ownerLoginFromStatus(status)
+	domains := srv.CertDomains()
+	fqdn := ""
+	if len(domains) > 0 {
+		fqdn = strings.TrimSuffix(domains[0], ".")
+	}
+
+	ownerLogin := ownerLoginFromStatus(status, fqdn)
+	if ownerLogin == "" {
+		// On warm restart from cached state, wait briefly for the live netmap user profile.
+		deadline := time.Now().Add(4 * time.Second)
+		for ownerLogin == "" && time.Now().Before(deadline) && ctx.Err() == nil {
+			if len(status.TailscaleIPs) > 0 {
+				if who, err := lc.WhoIs(ctx, net.JoinHostPort(status.TailscaleIPs[0].String(), "1")); err == nil && who != nil && who.UserProfile != nil {
+					if candidate := strings.TrimSpace(who.UserProfile.LoginName); isValidOwnerLogin(candidate, fqdn) {
+						ownerLogin = candidate
+						break
+					}
+				}
+			}
+			if fresh, err := lc.Status(ctx); err == nil {
+				if candidate := ownerLoginFromStatus(fresh, fqdn); candidate != "" {
+					ownerLogin = candidate
+					break
+				}
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+
 	var ips []string
 	for _, ip := range status.TailscaleIPs {
 		ips = append(ips, ip.String())
 	}
 
-	domains := srv.CertDomains()
 	if len(domains) == 0 {
 		emitter.emit(statusEvent{
 			Event:        "https_disabled",
@@ -298,7 +342,6 @@ func main() {
 		return
 	}
 
-	fqdn := strings.TrimSuffix(domains[0], ".")
 	ln, err := srv.ListenTLS("tcp", ":443")
 	if err != nil {
 		emitter.emit(statusEvent{Event: "error", Message: fmt.Sprintf("Failed to bind Tailscale HTTPS listener: %v", err)})
@@ -306,6 +349,13 @@ func main() {
 	}
 	defer func() {
 		_ = ln.Close()
+	}()
+
+	// Pre-warm the Let's Encrypt certificate in the background so the first iOS TLS handshake is fast.
+	go func() {
+		warmCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		_, _, _ = lc.CertPair(warmCtx, fqdn)
 	}()
 
 	handler := newEdgeProxyHandler(*upstreamUnix, edgeSecret, func(reqCtx context.Context, remoteAddr string) (peerIdentity, error) {
