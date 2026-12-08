@@ -63,6 +63,16 @@ fi
 
 swift build -c release
 
+edge_helper_bin=""
+if [ -x "Tools/tsnet-edge/build.sh" ] && command -v go >/dev/null 2>&1; then
+    ./Tools/tsnet-edge/build.sh .build/helpers
+    edge_helper_bin=".build/helpers/loyaltybase-tsnet-edge"
+elif [ -x ".build/helpers/loyaltybase-tsnet-edge" ]; then
+    edge_helper_bin=".build/helpers/loyaltybase-tsnet-edge"
+else
+    echo "Note: Go toolchain not found; packaging LoyaltyBase.app without Contents/Helpers/loyaltybase-tsnet-edge." >&2
+fi
+
 case "$bump_mode" in
     none)
         ;;
@@ -84,6 +94,12 @@ cp .build/release/LoyaltyBase LoyaltyBase.app/Contents/MacOS/LoyaltyBase
 chmod +x LoyaltyBase.app/Contents/MacOS/LoyaltyBase
 cp scripts/Info.plist LoyaltyBase.app/Contents/Info.plist
 
+if [ -n "$edge_helper_bin" ]; then
+    mkdir -p LoyaltyBase.app/Contents/Helpers
+    cp "$edge_helper_bin" LoyaltyBase.app/Contents/Helpers/loyaltybase-tsnet-edge
+    chmod +x LoyaltyBase.app/Contents/Helpers/loyaltybase-tsnet-edge
+fi
+
 tmp_dir=$(mktemp -d)
 trap 'rm -rf "$tmp_dir"' EXIT
 iconset="$tmp_dir/AppIcon.iconset"
@@ -103,6 +119,9 @@ mkdir -p LoyaltyBase.app/Contents/Resources
 iconutil -c icns "$iconset" -o LoyaltyBase.app/Contents/Resources/LoyaltyBase.icns
 
 # Set CODESIGN_IDENTITY (e.g. "Apple Development: ...") to keep a stable Keychain ACL across rebuilds.
+if [ -x "LoyaltyBase.app/Contents/Helpers/loyaltybase-tsnet-edge" ]; then
+    codesign --force --sign "${CODESIGN_IDENTITY:--}" LoyaltyBase.app/Contents/Helpers/loyaltybase-tsnet-edge
+fi
 codesign --force --sign "${CODESIGN_IDENTITY:--}" LoyaltyBase.app
 
 echo "Packaged LoyaltyBase.app $(./scripts/bump-version.sh show)"
