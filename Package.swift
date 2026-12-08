@@ -10,13 +10,17 @@ let package = Package(
     ],
     targets: [
         .target(name: "LoyaltyBaseCore"),
+        .target(
+            name: "LoyaltyBaseServer",
+            dependencies: ["LoyaltyBaseCore"]
+        ),
         .executableTarget(
             name: "LoyaltyBase",
-            dependencies: ["LoyaltyBaseCore"]
+            dependencies: ["LoyaltyBaseCore", "LoyaltyBaseServer"]
         ),
         .testTarget(
             name: "LoyaltyBaseTests",
-            dependencies: ["LoyaltyBaseCore"],
+            dependencies: ["LoyaltyBaseCore", "LoyaltyBaseServer"],
             resources: [.process("Fixtures")]
         )
     ]
