@@ -76,18 +76,21 @@ final class ServerController: ObservableObject {
 
     @Published var hostname: String {
         didSet {
+            guard hostname != oldValue else { return }
             RemoteAccessPreferences.hostname = hostname
         }
     }
 
     @Published var controlURL: String {
         didSet {
+            guard controlURL != oldValue else { return }
             RemoteAccessPreferences.controlURL = controlURL
         }
     }
 
     @Published var showMenuBarExtra: Bool {
         didSet {
+            guard showMenuBarExtra != oldValue else { return }
             RemoteAccessPreferences.showMenuBarExtra = showMenuBarExtra
         }
     }
@@ -119,18 +122,23 @@ final class ServerController: ObservableObject {
             self.pairedDevices = (try? store.pairedDevices()) ?? []
 
             supervisor.$status
+                .removeDuplicates()
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] newStatus in
                     guard let self else { return }
-                    self.status = newStatus
+                    if self.status != newStatus {
+                        self.status = newStatus
+                    }
                     self.refreshStoreMetadata()
                 }
                 .store(in: &cancellables)
 
             supervisor.$lastError
+                .removeDuplicates()
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] newError in
-                    self?.lastError = newError
+                    guard let self, self.lastError != newError else { return }
+                    self.lastError = newError
                 }
                 .store(in: &cancellables)
 
@@ -219,7 +227,10 @@ final class ServerController: ObservableObject {
 
     func refreshPairedDevices() {
         guard let store else { return }
-        pairedDevices = (try? store.pairedDevices()) ?? []
+        let updated = (try? store.pairedDevices()) ?? []
+        if pairedDevices != updated {
+            pairedDevices = updated
+        }
     }
 
     func revokeDevice(id: UUID) {
@@ -248,8 +259,14 @@ final class ServerController: ObservableObject {
 
     private func refreshStoreMetadata() {
         guard let store else { return }
-        ownerTailscaleLogin = try? store.ownerTailscaleLogin()
-        pairedDevices = (try? store.pairedDevices()) ?? []
+        let updatedOwner = try? store.ownerTailscaleLogin()
+        if ownerTailscaleLogin != updatedOwner {
+            ownerTailscaleLogin = updatedOwner
+        }
+        let updatedDevices = (try? store.pairedDevices()) ?? []
+        if pairedDevices != updatedDevices {
+            pairedDevices = updatedDevices
+        }
     }
 
     private func buildConfiguration() -> EdgeConfiguration {

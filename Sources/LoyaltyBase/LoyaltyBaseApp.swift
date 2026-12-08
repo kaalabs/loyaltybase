@@ -50,7 +50,15 @@ struct LoyaltyBaseApp: App {
             SettingsView(serverController: serverController)
         }
 
-        MenuBarExtra(isInserted: $serverController.showMenuBarExtra) {
+        MenuBarExtra(
+            isInserted: Binding(
+                get: { serverController.showMenuBarExtra },
+                set: { newValue in
+                    guard serverController.showMenuBarExtra != newValue else { return }
+                    serverController.showMenuBarExtra = newValue
+                }
+            )
+        ) {
             ServerMenuBarContent(serverController: serverController)
         } label: {
             Label("LoyaltyBase", systemImage: menuBarSymbolName)
