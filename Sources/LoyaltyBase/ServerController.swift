@@ -238,6 +238,11 @@ final class ServerController: ObservableObject {
         do {
             try store.revokeDevice(id: id)
             refreshPairedDevices()
+            if let supervisor {
+                Task {
+                    await supervisor.broadcaster.revokeDevice(id: id)
+                }
+            }
         } catch {
             lastError = "Could not revoke paired device."
         }

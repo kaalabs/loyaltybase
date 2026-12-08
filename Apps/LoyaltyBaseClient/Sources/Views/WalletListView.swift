@@ -9,6 +9,7 @@ struct WalletListView: View {
     @State private var showScanner = false
     @State private var showSettings = false
     @State private var activeLoginURL: IdentifiableURL?
+    @State private var navigationPath = NavigationPath()
 
     private var filteredCards: [CardSyncDTO] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -21,9 +22,11 @@ struct WalletListView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navigationPath) {
             Group {
-                if syncEngine.cards.isEmpty && syncEngine.connectionStore.profile == nil {
+                if syncEngine.status == .deviceRevoked && syncEngine.cards.isEmpty {
+                    revokedEmptyState
+                } else if syncEngine.cards.isEmpty && syncEngine.connectionStore.profile == nil {
                     unpairedEmptyState
                 } else if syncEngine.cards.isEmpty {
                     ContentUnavailableView {
@@ -40,9 +43,7 @@ struct WalletListView: View {
                     List {
                         Section {
                             ForEach(filteredCards) { card in
-                                NavigationLink {
-                                    CardDetailView(card: card, imageData: syncEngine.imageData(for: card))
-                                } label: {
+                                NavigationLink(value: card.id) {
                                     cardRow(card)
                                 }
                             }
@@ -55,6 +56,13 @@ struct WalletListView: View {
                         await syncEngine.syncNow()
                     }
                     .searchable(text: $searchText, prompt: "Search cards")
+                }
+            }
+            .navigationDestination(for: UUID.self) { cardID in
+                if let card = syncEngine.cards.first(where: { $0.id == cardID }) {
+                    CardDetailView(card: card, imageData: syncEngine.imageData(for: card))
+                } else {
+                    ContentUnavailableView("Card Unavailable", systemImage: "creditcard")
                 }
             }
             .navigationTitle("LoyaltyBase")
@@ -113,8 +121,36 @@ struct WalletListView: View {
                 } else if activeLoginURL != nil {
                     activeLoginURL = nil
                 }
+                if newStatus == .deviceRevoked {
+                    navigationPath = NavigationPath()
+                    searchText = ""
+                }
             }
         }
+    }
+
+    private var revokedEmptyState: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "lock.slash")
+                .font(.system(size: 56))
+                .foregroundStyle(.orange)
+            Text("Device Access Revoked")
+                .font(.title2.weight(.semibold))
+            Text("This device was revoked on your Mac. Local cards and pairing credentials have been cleared for privacy.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 28)
+
+            Button {
+                showScanner = true
+            } label: {
+                Label("Scan Pairing QR Code", systemImage: "qrcode.viewfinder")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+        }
+        .padding()
     }
 
     private var unpairedEmptyState: some View {

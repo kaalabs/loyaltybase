@@ -66,7 +66,9 @@ final class SyncEngine: ObservableObject {
     func handleScenePhaseActive() {
         isActiveInForeground = true
         guard connectionStore.profile != nil || pendingPairingURI != nil else {
-            status = .unpaired
+            if status != .deviceRevoked {
+                status = .unpaired
+            }
             return
         }
         startTransportAndSync()
@@ -161,7 +163,7 @@ final class SyncEngine: ObservableObject {
             let infoURL = profile.serverURL.appending(path: "api/v1/info")
             let (infoData, infoHTTP) = try await performAuthenticatedGET(url: infoURL, token: token, transport: transport)
             if infoHTTP.statusCode == 401 {
-                status = .deviceRevoked
+                handleDeviceRevoked()
                 return
             }
             guard infoHTTP.statusCode == 200 else {
@@ -180,7 +182,7 @@ final class SyncEngine: ObservableObject {
             components.queryItems = [URLQueryItem(name: "since", value: String(sinceRevision))]
             let (changesData, changesHTTP) = try await performAuthenticatedGET(url: components.url!, token: token, transport: transport)
             if changesHTTP.statusCode == 401 {
-                status = .deviceRevoked
+                handleDeviceRevoked()
                 return
             }
             guard changesHTTP.statusCode == 200 else {
@@ -201,6 +203,10 @@ final class SyncEngine: ObservableObject {
                 }
                 let imgURL = profile.serverURL.appending(path: "api/v1/images/\(hash)")
                 let (imgData, imgHTTP) = try await performAuthenticatedGET(url: imgURL, token: token, transport: transport)
+                if imgHTTP.statusCode == 401 {
+                    handleDeviceRevoked()
+                    return
+                }
                 if imgHTTP.statusCode == 200 {
                     downloadedImages.append((sha256: hash, ext: card.imageExtension, data: imgData))
                 }
@@ -216,16 +222,27 @@ final class SyncEngine: ObservableObject {
     }
 
     func unpairAndClearCache() async {
+        clearLocalStateAndCredentials(newStatus: .unpaired)
+    }
+
+    private func handleDeviceRevoked() {
+        syncLogger.warning("Device access revoked by Mac server — clearing local card database and pairing credentials")
+        clearLocalStateAndCredentials(newStatus: .deviceRevoked)
+    }
+
+    private func clearLocalStateAndCredentials(newStatus: WalletSyncStatus) {
         sseTask?.cancel()
         sseTask = nil
         syncTask?.cancel()
         syncTask = nil
+        claimTask?.cancel()
+        claimTask = nil
         pendingPairingURI = nil
         pairingErrorMessage = nil
         connectionStore.clearPairing()
         cache.clearAll()
         cards = []
-        status = .unpaired
+        status = newStatus
     }
 
     private func handleTailscaleStateChange(_ tsState: EmbeddedTailscaleState) {
@@ -234,7 +251,7 @@ final class SyncEngine: ObservableObject {
         case .stopped:
             if connectionStore.profile != nil {
                 status = .offline(lastSynced: cache.snapshot.lastSyncedAt, reason: nil)
-            } else {
+            } else if status != .deviceRevoked {
                 status = .unpaired
             }
         case .starting:
@@ -374,25 +391,34 @@ final class SyncEngine: ObservableObject {
                     let (bytes, response) = try await transport.bytes(for: request)
                     guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                         if let http = response as? HTTPURLResponse, http.statusCode == 401 {
-                            self.status = .deviceRevoked
+                            self.handleDeviceRevoked()
                             return
                         }
                         try await Task.sleep(nanoseconds: 5_000_000_000)
                         continue
                     }
 
-                    var awaitingData = false
+                    var currentEvent: String?
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
-                        if line == "event: revision" {
-                            awaitingData = true
-                        } else if awaitingData, line.hasPrefix("data: ") {
-                            awaitingData = false
-                            let json = String(line.dropFirst("data: ".count))
-                            if let ev = try? SyncJSONCoding.makeDecoder().decode(RevisionEventDTO.self, from: Data(json.utf8)),
-                               ev.revision > self.cache.snapshot.localRevision {
-                                await self.syncNow()
+                        if line.hasPrefix("event: ") {
+                            currentEvent = String(line.dropFirst("event: ".count))
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            if currentEvent == "revoked" {
+                                self.handleDeviceRevoked()
+                                return
                             }
+                        } else if line.hasPrefix("data: "), let eventName = currentEvent {
+                            currentEvent = nil
+                            if eventName == "revision" {
+                                let json = String(line.dropFirst("data: ".count))
+                                if let ev = try? SyncJSONCoding.makeDecoder().decode(RevisionEventDTO.self, from: Data(json.utf8)),
+                                   ev.revision > self.cache.snapshot.localRevision {
+                                    await self.syncNow()
+                                }
+                            }
+                        } else if line.isEmpty {
+                            currentEvent = nil
                         }
                     }
                 } catch {

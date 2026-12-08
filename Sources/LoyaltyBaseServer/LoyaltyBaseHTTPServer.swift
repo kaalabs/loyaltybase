@@ -50,7 +50,7 @@ public enum LoyaltyBaseHTTPServerError: Error, Equatable, Sendable {
 
 enum RouteOutcome: Sendable {
     case response(HTTPResponse)
-    case sse(initialRevision: Int64)
+    case sse(initialRevision: Int64, deviceID: UUID)
 }
 
 private struct TrustedEdgeIdentity: Sendable {
@@ -105,7 +105,7 @@ public final class LoyaltyBaseRequestRouter: Sendable {
         } catch {
             return .response(.error(status: 500, code: "internal_error", message: "Failed to authenticate device."))
         }
-        guard authenticatedDevice != nil else {
+        guard let authenticatedDevice else {
             return .response(.error(status: 401, code: "unauthorized", message: "Invalid or revoked device token."))
         }
 
@@ -134,7 +134,7 @@ public final class LoyaltyBaseRequestRouter: Sendable {
             }
             do {
                 let latest = try await MainActor.run { try store.latestRevision() }
-                return .sse(initialRevision: latest)
+                return .sse(initialRevision: latest, deviceID: authenticatedDevice.id)
             } catch {
                 return .response(.error(status: 500, code: "internal_error", message: "Failed to read revision."))
             }
@@ -826,9 +826,10 @@ public actor LoyaltyBaseHTTPServer {
         switch outcome {
         case let .response(response):
             try? await channel.send(response.serialized())
-        case let .sse(initialRevision):
+        case let .sse(initialRevision, deviceID):
             await streamSSE(
                 initialRevision: initialRevision,
+                deviceID: deviceID,
                 channel: channel,
                 broadcaster: broadcaster,
                 keepaliveInterval: keepaliveInterval
@@ -838,12 +839,13 @@ public actor LoyaltyBaseHTTPServer {
 
     private static func streamSSE(
         initialRevision: Int64,
+        deviceID: UUID,
         channel: any ConnectionChannel,
         broadcaster: SyncEventBroadcaster,
         keepaliveInterval: TimeInterval
     ) async {
         // Subscribe BEFORE writing the initial revision so no mutation is missed between snapshot and stream.
-        let stream = await broadcaster.subscribe()
+        let stream = await broadcaster.subscribe(deviceID: deviceID)
 
         do {
             try await channel.send(HTTPWireCodec.sseResponseHead())
@@ -857,11 +859,17 @@ public actor LoyaltyBaseHTTPServer {
 
         await withTaskGroup(of: Void.self) { group in
             group.addTask {
-                for await revision in stream {
+                for await event in stream {
                     if Task.isCancelled { break }
                     do {
-                        let payload = try SyncJSONCoding.makeEncoder().encode(RevisionEventDTO(revision: revision))
-                        try await channel.send(HTTPWireCodec.sseEventFrame(event: "revision", data: payload))
+                        switch event {
+                        case let .revision(revision):
+                            let payload = try SyncJSONCoding.makeEncoder().encode(RevisionEventDTO(revision: revision))
+                            try await channel.send(HTTPWireCodec.sseEventFrame(event: "revision", data: payload))
+                        case .revoked:
+                            try await channel.send(HTTPWireCodec.sseEventFrame(event: "revoked", data: Data("{}".utf8)))
+                            return
+                        }
                     } catch {
                         break
                     }

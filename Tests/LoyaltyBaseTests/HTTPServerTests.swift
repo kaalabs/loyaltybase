@@ -332,6 +332,61 @@ final class HTTPServerTests: XCTestCase {
         XCTAssertEqual(liveEvent.revision, 1)
     }
 
+    func testSSERevocationPushesRevokedEventAndClosesStream() async throws {
+        let directory = makeTempDirectory()
+        let store = try await MainActor.run { try Self.makeTemporaryStore(directory: directory, ownerLogin: "owner@example.com") }
+        let token = "sse-revoke-token"
+        let device = try await MainActor.run {
+            try store.registerPairedDevice(
+                name: "iPhone Revoke Test",
+                platform: "ios",
+                tailscaleLogin: "owner@example.com",
+                tailscaleNodeID: "node-sse-revoke",
+                rawBearerToken: token
+            )
+        }
+
+        let broadcaster = SyncEventBroadcaster()
+        let config = ServerConfiguration(edgeSecret: "test-edge-secret", serverVersion: "2.1.0", sseKeepaliveInterval: 10)
+        let server = LoyaltyBaseHTTPServer(store: store, broadcaster: broadcaster, configuration: config)
+        guard case let .loopback(port) = try await server.start(bind: .loopback(port: 0)) else {
+            return XCTFail("Expected loopback endpoint")
+        }
+        defer {
+            Task { await server.stop() }
+        }
+
+        let urlConfig = URLSessionConfiguration.ephemeral
+        urlConfig.urlCache = nil
+        urlConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: urlConfig)
+        defer { session.invalidateAndCancel() }
+
+        let request = makeRequest(port: port, path: "/api/v1/events", bearerToken: token)
+        let (bytes, response) = try await session.bytes(for: request)
+        let http = try XCTUnwrap(response as? HTTPURLResponse)
+        XCTAssertEqual(http.statusCode, 200)
+
+        var lineIterator = bytes.lines.makeAsyncIterator()
+        let initialEvent = try await readNextRevisionEvent(from: &lineIterator)
+        XCTAssertEqual(initialEvent.revision, 0)
+
+        // Revoke device on server -> active SSE stream should immediately receive `event: revoked` and end.
+        try await MainActor.run {
+            try store.revokeDevice(id: device.id)
+        }
+        await broadcaster.revokeDevice(id: device.id)
+
+        var sawRevokedEvent = false
+        while let line = try await lineIterator.next() {
+            if line == "event: revoked" {
+                sawRevokedEvent = true
+                break
+            }
+        }
+        XCTAssertTrue(sawRevokedEvent, "Expected active SSE stream to receive 'event: revoked'")
+    }
+
     func testUnixDomainSocketPermissionsAndLiveHTTPRequest() async throws {
         let directory = makeTempDirectory()
         let store = try await MainActor.run { try Self.makeTemporaryStore(directory: directory, ownerLogin: "owner@example.com") }
