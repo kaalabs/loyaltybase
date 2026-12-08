@@ -7,6 +7,8 @@ enum BraveTokenKeychain {
 }
 
 struct SettingsView: View {
+    @ObservedObject var serverController: ServerController
+
     @State private var braveEditor = SettingsEditor(token: "", message: nil)
     @State private var revealBraveToken = false
     @State private var braveStatus: String?
@@ -29,6 +31,21 @@ struct SettingsView: View {
     @State private var catalogNote: String?
 
     var body: some View {
+        TabView {
+            RemoteAccessSettingsView(serverController: serverController)
+                .tabItem {
+                    Label("Remote Access", systemImage: "network")
+                }
+
+            aiAndSearchForm
+                .tabItem {
+                    Label("AI & Search", systemImage: "sparkles")
+                }
+        }
+        .frame(minWidth: 580, idealWidth: 580, minHeight: 500)
+    }
+
+    private var aiAndSearchForm: some View {
         Form {
             Section("Gemini API (Artwork Studio, Scanning & Search)") {
                 HStack {
@@ -189,7 +206,6 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 560)
         .onChange(of: geminiEditor.token) { _, _ in
             geminiStatus = nil
         }

@@ -103,6 +103,7 @@ public final class EdgeSupervisor: ObservableObject {
     public let pairingManager: PairingManager
     public let broadcaster: SyncEventBroadcaster
     public private(set) var server: LoyaltyBaseHTTPServer?
+    public var onDevicePaired: (@MainActor (PairedDeviceSummaryDTO) -> Void)?
 
     private var activeConfiguration: EdgeConfiguration?
     private var edgeProcess: Process?
@@ -164,6 +165,37 @@ public final class EdgeSupervisor: ObservableObject {
         }
 
         await pairingManager.cancelSession()
+        status = .stopped
+    }
+
+    /// Synchronous, non-blocking-MainActor cleanup safe to invoke from `NSApplicationDelegate.applicationWillTerminate`.
+    public func terminateSynchronouslyForAppExit() {
+        isStopping = true
+        stdoutReadTask?.cancel()
+        stdoutReadTask = nil
+
+        if let pipe = stdinPipe {
+            try? pipe.fileHandleForWriting.close()
+            stdinPipe = nil
+        }
+
+        if let process = edgeProcess {
+            edgeProcess = nil
+            if process.isRunning {
+                process.terminate()
+                let deadline = Date().addingTimeInterval(0.75)
+                while process.isRunning && Date() < deadline {
+                    usleep(20_000)
+                }
+                if process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                }
+            }
+        }
+
+        if let socketPath = activeConfiguration?.socketPath {
+            try? FileManager.default.removeItem(atPath: socketPath)
+        }
         status = .stopped
     }
 
@@ -246,7 +278,12 @@ public final class EdgeSupervisor: ObservableObject {
                 store: store,
                 pairingManager: pairingManager,
                 broadcaster: broadcaster,
-                configuration: serverConfig
+                configuration: serverConfig,
+                onDevicePaired: { [weak self] device in
+                    Task { @MainActor [weak self] in
+                        self?.onDevicePaired?(device)
+                    }
+                }
             )
             _ = try await httpServer.start(bind: .unixSocket(path: configuration.socketPath))
             self.server = httpServer

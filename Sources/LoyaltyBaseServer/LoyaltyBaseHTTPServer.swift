@@ -62,15 +62,18 @@ public final class LoyaltyBaseRequestRouter: Sendable {
     private let store: CardStore
     private let pairingManager: PairingManager
     private let configuration: ServerConfiguration
+    private let onDevicePaired: (@Sendable (PairedDeviceSummaryDTO) -> Void)?
 
     public init(
         store: CardStore,
         pairingManager: PairingManager,
-        configuration: ServerConfiguration
+        configuration: ServerConfiguration,
+        onDevicePaired: (@Sendable (PairedDeviceSummaryDTO) -> Void)? = nil
     ) {
         self.store = store
         self.pairingManager = pairingManager
         self.configuration = configuration
+        self.onDevicePaired = onDevicePaired
     }
 
     func route(_ request: HTTPRequest) async -> RouteOutcome {
@@ -247,6 +250,7 @@ public final class LoyaltyBaseRequestRouter: Sendable {
                 capabilities: result.info.capabilities
             )
             let data = try SyncJSONCoding.makeEncoder().encode(responseDTO)
+            onDevicePaired?(result.device)
             return .json(status: 200, body: data, extraHeaders: [("Cache-Control", "no-store")])
         } catch {
             return .error(status: 500, code: "internal_error", message: "Could not register paired device.")
@@ -528,7 +532,8 @@ public actor LoyaltyBaseHTTPServer {
         store: CardStore,
         pairingManager: PairingManager = PairingManager(),
         broadcaster: SyncEventBroadcaster = SyncEventBroadcaster(),
-        configuration: ServerConfiguration
+        configuration: ServerConfiguration,
+        onDevicePaired: (@Sendable (PairedDeviceSummaryDTO) -> Void)? = nil
     ) {
         self.store = store
         self.pairingManager = pairingManager
@@ -537,7 +542,8 @@ public actor LoyaltyBaseHTTPServer {
         self.router = LoyaltyBaseRequestRouter(
             store: store,
             pairingManager: pairingManager,
-            configuration: configuration
+            configuration: configuration,
+            onDevicePaired: onDevicePaired
         )
     }
 
