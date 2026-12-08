@@ -2,7 +2,7 @@ import Foundation
 import ImageIO
 import SwiftData
 
-public struct StoredCard: Equatable, Sendable {
+public struct StoredCard: Codable, Equatable, Sendable {
     public var id: UUID
     public var programName: String
     public var memberName: String
@@ -13,6 +13,9 @@ public struct StoredCard: Equatable, Sendable {
     public var imageFilename: String
     public var createdAt: Date
     public var updatedAt: Date
+    public var revision: Int64
+    public var imageSha256: String
+    public var imageByteCount: Int
 
     public init(
         id: UUID,
@@ -24,7 +27,10 @@ public struct StoredCard: Equatable, Sendable {
         note: String,
         imageFilename: String,
         createdAt: Date,
-        updatedAt: Date
+        updatedAt: Date,
+        revision: Int64 = 0,
+        imageSha256: String = "",
+        imageByteCount: Int = 0
     ) {
         self.id = id
         self.programName = programName
@@ -36,6 +42,9 @@ public struct StoredCard: Equatable, Sendable {
         self.imageFilename = imageFilename
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.revision = revision
+        self.imageSha256 = imageSha256
+        self.imageByteCount = imageByteCount
     }
 
     public var displayNumber: String {
@@ -50,11 +59,35 @@ public struct StoredCard: Equatable, Sendable {
         guard let expiryMonth, let expiryYear else { return nil }
         return LoyaltyBaseCore.expiryDisplay(month: expiryMonth, year: expiryYear)
     }
+
+    public var imageExtension: String {
+        fileExtension(forImageFilename: imageFilename)
+    }
+
+    public func syncDTO() -> CardSyncDTO {
+        CardSyncDTO(
+            id: id,
+            programName: programName,
+            memberName: memberName,
+            cardNumber: cardNumber,
+            expiryMonth: expiryMonth,
+            expiryYear: expiryYear,
+            note: note,
+            imageSha256: imageSha256,
+            imageExtension: imageExtension,
+            imageByteCount: imageByteCount,
+            createdAt: createdAt,
+            updatedAt: updatedAt,
+            revision: revision
+        )
+    }
 }
 
-enum CardStoreError: Error {
+public enum CardStoreError: Error, Equatable, Sendable {
     case invalidDraft(String)
     case missingCard
+    case missingDevice
+    case invalidPairingData(String)
 }
 
 @Model
@@ -69,6 +102,9 @@ final class CardEntity {
     var imageFilename: String
     var createdAt: Date
     var updatedAt: Date
+    var revision: Int64 = 0
+    var imageSha256: String = ""
+    var imageByteCount: Int = 0
 
     init(
         id: UUID,
@@ -80,7 +116,10 @@ final class CardEntity {
         note: String,
         imageFilename: String,
         createdAt: Date,
-        updatedAt: Date
+        updatedAt: Date,
+        revision: Int64 = 0,
+        imageSha256: String = "",
+        imageByteCount: Int = 0
     ) {
         self.id = id
         self.programName = programName
@@ -92,6 +131,77 @@ final class CardEntity {
         self.imageFilename = imageFilename
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.revision = revision
+        self.imageSha256 = imageSha256
+        self.imageByteCount = imageByteCount
+    }
+}
+
+@Model
+final class DeletedCardEntity {
+    var id: UUID
+    var deletedAt: Date
+    var revision: Int64
+
+    init(id: UUID, deletedAt: Date, revision: Int64) {
+        self.id = id
+        self.deletedAt = deletedAt
+        self.revision = revision
+    }
+}
+
+@Model
+final class PairedDeviceEntity {
+    var id: UUID
+    var name: String
+    var platform: String
+    var tailscaleLogin: String
+    var tailscaleNodeID: String
+    var tokenHash: String
+    var createdAt: Date
+    var lastSeenAt: Date
+    var revokedAt: Date?
+
+    init(
+        id: UUID,
+        name: String,
+        platform: String,
+        tailscaleLogin: String,
+        tailscaleNodeID: String,
+        tokenHash: String,
+        createdAt: Date,
+        lastSeenAt: Date,
+        revokedAt: Date? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.platform = platform
+        self.tailscaleLogin = tailscaleLogin
+        self.tailscaleNodeID = tailscaleNodeID
+        self.tokenHash = tokenHash
+        self.createdAt = createdAt
+        self.lastSeenAt = lastSeenAt
+        self.revokedAt = revokedAt
+    }
+}
+
+@Model
+final class ServerStateEntity {
+    var key: String
+    var serverID: UUID
+    var latestRevision: Int64
+    var ownerTailscaleLogin: String?
+
+    init(
+        key: String = "primary",
+        serverID: UUID = UUID(),
+        latestRevision: Int64 = 0,
+        ownerTailscaleLogin: String? = nil
+    ) {
+        self.key = key
+        self.serverID = serverID
+        self.latestRevision = latestRevision
+        self.ownerTailscaleLogin = ownerTailscaleLogin
     }
 }
 
@@ -99,6 +209,8 @@ final class CardEntity {
 public final class CardStore {
     private let directory: URL
     private let container: ModelContainer
+
+    public var onRevisionChange: ((Int64) -> Void)?
 
     public init(directory: URL) throws {
         self.directory = directory
@@ -119,7 +231,7 @@ public final class CardStore {
             }
         }
         let container = try ModelContainer(
-            for: CardEntity.self,
+            for: CardEntity.self, DeletedCardEntity.self, PairedDeviceEntity.self, ServerStateEntity.self,
             configurations: ModelConfiguration(
                 url: directory.appending(path: "store.sqlite"),
                 cloudKitDatabase: .none
@@ -128,10 +240,213 @@ public final class CardStore {
         // Autosave could persist a new filename before save() returns.
         container.mainContext.autosaveEnabled = false
         self.container = container
+        try ensureSyncStateAndBackfill()
     }
 
     public func allCards() throws -> [StoredCard] {
         try context.fetch(FetchDescriptor<CardEntity>()).map(storedCard).sorted(by: sortBefore)
+    }
+
+    public func serverID() throws -> UUID {
+        try serverState().serverID
+    }
+
+    public func latestRevision() throws -> Int64 {
+        try serverState().latestRevision
+    }
+
+    public func ownerTailscaleLogin() throws -> String? {
+        try serverState().ownerTailscaleLogin
+    }
+
+    public func setOwnerTailscaleLogin(_ login: String?) throws {
+        let state = try serverState()
+        let normalized = login?.trimmingCharacters(in: .whitespacesAndNewlines)
+        state.ownerTailscaleLogin = (normalized?.isEmpty == false) ? normalized : nil
+        do {
+            try context.save()
+        } catch {
+            context.rollback()
+            throw error
+        }
+    }
+
+    public func serverInfo(
+        serverVersion: String,
+        capabilities: [String] = SyncProtocol.defaultCapabilities
+    ) throws -> ServerInfoDTO {
+        let state = try serverState()
+        return ServerInfoDTO(
+            serverID: state.serverID,
+            serverVersion: serverVersion,
+            protocolVersion: SyncProtocol.version,
+            latestRevision: state.latestRevision,
+            capabilities: capabilities
+        )
+    }
+
+    public func cardsForSync() throws -> CardsListResponseDTO {
+        let state = try serverState()
+        let cards = try allCards().map { $0.syncDTO() }
+        return CardsListResponseDTO(
+            serverID: state.serverID,
+            latestRevision: state.latestRevision,
+            cards: cards
+        )
+    }
+
+    public func changes(since revision: Int64) throws -> ChangesResponseDTO {
+        let state = try serverState()
+        let upserted = try context.fetch(FetchDescriptor<CardEntity>())
+            .filter { $0.revision > revision }
+            .map { storedCard($0).syncDTO() }
+            .sorted { lhs, rhs in
+                if lhs.revision != rhs.revision {
+                    return lhs.revision < rhs.revision
+                }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+        let deleted = try context.fetch(FetchDescriptor<DeletedCardEntity>())
+            .filter { $0.revision > revision }
+            .map { TombstoneSyncDTO(id: $0.id, deletedAt: $0.deletedAt, revision: $0.revision) }
+            .sorted { lhs, rhs in
+                if lhs.revision != rhs.revision {
+                    return lhs.revision < rhs.revision
+                }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+        return ChangesResponseDTO(
+            serverID: state.serverID,
+            latestRevision: state.latestRevision,
+            upserted: upserted,
+            deleted: deleted
+        )
+    }
+
+    public func imageData(forSha256 hash: String) throws -> (data: Data, fileExtension: String)? {
+        let normalized = hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized.count == 64,
+              normalized.unicodeScalars.allSatisfy({
+                  ($0.value >= 48 && $0.value <= 57) || ($0.value >= 97 && $0.value <= 102)
+              }) else {
+            return nil
+        }
+        guard let entity = try context.fetch(FetchDescriptor<CardEntity>()).first(where: { $0.imageSha256 == normalized }) else {
+            return nil
+        }
+        let url = imageURL(filename: entity.imageFilename)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              sha256Hex(data) == normalized else {
+            return nil
+        }
+        return (data: data, fileExtension: fileExtension(forImageFilename: entity.imageFilename))
+    }
+
+    public func registerPairedDevice(
+        name: String,
+        platform: String,
+        tailscaleLogin: String,
+        tailscaleNodeID: String,
+        rawBearerToken: String
+    ) throws -> PairedDeviceSummaryDTO {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPlatform = platform.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLogin = tailscaleLogin.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedNodeID = tailscaleNodeID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedToken = rawBearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw CardStoreError.invalidPairingData("Device name must not be empty.")
+        }
+        guard !trimmedPlatform.isEmpty else {
+            throw CardStoreError.invalidPairingData("Device platform must not be empty.")
+        }
+        guard !trimmedLogin.isEmpty else {
+            throw CardStoreError.invalidPairingData("Tailscale login must not be empty.")
+        }
+        guard !trimmedToken.isEmpty else {
+            throw CardStoreError.invalidPairingData("Bearer token must not be empty.")
+        }
+        let now = Date()
+        let entity = PairedDeviceEntity(
+            id: UUID(),
+            name: trimmedName,
+            platform: trimmedPlatform,
+            tailscaleLogin: trimmedLogin,
+            tailscaleNodeID: trimmedNodeID,
+            tokenHash: sha256Hex(trimmedToken),
+            createdAt: now,
+            lastSeenAt: now,
+            revokedAt: nil
+        )
+        context.insert(entity)
+        do {
+            try context.save()
+        } catch {
+            context.rollback()
+            throw error
+        }
+        return pairedDeviceSummary(entity)
+    }
+
+    public func authenticateDevice(
+        rawBearerToken: String,
+        tailscaleLogin: String,
+        tailscaleNodeID: String? = nil
+    ) throws -> PairedDeviceSummaryDTO? {
+        let trimmedToken = rawBearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLogin = tailscaleLogin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty, !trimmedLogin.isEmpty else {
+            return nil
+        }
+        if let owner = try ownerTailscaleLogin(),
+           owner.caseInsensitiveCompare(trimmedLogin) != .orderedSame {
+            return nil
+        }
+        let expectedHash = sha256Hex(trimmedToken)
+        guard let entity = try context.fetch(FetchDescriptor<PairedDeviceEntity>()).first(where: {
+            $0.tokenHash == expectedHash
+                && $0.revokedAt == nil
+                && $0.tailscaleLogin.caseInsensitiveCompare(trimmedLogin) == .orderedSame
+        }) else {
+            return nil
+        }
+        entity.lastSeenAt = Date()
+        if let nodeID = tailscaleNodeID?.trimmingCharacters(in: .whitespacesAndNewlines), !nodeID.isEmpty {
+            entity.tailscaleNodeID = nodeID
+        }
+        do {
+            try context.save()
+        } catch {
+            context.rollback()
+            throw error
+        }
+        return pairedDeviceSummary(entity)
+    }
+
+    public func pairedDevices() throws -> [PairedDeviceSummaryDTO] {
+        try context.fetch(FetchDescriptor<PairedDeviceEntity>())
+            .map(pairedDeviceSummary)
+            .sorted { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt {
+                    return lhs.createdAt > rhs.createdAt
+                }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+    }
+
+    public func revokeDevice(id: UUID) throws {
+        guard let entity = try context.fetch(FetchDescriptor<PairedDeviceEntity>()).first(where: { $0.id == id }) else {
+            throw CardStoreError.missingDevice
+        }
+        guard entity.revokedAt == nil else { return }
+        entity.revokedAt = Date()
+        do {
+            try context.save()
+        } catch {
+            context.rollback()
+            throw error
+        }
     }
 
     public func writeTempImage(_ image: PreparedImage) throws -> URL {
@@ -152,6 +467,10 @@ public final class CardStore {
         }
         let text = trimmed(draft)
         let ext = tempImageURL.pathExtension.isEmpty ? "png" : tempImageURL.pathExtension
+        let imageBytes = try Data(contentsOf: tempImageURL)
+        let imageHash = sha256Hex(imageBytes)
+        let imageByteCount = imageBytes.count
+
         if let id {
             guard let entity = try entity(id: id) else {
                 throw CardStoreError.missingCard
@@ -160,6 +479,7 @@ public final class CardStore {
             let destination = imageURL(filename: filename)
             try FileManager.default.moveItem(at: tempImageURL, to: destination)
             let previous = entity.imageFilename
+            let nextRevision = try bumpRevision()
             entity.programName = text.programName
             entity.memberName = text.memberName
             entity.cardNumber = text.cardNumber
@@ -167,7 +487,11 @@ public final class CardStore {
             entity.expiryYear = draft.expiryYear
             entity.note = text.note
             entity.imageFilename = filename
+            entity.imageSha256 = imageHash
+            entity.imageByteCount = imageByteCount
             entity.updatedAt = Date()
+            entity.revision = nextRevision
+            try removeTombstone(id: id)
             do {
                 try context.save()
             } catch {
@@ -178,6 +502,7 @@ public final class CardStore {
             if previous != filename {
                 removeImage(filename: previous)
             }
+            onRevisionChange?(nextRevision)
             return id
         }
 
@@ -186,6 +511,7 @@ public final class CardStore {
         let destination = imageURL(filename: filename)
         try FileManager.default.moveItem(at: tempImageURL, to: destination)
         let now = Date()
+        let nextRevision = try bumpRevision()
         let entity = CardEntity(
             id: cardID,
             programName: text.programName,
@@ -196,9 +522,13 @@ public final class CardStore {
             note: text.note,
             imageFilename: filename,
             createdAt: now,
-            updatedAt: now
+            updatedAt: now,
+            revision: nextRevision,
+            imageSha256: imageHash,
+            imageByteCount: imageByteCount
         )
         context.insert(entity)
+        try removeTombstone(id: cardID)
         do {
             try context.save()
         } catch {
@@ -206,6 +536,7 @@ public final class CardStore {
             try? FileManager.default.moveItem(at: destination, to: tempImageURL)
             throw error
         }
+        onRevisionChange?(nextRevision)
         return cardID
     }
 
@@ -218,6 +549,7 @@ public final class CardStore {
             throw CardStoreError.invalidDraft(message)
         }
         let text = trimmed(draft)
+        let nextRevision = try bumpRevision()
         entity.programName = text.programName
         entity.memberName = text.memberName
         entity.cardNumber = text.cardNumber
@@ -225,12 +557,20 @@ public final class CardStore {
         entity.expiryYear = draft.expiryYear
         entity.note = text.note
         entity.updatedAt = Date()
+        entity.revision = nextRevision
+        if entity.imageSha256.isEmpty || entity.imageByteCount == 0,
+           let data = try? Data(contentsOf: imageURL(filename: entity.imageFilename)) {
+            entity.imageSha256 = sha256Hex(data)
+            entity.imageByteCount = data.count
+        }
+        try removeTombstone(id: id)
         do {
             try context.save()
         } catch {
             context.rollback()
             throw error
         }
+        onRevisionChange?(nextRevision)
         return id
     }
 
@@ -239,12 +579,16 @@ public final class CardStore {
             throw CardStoreError.invalidDraft(message)
         }
         let text = trimmed(draft)
+        let imageHash = sha256Hex(image.data)
+        let imageByteCount = image.data.count
+
         if let id {
             guard let entity = try entity(id: id) else {
                 throw CardStoreError.missingCard
             }
             let filename = try writeImage(image)
             let previous = entity.imageFilename
+            let nextRevision = try bumpRevision()
             entity.programName = text.programName
             entity.memberName = text.memberName
             entity.cardNumber = text.cardNumber
@@ -252,7 +596,11 @@ public final class CardStore {
             entity.expiryYear = draft.expiryYear
             entity.note = text.note
             entity.imageFilename = filename
+            entity.imageSha256 = imageHash
+            entity.imageByteCount = imageByteCount
             entity.updatedAt = Date()
+            entity.revision = nextRevision
+            try removeTombstone(id: id)
             do {
                 try context.save()
             } catch {
@@ -263,12 +611,14 @@ public final class CardStore {
             if previous != filename {
                 removeImage(filename: previous)
             }
+            onRevisionChange?(nextRevision)
             return id
         }
 
         let cardID = UUID()
         let filename = try writeImage(image, id: cardID)
         let now = Date()
+        let nextRevision = try bumpRevision()
         let entity = CardEntity(
             id: cardID,
             programName: text.programName,
@@ -279,9 +629,13 @@ public final class CardStore {
             note: text.note,
             imageFilename: filename,
             createdAt: now,
-            updatedAt: now
+            updatedAt: now,
+            revision: nextRevision,
+            imageSha256: imageHash,
+            imageByteCount: imageByteCount
         )
         context.insert(entity)
+        try removeTombstone(id: cardID)
         do {
             try context.save()
         } catch {
@@ -289,15 +643,33 @@ public final class CardStore {
             removeImage(filename: filename)
             throw error
         }
+        onRevisionChange?(nextRevision)
         return cardID
     }
 
     public func delete(ids: [UUID]) throws {
         let wanted = Set(ids)
         let entities = try context.fetch(FetchDescriptor<CardEntity>()).filter { wanted.contains($0.id) }
+        guard !entities.isEmpty else { return }
         let filenames = entities.map(\.imageFilename)
+        let deletedIDs = entities.map(\.id)
+        let now = Date()
+        let nextRevision = try bumpRevision()
         for entity in entities {
             context.delete(entity)
+        }
+        let existingTombstones = try context.fetch(FetchDescriptor<DeletedCardEntity>())
+        var tombstoneByID: [UUID: DeletedCardEntity] = [:]
+        for tombstone in existingTombstones {
+            tombstoneByID[tombstone.id] = tombstone
+        }
+        for deletedID in deletedIDs {
+            if let existing = tombstoneByID[deletedID] {
+                existing.deletedAt = now
+                existing.revision = nextRevision
+            } else {
+                context.insert(DeletedCardEntity(id: deletedID, deletedAt: now, revision: nextRevision))
+            }
         }
         do {
             try context.save()
@@ -308,6 +680,7 @@ public final class CardStore {
         for filename in filenames {
             removeImage(filename: filename)
         }
+        onRevisionChange?(nextRevision)
     }
 
     public func imageURL(filename: String) -> URL {
@@ -333,6 +706,80 @@ public final class CardStore {
 
     private var context: ModelContext {
         container.mainContext
+    }
+
+    private func ensureSyncStateAndBackfill() throws {
+        var didMutate = false
+        let existingStates = try context.fetch(FetchDescriptor<ServerStateEntity>())
+        let state: ServerStateEntity
+        if let primary = existingStates.first(where: { $0.key == "primary" }) ?? existingStates.first {
+            state = primary
+        } else {
+            let created = ServerStateEntity()
+            context.insert(created)
+            state = created
+            didMutate = true
+        }
+
+        let cards = try context.fetch(FetchDescriptor<CardEntity>()).sorted { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt {
+                return lhs.createdAt < rhs.createdAt
+            }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
+        let tombstones = try context.fetch(FetchDescriptor<DeletedCardEntity>())
+        let maxObservedRevision = max(
+            state.latestRevision,
+            cards.map(\.revision).max() ?? 0,
+            tombstones.map(\.revision).max() ?? 0
+        )
+        if state.latestRevision != maxObservedRevision {
+            state.latestRevision = maxObservedRevision
+            didMutate = true
+        }
+
+        for card in cards {
+            if card.imageSha256.isEmpty || card.imageByteCount == 0 {
+                let url = imageURL(filename: card.imageFilename)
+                if let data = try? Data(contentsOf: url) {
+                    card.imageSha256 = sha256Hex(data)
+                    card.imageByteCount = data.count
+                    didMutate = true
+                }
+            }
+            if card.revision == 0 {
+                state.latestRevision += 1
+                card.revision = state.latestRevision
+                didMutate = true
+            }
+        }
+
+        if didMutate {
+            try context.save()
+        }
+    }
+
+    private func serverState() throws -> ServerStateEntity {
+        let states = try context.fetch(FetchDescriptor<ServerStateEntity>())
+        if let primary = states.first(where: { $0.key == "primary" }) ?? states.first {
+            return primary
+        }
+        let created = ServerStateEntity()
+        context.insert(created)
+        return created
+    }
+
+    private func bumpRevision() throws -> Int64 {
+        let state = try serverState()
+        state.latestRevision += 1
+        return state.latestRevision
+    }
+
+    private func removeTombstone(id: UUID) throws {
+        let tombstones = try context.fetch(FetchDescriptor<DeletedCardEntity>()).filter { $0.id == id }
+        for tombstone in tombstones {
+            context.delete(tombstone)
+        }
     }
 
     private func entity(id: UUID) throws -> CardEntity? {
@@ -369,9 +816,30 @@ public final class CardStore {
             note: entity.note,
             imageFilename: entity.imageFilename,
             createdAt: entity.createdAt,
-            updatedAt: entity.updatedAt
+            updatedAt: entity.updatedAt,
+            revision: entity.revision,
+            imageSha256: entity.imageSha256,
+            imageByteCount: entity.imageByteCount
         )
     }
+
+    private func pairedDeviceSummary(_ entity: PairedDeviceEntity) -> PairedDeviceSummaryDTO {
+        PairedDeviceSummaryDTO(
+            id: entity.id,
+            name: entity.name,
+            platform: entity.platform,
+            tailscaleLogin: entity.tailscaleLogin,
+            tailscaleNodeID: entity.tailscaleNodeID,
+            createdAt: entity.createdAt,
+            lastSeenAt: entity.lastSeenAt,
+            revokedAt: entity.revokedAt
+        )
+    }
+}
+
+private func fileExtension(forImageFilename filename: String) -> String {
+    let ext = URL(fileURLWithPath: filename).pathExtension.lowercased()
+    return ext.isEmpty ? "png" : ext
 }
 
 private func sortBefore(_ lhs: StoredCard, _ rhs: StoredCard) -> Bool {

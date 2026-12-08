@@ -1,6 +1,6 @@
 import Foundation
 
-public struct CardDraft: Equatable, Sendable {
+public struct CardDraft: Codable, Equatable, Sendable {
     public var programName: String
     public var memberName: String
     public var cardNumber: String

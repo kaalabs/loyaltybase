@@ -3,7 +3,11 @@ import PackageDescription
 
 let package = Package(
     name: "LoyaltyBase",
-    platforms: [.macOS(.v15)],
+    platforms: [.macOS(.v15), .iOS(.v18)],
+    products: [
+        .library(name: "LoyaltyBaseCore", targets: ["LoyaltyBaseCore"]),
+        .executable(name: "LoyaltyBase", targets: ["LoyaltyBase"]),
+    ],
     targets: [
         .target(name: "LoyaltyBaseCore"),
         .executableTarget(
