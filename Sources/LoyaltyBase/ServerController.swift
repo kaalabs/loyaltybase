@@ -286,7 +286,7 @@ final class ServerController: ObservableObject {
             ? preferredSocket
             : "/tmp/loyaltybase-\(getuid())/edge.sock"
 
-        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.0"
+        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.1.0"
         let authKey = (try? TailscaleKeychain.store.readToken())
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { $0.isEmpty ? nil : $0 }
