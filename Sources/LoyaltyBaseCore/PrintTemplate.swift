@@ -12,6 +12,9 @@ public struct CardFaceMetrics: Equatable, Hashable, Codable, Sendable {
     public var memberNameCapHeightMillimetres: Double
     public var expiryCapHeightMillimetres: Double
     public var displayNumberCapHeightMillimetres: Double
+    public var qrPanelWidthMillimetres: Double
+    public var qrNumberBandHeightMillimetres: Double
+    public var qrHorizontalInsetMillimetres: Double
 
     public init(
         bandHeightMillimetres: Double,
@@ -24,7 +27,10 @@ public struct CardFaceMetrics: Equatable, Hashable, Codable, Sendable {
         identityGapMillimetres: Double,
         memberNameCapHeightMillimetres: Double,
         expiryCapHeightMillimetres: Double,
-        displayNumberCapHeightMillimetres: Double
+        displayNumberCapHeightMillimetres: Double,
+        qrPanelWidthMillimetres: Double = 30.0,
+        qrNumberBandHeightMillimetres: Double = 6.2,
+        qrHorizontalInsetMillimetres: Double = 2.2
     ) {
         self.bandHeightMillimetres = bandHeightMillimetres
         self.barcodeTopPaddingMillimetres = barcodeTopPaddingMillimetres
@@ -37,6 +43,44 @@ public struct CardFaceMetrics: Equatable, Hashable, Codable, Sendable {
         self.memberNameCapHeightMillimetres = memberNameCapHeightMillimetres
         self.expiryCapHeightMillimetres = expiryCapHeightMillimetres
         self.displayNumberCapHeightMillimetres = displayNumberCapHeightMillimetres
+        self.qrPanelWidthMillimetres = qrPanelWidthMillimetres
+        self.qrNumberBandHeightMillimetres = qrNumberBandHeightMillimetres
+        self.qrHorizontalInsetMillimetres = qrHorizontalInsetMillimetres
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case bandHeightMillimetres
+        case barcodeTopPaddingMillimetres
+        case barcodeHeightMillimetres
+        case displayNumberBandHeightMillimetres
+        case scrimHeightMillimetres
+        case identityBaselineOffsetMillimetres
+        case horizontalInsetMillimetres
+        case identityGapMillimetres
+        case memberNameCapHeightMillimetres
+        case expiryCapHeightMillimetres
+        case displayNumberCapHeightMillimetres
+        case qrPanelWidthMillimetres
+        case qrNumberBandHeightMillimetres
+        case qrHorizontalInsetMillimetres
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        bandHeightMillimetres = try container.decode(Double.self, forKey: .bandHeightMillimetres)
+        barcodeTopPaddingMillimetres = try container.decode(Double.self, forKey: .barcodeTopPaddingMillimetres)
+        barcodeHeightMillimetres = try container.decode(Double.self, forKey: .barcodeHeightMillimetres)
+        displayNumberBandHeightMillimetres = try container.decode(Double.self, forKey: .displayNumberBandHeightMillimetres)
+        scrimHeightMillimetres = try container.decode(Double.self, forKey: .scrimHeightMillimetres)
+        identityBaselineOffsetMillimetres = try container.decode(Double.self, forKey: .identityBaselineOffsetMillimetres)
+        horizontalInsetMillimetres = try container.decode(Double.self, forKey: .horizontalInsetMillimetres)
+        identityGapMillimetres = try container.decode(Double.self, forKey: .identityGapMillimetres)
+        memberNameCapHeightMillimetres = try container.decode(Double.self, forKey: .memberNameCapHeightMillimetres)
+        expiryCapHeightMillimetres = try container.decode(Double.self, forKey: .expiryCapHeightMillimetres)
+        displayNumberCapHeightMillimetres = try container.decode(Double.self, forKey: .displayNumberCapHeightMillimetres)
+        qrPanelWidthMillimetres = try container.decodeIfPresent(Double.self, forKey: .qrPanelWidthMillimetres) ?? 30.0
+        qrNumberBandHeightMillimetres = try container.decodeIfPresent(Double.self, forKey: .qrNumberBandHeightMillimetres) ?? 6.2
+        qrHorizontalInsetMillimetres = try container.decodeIfPresent(Double.self, forKey: .qrHorizontalInsetMillimetres) ?? 2.2
     }
 
     public static let standardID1 = CardFaceMetrics(
@@ -50,7 +94,10 @@ public struct CardFaceMetrics: Equatable, Hashable, Codable, Sendable {
         identityGapMillimetres: 8.0,
         memberNameCapHeightMillimetres: 3.2,
         expiryCapHeightMillimetres: 2.6,
-        displayNumberCapHeightMillimetres: 2.4
+        displayNumberCapHeightMillimetres: 2.4,
+        qrPanelWidthMillimetres: 34.0,
+        qrNumberBandHeightMillimetres: 7.0,
+        qrHorizontalInsetMillimetres: 2.5
     )
 
     public static let compact = CardFaceMetrics(
@@ -64,7 +111,10 @@ public struct CardFaceMetrics: Equatable, Hashable, Codable, Sendable {
         identityGapMillimetres: 7.0,
         memberNameCapHeightMillimetres: 2.8,
         expiryCapHeightMillimetres: 2.3,
-        displayNumberCapHeightMillimetres: 2.2
+        displayNumberCapHeightMillimetres: 2.2,
+        qrPanelWidthMillimetres: 30.0,
+        qrNumberBandHeightMillimetres: 6.2,
+        qrHorizontalInsetMillimetres: 2.2
     )
 
     public static let pocketPage = CardFaceMetrics(
@@ -78,7 +128,10 @@ public struct CardFaceMetrics: Equatable, Hashable, Codable, Sendable {
         identityGapMillimetres: 6.0,
         memberNameCapHeightMillimetres: 2.4,
         expiryCapHeightMillimetres: 2.0,
-        displayNumberCapHeightMillimetres: 1.9
+        displayNumberCapHeightMillimetres: 1.9,
+        qrPanelWidthMillimetres: 25.6,
+        qrNumberBandHeightMillimetres: 5.4,
+        qrHorizontalInsetMillimetres: 2.0
     )
 
     public static func scaled(cardWidthMillimetres: Double, cardHeightMillimetres: Double) -> CardFaceMetrics {
@@ -106,7 +159,10 @@ public struct CardFaceMetrics: Equatable, Hashable, Codable, Sendable {
             identityGapMillimetres: max(4.0, roundTenth(7.0 * scale)),
             memberNameCapHeightMillimetres: max(1.8, roundTenth(2.8 * scale)),
             expiryCapHeightMillimetres: max(1.5, roundTenth(2.3 * scale)),
-            displayNumberCapHeightMillimetres: max(1.4, roundTenth(2.2 * scale))
+            displayNumberCapHeightMillimetres: max(1.4, roundTenth(2.2 * scale)),
+            qrPanelWidthMillimetres: max(16.0, min(roundTenth(safeW * 0.40), roundTenth(safeH * 0.72))),
+            qrNumberBandHeightMillimetres: max(4.2, roundTenth(6.2 * scale)),
+            qrHorizontalInsetMillimetres: max(1.5, roundTenth(2.2 * scale))
         )
     }
 }

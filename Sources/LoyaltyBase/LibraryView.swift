@@ -8,6 +8,7 @@ private struct RenderCacheKey: Hashable {
     var memberName: String
     var expiryDisplay: String?
     var displayNumber: String
+    var template: CardTemplate
 }
 
 @MainActor
@@ -96,7 +97,8 @@ final class LibrarySession: ObservableObject {
             imageFilename: card.imageFilename,
             memberName: card.memberName,
             expiryDisplay: card.expiryDisplay,
-            displayNumber: card.displayNumber
+            displayNumber: card.displayNumber,
+            template: card.template
         )
         if let cached = renderedCache[key] {
             return cached
@@ -106,7 +108,8 @@ final class LibrarySession: ObservableObject {
             image: picture,
             memberName: card.memberName,
             expiryDisplay: card.expiryDisplay,
-            displayNumber: card.displayNumber
+            displayNumber: card.displayNumber,
+            template: card.template
         )
         let rendered = renderCard(face, pixelsPerMillimetre: 8)
         renderedCache[key] = rendered
@@ -296,7 +299,8 @@ struct LibraryView: View {
                 programName: card.programName,
                 memberName: card.memberName,
                 imageAvailable: session.isImageReadable(filename: card.imageFilename),
-                displayNumber: card.displayNumber
+                displayNumber: card.displayNumber,
+                template: card.template
             )
         }
     }
@@ -404,7 +408,8 @@ struct LibraryView: View {
             cardNumber: card.cardNumber,
             expiryMonth: card.expiryMonth,
             expiryYear: card.expiryYear,
-            note: card.note
+            note: card.note,
+            template: card.template
         )
         let url = store.imageURL(filename: card.imageFilename)
         if let data = try? Data(contentsOf: url) {
@@ -455,7 +460,8 @@ struct LibraryView: View {
                 image: image,
                 memberName: card.memberName,
                 expiryDisplay: card.expiryDisplay,
-                displayNumber: card.displayNumber
+                displayNumber: card.displayNumber,
+                template: card.template
             ))
         }
         guard faces.count == chosen.count else { return }

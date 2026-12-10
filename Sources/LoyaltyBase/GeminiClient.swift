@@ -63,7 +63,7 @@ enum GeminiPreferences {
         get {
             let stored = UserDefaults.standard.string(forKey: imageModelIDKey)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return stored.isEmpty ? GeminiCatalog.defaultImageModelID : stored
+            return GeminiCatalog.resolveImageModel(id: stored).id
         }
         set {
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -206,13 +206,15 @@ enum ActiveAIVisionBackend: Sendable {
 
     func rankCandidates(
         programName: String,
-        candidates: [ZenImageInput]
+        candidates: [ZenImageInput],
+        cardTemplate: CardTemplate = .barcode
     ) async -> Result<[ZenRankedCandidate], AIBackendError>? {
         switch self {
         case let .gemini(model, apiKey, useDecisionRanking):
             return await GeminiClient.rankCandidates(
                 programName: programName,
                 candidates: candidates,
+                cardTemplate: cardTemplate,
                 modelID: model.id,
                 apiKey: apiKey,
                 useDecisionModel: useDecisionRanking
@@ -221,6 +223,7 @@ enum ActiveAIVisionBackend: Sendable {
             return await OpenCodeZenClient.rankCandidates(
                 programName: programName,
                 candidates: candidates,
+                cardTemplate: cardTemplate,
                 model: model,
                 token: token
             )?.mapError(AIBackendError.init(zen:))
@@ -229,13 +232,15 @@ enum ActiveAIVisionBackend: Sendable {
 
     func extractCardFields(
         from images: [CGImage],
-        detectedBarcodes: [String]
+        detectedBarcodes: [String],
+        detectedTemplate: CardTemplate? = nil
     ) async -> Result<ExtractedCardFields, AIBackendError>? {
         switch self {
         case let .gemini(model, apiKey, _):
             return await GeminiClient.extractCardFields(
                 from: images,
                 detectedBarcodes: detectedBarcodes,
+                detectedTemplate: detectedTemplate,
                 modelID: model.id,
                 apiKey: apiKey
             )?.mapError(AIBackendError.init(gemini:))
@@ -243,6 +248,7 @@ enum ActiveAIVisionBackend: Sendable {
             return await OpenCodeZenClient.extractCardFields(
                 from: images,
                 detectedBarcodes: detectedBarcodes,
+                detectedTemplate: detectedTemplate,
                 model: model,
                 token: token
             )?.mapError(AIBackendError.init(zen:))
@@ -276,6 +282,7 @@ enum GeminiClient {
     static func rankCandidates(
         programName: String,
         candidates: [ZenImageInput],
+        cardTemplate: CardTemplate = .barcode,
         modelID: String,
         apiKey: String,
         useDecisionModel: Bool = true
@@ -286,6 +293,7 @@ enum GeminiClient {
            let decisionRequest = try? makeGeminiDecisionVisualRankRequest(
                programName: programName,
                candidates: candidates,
+               cardTemplate: cardTemplate,
                apiKey: apiKey
            ) {
             guard let raw = await perform(decisionRequest, modelID: GeminiCatalog.decisionModelID, operation: "rankCandidatesDecision") else {
@@ -300,7 +308,7 @@ enum GeminiClient {
                 )
                 switch decisionResult {
                 case let .success(ranked):
-                    return .success(combineVisualAndLocalScores(ranked, candidates: candidates))
+                    return .success(combineVisualAndLocalScores(ranked, candidates: candidates, cardTemplate: cardTemplate))
                 case .failure(.unauthorized), .failure(.forbidden), .failure(.rateLimited):
                     return decisionResult
                 case let .failure(error):
@@ -315,6 +323,7 @@ enum GeminiClient {
         guard let httpRequest = try? makeGeminiVisualRankRequest(
             programName: programName,
             candidates: candidates,
+            cardTemplate: cardTemplate,
             modelID: modelID,
             apiKey: apiKey
         ) else {
@@ -326,7 +335,7 @@ enum GeminiClient {
         switch textResult {
         case let .success(text):
             if let ranked = parseZenVisualRanking(from: text, candidateCount: candidates.count) {
-                return .success(combineVisualAndLocalScores(ranked, candidates: candidates))
+                return .success(combineVisualAndLocalScores(ranked, candidates: candidates, cardTemplate: cardTemplate))
             }
             logger.error("rankCandidates parse failed for \(modelID, privacy: .public); snippet: \(String(text.prefix(240)), privacy: .public)")
             return .failure(.invalidResponse)
@@ -338,6 +347,7 @@ enum GeminiClient {
     static func extractCardFields(
         from images: [CGImage],
         detectedBarcodes: [String],
+        detectedTemplate: CardTemplate? = nil,
         modelID: String,
         apiKey: String
     ) async -> Result<ExtractedCardFields, GeminiError>? {
@@ -354,7 +364,11 @@ enum GeminiClient {
         }
         switch textResult {
         case let .success(text):
-            if let extracted = parseZenCardExtraction(from: text, detectedBarcodes: detectedBarcodes) {
+            if let extracted = parseZenCardExtraction(
+                from: text,
+                detectedBarcodes: detectedBarcodes,
+                detectedTemplate: detectedTemplate
+            ) {
                 return .success(extracted)
             }
             logger.error("extractCardFields parse failed for \(modelID, privacy: .public); snippet: \(String(text.prefix(240)), privacy: .public)")
@@ -400,6 +414,7 @@ enum GeminiClient {
     static func generateCardArtwork(
         programName: String,
         stylePrompt: String,
+        cardTemplate: CardTemplate = .barcode,
         references: [GeminiArtworkReference] = [],
         brandBrief: GeminiBrandStyleBrief? = nil,
         useGoogleSearch: Bool = true,
@@ -409,6 +424,7 @@ enum GeminiClient {
         guard let httpRequest = try? makeGeminiCardArtworkRequest(
             programName: programName,
             stylePrompt: stylePrompt,
+            cardTemplate: cardTemplate,
             references: references,
             brandBrief: brandBrief,
             useGoogleSearch: useGoogleSearch,
@@ -424,6 +440,7 @@ enum GeminiClient {
         from image: CGImage,
         programName: String,
         memberName: String,
+        cardTemplate: CardTemplate = .barcode,
         modelID: String,
         apiKey: String
     ) async -> Result<GeminiGeneratedImage, GeminiError>? {
@@ -431,12 +448,36 @@ enum GeminiClient {
             image: image,
             programName: programName,
             memberName: memberName,
+            cardTemplate: cardTemplate,
             modelID: modelID,
             apiKey: apiKey
         ) else {
             return .failure(.invalidResponse)
         }
         return await sendForImage(httpRequest, modelID: modelID, operation: "restoreCardArtwork")
+    }
+
+    static func reworkCardArtwork(
+        from existingArtwork: CGImage,
+        programName: String,
+        fromTemplate: CardTemplate,
+        toTemplate: CardTemplate,
+        stylePrompt: String = "",
+        modelID: String,
+        apiKey: String
+    ) async -> Result<GeminiGeneratedImage, GeminiError>? {
+        guard let httpRequest = try? makeGeminiReworkArtworkRequest(
+            existingArtwork: existingArtwork,
+            programName: programName,
+            fromTemplate: fromTemplate,
+            toTemplate: toTemplate,
+            stylePrompt: stylePrompt,
+            modelID: modelID,
+            apiKey: apiKey
+        ) else {
+            return .failure(.invalidResponse)
+        }
+        return await sendForImage(httpRequest, modelID: modelID, operation: "reworkCardArtwork")
     }
 
     private static func sendForText(

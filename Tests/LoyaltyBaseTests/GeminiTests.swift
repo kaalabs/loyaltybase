@@ -6,7 +6,7 @@ import XCTest
 final class GeminiTests: XCTestCase {
     func testCatalogDefaultsAndResolution() {
         XCTAssertEqual(GeminiCatalog.defaultVisionModelID, "gemini-4-hydrogen")
-        XCTAssertEqual(GeminiCatalog.defaultImageModelID, "gemini-nano-banana-2.1")
+        XCTAssertEqual(GeminiCatalog.defaultImageModelID, "gemini-nano-banana-3")
         XCTAssertEqual(GeminiCatalog.decisionModelID, "gemini-decision-1")
         XCTAssertEqual(
             GeminiCatalog.interactionsURL.absoluteString,
@@ -21,8 +21,12 @@ final class GeminiTests: XCTestCase {
         XCTAssertEqual(GeminiCatalog.resolveVisionModel(id: "gemini-3.5-flash-lite").name, "Gemini 3.5 Flash-Lite")
         XCTAssertEqual(GeminiCatalog.resolveVisionModel(id: "gemini-custom-test").name, "gemini-custom-test")
 
-        XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "").id, "gemini-nano-banana-2.1")
+        XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "").id, "gemini-nano-banana-3")
+        XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "").name, "Nano Banana 3")
+        XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "gemini-nano-banana-2.1").id, "gemini-nano-banana-3")
+        XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "gemini-3.1-flash-image").id, "gemini-nano-banana-3")
         XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "gemini-3-pro-image").name, "Nano Banana Pro")
+        XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "gemini-custom-image").name, "gemini-custom-image")
     }
 
     func testResolveGeminiAPIKeyPrefersKeychainThenEnvVars() {
@@ -101,7 +105,7 @@ final class GeminiTests: XCTestCase {
         XCTAssertEqual(extracted.expiryYear, 2028)
         XCTAssertEqual(barcodePayload(displayNumber: extracted.cardNumber ?? ""), "2621100000004")
 
-        // 3. Artwork generation with gemini-nano-banana-2.1 (3:2, 1K)
+        // 3. Artwork generation with gemini-nano-banana-3 (3:2, 1K, opaque)
         let artReq = try makeGeminiCardArtworkRequest(
             programName: "Nordic Coffee Club",
             stylePrompt: "minimalist warm terracotta",
@@ -117,7 +121,7 @@ final class GeminiTests: XCTestCase {
         let decodedArt = try XCTUnwrap(decodeImage(preparedArt.data))
         XCTAssertGreaterThan(decodedArt.width, decodedArt.height, "Expected landscape 3:2 card artwork, got \(decodedArt.width)x\(decodedArt.height)")
 
-        // 4. Scan restoration with gemini-nano-banana-2.1
+        // 4. Scan restoration with gemini-nano-banana-3
         let restoreReq = try makeGeminiRestoreArtworkRequest(
             image: syntheticCard,
             programName: "Nordic Coffee Club",
@@ -344,11 +348,11 @@ final class GeminiTests: XCTestCase {
         let request = try makeGeminiCardArtworkRequest(
             programName: "Bever",
             stylePrompt: "minimalist dark green",
-            modelID: "gemini-nano-banana-2.1",
+            modelID: "gemini-nano-banana-3",
             apiKey: "AIzaArt"
         )
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
-        XCTAssertEqual(json["model"] as? String, "gemini-nano-banana-2.1")
+        XCTAssertEqual(json["model"] as? String, "gemini-nano-banana-3")
         XCTAssertEqual(json["store"] as? Bool, false)
 
         let prompt = try XCTUnwrap(json["input"] as? String)
@@ -363,8 +367,20 @@ final class GeminiTests: XCTestCase {
         XCTAssertEqual(format["type"] as? String, "image")
         XCTAssertEqual(format["aspect_ratio"] as? String, "3:2")
         XCTAssertEqual(format["image_size"] as? String, "1K")
+        XCTAssertEqual(format["background"] as? String, "opaque")
 
-        // Nano Banana Pro uses standard google_search without image_search
+        // Empty modelID falls back to defaultImageModelID (Nano Banana 3), not vision default
+        let defaultModelReq = try makeGeminiCardArtworkRequest(
+            programName: "Bever",
+            modelID: "   ",
+            apiKey: "AIzaArt"
+        )
+        let defaultModelJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: defaultModelReq.body) as? [String: Any])
+        XCTAssertEqual(defaultModelJSON["model"] as? String, "gemini-nano-banana-3")
+        let defaultModelFormat = try XCTUnwrap(defaultModelJSON["response_format"] as? [String: Any])
+        XCTAssertEqual(defaultModelFormat["background"] as? String, "opaque")
+
+        // Nano Banana Pro uses standard google_search without image_search and omits Nano Banana 3 background field
         let proRequest = try makeGeminiCardArtworkRequest(
             programName: "Bever",
             modelID: "gemini-3-pro-image",
@@ -374,8 +390,10 @@ final class GeminiTests: XCTestCase {
         let proTools = try XCTUnwrap(proJSON["tools"] as? [[String: Any]])
         XCTAssertEqual(proTools.first?["type"] as? String, "google_search")
         XCTAssertNil(proTools.first?["search_types"])
+        let proFormat = try XCTUnwrap(proJSON["response_format"] as? [String: Any])
+        XCTAssertNil(proFormat["background"])
 
-        // Flash-Lite Image omits google_search tool and relies on brand brief / visual references
+        // Flash-Lite Image omits google_search tool and Nano Banana 3 background field
         let liteRequest = try makeGeminiCardArtworkRequest(
             programName: "Bever",
             modelID: "gemini-3.1-flash-lite-image",
@@ -383,6 +401,8 @@ final class GeminiTests: XCTestCase {
         )
         let liteJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: liteRequest.body) as? [String: Any])
         XCTAssertNil(liteJSON["tools"])
+        let liteFormat = try XCTUnwrap(liteJSON["response_format"] as? [String: Any])
+        XCTAssertNil(liteFormat["background"])
     }
 
     func testCardArtworkRequestIncludesBrandReferencesAndStyleBrief() throws {
@@ -404,7 +424,7 @@ final class GeminiTests: XCTestCase {
             references: refs,
             brandBrief: brief,
             useGoogleSearch: true,
-            modelID: "gemini-nano-banana-2.1",
+            modelID: "gemini-nano-banana-3",
             apiKey: "AIzaArt"
         )
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
@@ -546,11 +566,11 @@ final class GeminiTests: XCTestCase {
             image: scan,
             programName: "IKEA Family",
             memberName: "Alex Lind",
-            modelID: "gemini-nano-banana-2.1",
+            modelID: "gemini-nano-banana-3",
             apiKey: "AIzaRestore"
         )
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
-        XCTAssertEqual(json["model"] as? String, "gemini-nano-banana-2.1")
+        XCTAssertEqual(json["model"] as? String, "gemini-nano-banana-3")
 
         let input = try XCTUnwrap(json["input"] as? [[String: Any]])
         XCTAssertEqual(input.first?["type"] as? String, "image", "Source scan image should precede editing prompt")
@@ -565,6 +585,127 @@ final class GeminiTests: XCTestCase {
         let format = try XCTUnwrap(json["response_format"] as? [String: Any])
         XCTAssertEqual(format["type"] as? String, "image")
         XCTAssertEqual(format["aspect_ratio"] as? String, "3:2")
+        XCTAssertEqual(format["background"] as? String, "opaque")
+    }
+
+    func testQRCodeTemplateUsesSquareAspectRatioAndQRSpecificPromptsAcrossAIRequests() throws {
+        // 1. Artwork generation for QR template uses 1:1 aspect ratio and left-panel / bottom-25% layout rules
+        let artReq = try makeGeminiCardArtworkRequest(
+            programName: "Nordic Coffee",
+            stylePrompt: "matte espresso brown",
+            cardTemplate: .qrCode,
+            modelID: "gemini-nano-banana-3",
+            apiKey: "AIzaArt"
+        )
+        let artJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: artReq.body) as? [String: Any])
+        let artFormat = try XCTUnwrap(artJSON["response_format"] as? [String: Any])
+        XCTAssertEqual(artFormat["aspect_ratio"] as? String, "1:1")
+        XCTAssertEqual(artFormat["background"] as? String, "opaque")
+        let artPrompt = try XCTUnwrap(artJSON["input"] as? String)
+        XCTAssertTrue(artPrompt.contains("1:1 square"))
+        XCTAssertTrue(artPrompt.contains("left 60%"))
+        XCTAssertTrue(artPrompt.contains("bottom 25%"))
+        XCTAssertFalse(artPrompt.contains("bottom 55%"))
+        XCTAssertFalse(artPrompt.contains("white barcode strip"))
+
+        // 2. Scan restoration for QR template uses 1:1 aspect ratio and QR panel framing
+        let scan = solidImage(width: 500, height: 320)
+        let restoreReq = try makeGeminiRestoreArtworkRequest(
+            image: scan,
+            programName: "Nordic Coffee",
+            memberName: "Alex Lind",
+            cardTemplate: .qrCode,
+            modelID: "gemini-nano-banana-3",
+            apiKey: "AIzaRestore"
+        )
+        let restoreJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: restoreReq.body) as? [String: Any])
+        let restoreFormat = try XCTUnwrap(restoreJSON["response_format"] as? [String: Any])
+        XCTAssertEqual(restoreFormat["aspect_ratio"] as? String, "1:1")
+        XCTAssertEqual(restoreFormat["background"] as? String, "opaque")
+        let restoreInput = try XCTUnwrap(restoreJSON["input"] as? [[String: Any]])
+        let restoreText = try XCTUnwrap(restoreInput.last?["text"] as? String)
+        XCTAssertTrue(restoreText.contains("1:1 square"))
+        XCTAssertTrue(restoreText.contains("bottom 25%"))
+        XCTAssertFalse(restoreText.contains("lower 55%"))
+
+        // 3. Visual ranking (Interactions + Decision 1) for QR template describes right-side QR panel & square left artwork
+        let candidates = [
+            ZenImageInput(index: 0, title: "Nordic Coffee badge", pixelWidth: 600, pixelHeight: 600, jpegBase64: "AAAA"),
+        ]
+        let rankReq = try makeGeminiVisualRankRequest(
+            programName: "Nordic Coffee",
+            candidates: candidates,
+            cardTemplate: .qrCode,
+            apiKey: "AIzaRank"
+        )
+        let rankJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: rankReq.body) as? [String: Any])
+        let rankSys = try XCTUnwrap(rankJSON["system_instruction"] as? String)
+        XCTAssertTrue(rankSys.contains("square left artwork panel"))
+        XCTAssertTrue(rankSys.contains("QR code panel"))
+
+        let decisionReq = try makeGeminiDecisionVisualRankRequest(
+            programName: "Nordic Coffee",
+            candidates: candidates,
+            cardTemplate: .qrCode,
+            apiKey: "AIzaDecision"
+        )
+        let decisionJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: decisionReq.body) as? [String: Any])
+        let decisionInput = try XCTUnwrap(decisionJSON["input"] as? [[String: Any]])
+        let intro = try XCTUnwrap(decisionInput.first?["text"] as? String)
+        XCTAssertTrue(intro.contains("square left artwork panel"))
+        let questions = try XCTUnwrap(decisionJSON["questions"] as? [String: [String: Any]])
+        let fitInstruction = try XCTUnwrap(questions["c0_fit"]?["instructions"] as? String)
+        XCTAssertTrue(fitInstruction.contains("square left artwork panel"))
+    }
+
+    func testReworkArtworkRequestUsesExistingArtworkAsStylingGuideForBothTemplateDirections() throws {
+        let existing = solidImage(width: 600, height: 400)
+
+        // Barcode -> QR Code: 1:1 square output with existing artwork first
+        let toQR = try makeGeminiReworkArtworkRequest(
+            existingArtwork: existing,
+            programName: "Albert Heijn",
+            fromTemplate: .barcode,
+            toTemplate: .qrCode,
+            stylePrompt: "crisp flat matte",
+            modelID: "gemini-nano-banana-3",
+            apiKey: "AIzaRework"
+        )
+        let toQRJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: toQR.body) as? [String: Any])
+        XCTAssertEqual(toQRJSON["model"] as? String, "gemini-nano-banana-3")
+        let toQRFormat = try XCTUnwrap(toQRJSON["response_format"] as? [String: Any])
+        XCTAssertEqual(toQRFormat["aspect_ratio"] as? String, "1:1")
+        XCTAssertEqual(toQRFormat["background"] as? String, "opaque")
+        let toQRInput = try XCTUnwrap(toQRJSON["input"] as? [[String: Any]])
+        XCTAssertEqual(toQRInput.first?["type"] as? String, "image")
+        XCTAssertEqual(toQRInput.first?["mime_type"] as? String, "image/jpeg")
+        let toQRPrompt = try XCTUnwrap(toQRInput.last?["text"] as? String)
+        XCTAssertTrue(toQRPrompt.contains("visual styling guide"))
+        XCTAssertTrue(toQRPrompt.contains("Albert Heijn"))
+        XCTAssertTrue(toQRPrompt.contains("1:1 square"))
+        XCTAssertTrue(toQRPrompt.contains("bottom 25%"))
+        XCTAssertTrue(toQRPrompt.contains("crisp flat matte"))
+
+        // QR Code -> Barcode: 3:2 landscape output with existing artwork first
+        let toBarcode = try makeGeminiReworkArtworkRequest(
+            existingArtwork: existing,
+            programName: "Albert Heijn",
+            fromTemplate: .qrCode,
+            toTemplate: .barcode,
+            modelID: "gemini-nano-banana-3",
+            apiKey: "AIzaRework"
+        )
+        let toBarcodeJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: toBarcode.body) as? [String: Any])
+        XCTAssertEqual(toBarcodeJSON["model"] as? String, "gemini-nano-banana-3")
+        let toBarcodeFormat = try XCTUnwrap(toBarcodeJSON["response_format"] as? [String: Any])
+        XCTAssertEqual(toBarcodeFormat["aspect_ratio"] as? String, "3:2")
+        XCTAssertEqual(toBarcodeFormat["background"] as? String, "opaque")
+        let toBarcodeInput = try XCTUnwrap(toBarcodeJSON["input"] as? [[String: Any]])
+        XCTAssertEqual(toBarcodeInput.first?["type"] as? String, "image")
+        let toBarcodePrompt = try XCTUnwrap(toBarcodeInput.last?["text"] as? String)
+        XCTAssertTrue(toBarcodePrompt.contains("visual styling guide"))
+        XCTAssertTrue(toBarcodePrompt.contains("3:2 landscape"))
+        XCTAssertTrue(toBarcodePrompt.contains("bottom 55%"))
     }
 
     func testExtractInteractionTextSkipsThoughtsAndParsesTrailingModelOutput() throws {

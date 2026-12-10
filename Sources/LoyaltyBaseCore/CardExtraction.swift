@@ -9,6 +9,7 @@ public struct ExtractedCardFields: Equatable, Sendable {
     public var expiryMonth: Int?
     public var expiryYear: Int?
     public var barcodeDetected: Bool
+    public var detectedTemplate: CardTemplate?
 
     public init(
         programName: String? = nil,
@@ -16,7 +17,8 @@ public struct ExtractedCardFields: Equatable, Sendable {
         cardNumber: String? = nil,
         expiryMonth: Int? = nil,
         expiryYear: Int? = nil,
-        barcodeDetected: Bool = false
+        barcodeDetected: Bool = false,
+        detectedTemplate: CardTemplate? = nil
     ) {
         self.programName = programName
         self.memberName = memberName
@@ -24,6 +26,7 @@ public struct ExtractedCardFields: Equatable, Sendable {
         self.expiryMonth = expiryMonth
         self.expiryYear = expiryYear
         self.barcodeDetected = barcodeDetected
+        self.detectedTemplate = detectedTemplate
     }
 
     public var isEmpty: Bool {
@@ -42,17 +45,38 @@ public struct ExtractedCardFields: Equatable, Sendable {
     }
 }
 
+public struct DetectedCardCode: Equatable, Sendable {
+    public var payload: String
+    public var template: CardTemplate
+
+    public init(payload: String, template: CardTemplate = .barcode) {
+        self.payload = payload
+        self.template = template
+    }
+}
+
 /// Runs on-device Vision barcode detection on a card photo or screenshot, returning unique
-/// printable-ASCII payloads suitable for LoyaltyBase (1...48 chars).
+/// payloads suitable for LoyaltyBase (1...48 printable ASCII for 1D barcodes; 1...512 chars for QR codes).
 public struct LocatedBarcode: Equatable, Sendable {
     public var payload: String
     public var bounds: CGRect
     public var corners: CardOutline
+    public var template: CardTemplate
 
-    public init(payload: String, bounds: CGRect, corners: CardOutline? = nil) {
+    public init(
+        payload: String,
+        bounds: CGRect,
+        corners: CardOutline? = nil,
+        template: CardTemplate = .barcode
+    ) {
         self.payload = payload
         self.bounds = bounds
         self.corners = corners ?? CardOutline(rect: bounds)
+        self.template = template
+    }
+
+    public var detectedCode: DetectedCardCode {
+        DetectedCardCode(payload: payload, template: template)
     }
 }
 
@@ -90,8 +114,9 @@ public func locateBarcodes(in image: CGImage) -> [LocatedBarcode] {
     var seen = Set<String>()
     var hits: [LocatedBarcode] = []
     for observation in prioritized {
+        let template: CardTemplate = observation.symbology == .qr ? .qrCode : .barcode
         guard let raw = observation.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-              isValidExtractedCardNumber(raw) else { continue }
+              isValidCardNumber(raw, for: template) else { continue }
         if seen.insert(raw).inserted {
             let corners = CardOutline(
                 topLeft: imagePoint(fromVision: observation.topLeft, imageSize: imageSize),
@@ -102,7 +127,8 @@ public func locateBarcodes(in image: CGImage) -> [LocatedBarcode] {
             hits.append(LocatedBarcode(
                 payload: raw,
                 bounds: imageRect(fromVisionBoundingBox: observation.boundingBox, imageSize: imageSize),
-                corners: corners
+                corners: corners,
+                template: template
             ))
         }
     }
@@ -113,15 +139,37 @@ public func detectBarcodes(in image: CGImage) -> [String] {
     locateBarcodes(in: image).map(\.payload)
 }
 
+public func detectCardCodes(in image: CGImage) -> [DetectedCardCode] {
+    locateBarcodes(in: image).map(\.detectedCode)
+}
+
 /// Camera scans decode the barcode before the artwork crop removes it. Those values stay first.
 /// A photo or screenshot still contributes whatever Vision can read from the image itself.
-public func mergeBarcodePayloads(preferred: [String], decoded: [String]) -> [String] {
+public func mergeBarcodePayloads(
+    preferred: [String],
+    decoded: [String],
+    template: CardTemplate = .barcode
+) -> [String] {
     var seen = Set<String>()
     var result: [String] = []
     for raw in preferred + decoded {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isValidExtractedCardNumber(value), seen.insert(value).inserted else { continue }
+        guard isValidCardNumber(value, for: template), seen.insert(value).inserted else { continue }
         result.append(value)
+    }
+    return result
+}
+
+public func mergeDetectedCodes(
+    preferred: [DetectedCardCode],
+    decoded: [DetectedCardCode]
+) -> [DetectedCardCode] {
+    var seen = Set<String>()
+    var result: [DetectedCardCode] = []
+    for entry in preferred + decoded {
+        let value = entry.payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidCardNumber(value, for: entry.template), seen.insert(value).inserted else { continue }
+        result.append(DetectedCardCode(payload: value, template: entry.template))
     }
     return result
 }
@@ -196,7 +244,11 @@ public func makeZenCardExtractionRequest(
     )
 }
 
-public func parseZenCardExtraction(from text: String, detectedBarcodes: [String]) -> ExtractedCardFields? {
+public func parseZenCardExtraction(
+    from text: String,
+    detectedBarcodes: [String],
+    detectedTemplate: CardTemplate? = nil
+) -> ExtractedCardFields? {
     guard let jsonData = extractJSONObjectData(from: text),
           let payload = try? JSONDecoder().decode(ZenCardExtractionPayload.self, from: jsonData) else {
         return nil
@@ -204,7 +256,11 @@ public func parseZenCardExtraction(from text: String, detectedBarcodes: [String]
 
     let programName = sanitizedName(payload.programName)
     let memberName = sanitizedName(payload.memberName)
-    let cardNumber = resolvedCardNumber(llmNumber: payload.cardNumber, detectedBarcodes: detectedBarcodes)
+    let cardNumber = resolvedCardNumber(
+        llmNumber: payload.cardNumber,
+        detectedBarcodes: detectedBarcodes,
+        detectedTemplate: detectedTemplate
+    )
     let (expiryMonth, expiryYear) = resolvedExpiry(month: payload.expiryMonth, year: payload.expiryYear)
 
     return ExtractedCardFields(
@@ -213,7 +269,8 @@ public func parseZenCardExtraction(from text: String, detectedBarcodes: [String]
         cardNumber: cardNumber,
         expiryMonth: expiryMonth,
         expiryYear: expiryYear,
-        barcodeDetected: !detectedBarcodes.isEmpty
+        barcodeDetected: !detectedBarcodes.isEmpty,
+        detectedTemplate: detectedTemplate
     )
 }
 
@@ -223,7 +280,8 @@ private func symbologyPriority(_ symbology: VNBarcodeSymbology) -> Int {
     case .code128: return 1
     case .ean8, .upce: return 2
     case .code39, .code93, .i2of5, .itf14, .codabar: return 3
-    default: return 4
+    case .qr: return 4
+    default: return 5
     }
 }
 
@@ -233,12 +291,21 @@ private func sanitizedName(_ raw: String?) -> String? {
     return trimmed.count <= 80 ? trimmed : String(trimmed.prefix(80)).trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-private func resolvedCardNumber(llmNumber: String?, detectedBarcodes: [String]) -> String? {
-    let primaryBarcode = detectedBarcodes.first { isValidExtractedCardNumber($0) }
+private func resolvedCardNumber(
+    llmNumber: String?,
+    detectedBarcodes: [String],
+    detectedTemplate: CardTemplate?
+) -> String? {
+    let template = detectedTemplate ?? .barcode
+    let primaryBarcode = detectedBarcodes.first { isValidCardNumber($0, for: template) }
     let trimmedLLM = llmNumber?.trimmingCharacters(in: .whitespacesAndNewlines)
-    let validLLM = trimmedLLM.flatMap { isValidExtractedCardNumber($0) ? $0 : nil }
+    let validLLM = trimmedLLM.flatMap { isValidCardNumber($0, for: template) ? $0 : nil }
 
     if let primaryBarcode {
+        if template == .qrCode {
+            // Preserve exact machine-decoded QR payload without letting OCR reformat spaces/casing.
+            return primaryBarcode
+        }
         if let validLLM, barcodePayload(displayNumber: validLLM) == barcodePayload(displayNumber: primaryBarcode) {
             // Keep visually spaced formatting when its payload matches the machine-decoded barcode exactly.
             return validLLM
@@ -263,11 +330,6 @@ private func resolvedExpiry(month: Int?, year: Int?) -> (Int?, Int?) {
         return (nil, nil)
     }
     return (month, normalizedYear)
-}
-
-private func isValidExtractedCardNumber(_ value: String) -> Bool {
-    guard (1...48).contains(value.count) else { return false }
-    return value.unicodeScalars.allSatisfy { (32...126).contains($0.value) }
 }
 
 private struct ZenCardExtractionPayload: Decodable {

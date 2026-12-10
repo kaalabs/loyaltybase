@@ -10,6 +10,7 @@ public struct StoredCard: Codable, Equatable, Sendable {
     public var expiryMonth: Int?
     public var expiryYear: Int?
     public var note: String
+    public var template: CardTemplate
     public var imageFilename: String
     public var createdAt: Date
     public var updatedAt: Date
@@ -25,6 +26,7 @@ public struct StoredCard: Codable, Equatable, Sendable {
         expiryMonth: Int?,
         expiryYear: Int?,
         note: String,
+        template: CardTemplate = .barcode,
         imageFilename: String,
         createdAt: Date,
         updatedAt: Date,
@@ -39,6 +41,7 @@ public struct StoredCard: Codable, Equatable, Sendable {
         self.expiryMonth = expiryMonth
         self.expiryYear = expiryYear
         self.note = note
+        self.template = template
         self.imageFilename = imageFilename
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -47,12 +50,52 @@ public struct StoredCard: Codable, Equatable, Sendable {
         self.imageByteCount = imageByteCount
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case programName
+        case memberName
+        case cardNumber
+        case expiryMonth
+        case expiryYear
+        case note
+        case template
+        case imageFilename
+        case createdAt
+        case updatedAt
+        case revision
+        case imageSha256
+        case imageByteCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        programName = try container.decode(String.self, forKey: .programName)
+        memberName = try container.decode(String.self, forKey: .memberName)
+        cardNumber = try container.decode(String.self, forKey: .cardNumber)
+        expiryMonth = try container.decodeIfPresent(Int.self, forKey: .expiryMonth)
+        expiryYear = try container.decodeIfPresent(Int.self, forKey: .expiryYear)
+        note = try container.decode(String.self, forKey: .note)
+        template = try container.decodeIfPresent(CardTemplate.self, forKey: .template) ?? .barcode
+        imageFilename = try container.decode(String.self, forKey: .imageFilename)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        revision = try container.decodeIfPresent(Int64.self, forKey: .revision) ?? 0
+        imageSha256 = try container.decodeIfPresent(String.self, forKey: .imageSha256) ?? ""
+        imageByteCount = try container.decodeIfPresent(Int.self, forKey: .imageByteCount) ?? 0
+    }
+
     public var displayNumber: String {
         cardNumber.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public var payload: String {
-        barcodePayload(displayNumber: displayNumber)
+        switch template {
+        case .barcode:
+            return barcodePayload(displayNumber: displayNumber)
+        case .qrCode:
+            return qrCodePayload(displayNumber: displayNumber)
+        }
     }
 
     public var expiryDisplay: String? {
@@ -73,6 +116,7 @@ public struct StoredCard: Codable, Equatable, Sendable {
             expiryMonth: expiryMonth,
             expiryYear: expiryYear,
             note: note,
+            template: template,
             imageSha256: imageSha256,
             imageExtension: imageExtension,
             imageByteCount: imageByteCount,
@@ -99,6 +143,7 @@ final class CardEntity {
     var expiryMonth: Int?
     var expiryYear: Int?
     var note: String
+    var templateRawValue: String = CardTemplate.barcode.rawValue
     var imageFilename: String
     var createdAt: Date
     var updatedAt: Date
@@ -114,6 +159,7 @@ final class CardEntity {
         expiryMonth: Int?,
         expiryYear: Int?,
         note: String,
+        templateRawValue: String = CardTemplate.barcode.rawValue,
         imageFilename: String,
         createdAt: Date,
         updatedAt: Date,
@@ -128,6 +174,7 @@ final class CardEntity {
         self.expiryMonth = expiryMonth
         self.expiryYear = expiryYear
         self.note = note
+        self.templateRawValue = templateRawValue
         self.imageFilename = imageFilename
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -486,6 +533,7 @@ public final class CardStore {
             entity.expiryMonth = draft.expiryMonth
             entity.expiryYear = draft.expiryYear
             entity.note = text.note
+            entity.templateRawValue = draft.template.rawValue
             entity.imageFilename = filename
             entity.imageSha256 = imageHash
             entity.imageByteCount = imageByteCount
@@ -520,6 +568,7 @@ public final class CardStore {
             expiryMonth: draft.expiryMonth,
             expiryYear: draft.expiryYear,
             note: text.note,
+            templateRawValue: draft.template.rawValue,
             imageFilename: filename,
             createdAt: now,
             updatedAt: now,
@@ -556,6 +605,7 @@ public final class CardStore {
         entity.expiryMonth = draft.expiryMonth
         entity.expiryYear = draft.expiryYear
         entity.note = text.note
+        entity.templateRawValue = draft.template.rawValue
         entity.updatedAt = Date()
         entity.revision = nextRevision
         if entity.imageSha256.isEmpty || entity.imageByteCount == 0,
@@ -595,6 +645,7 @@ public final class CardStore {
             entity.expiryMonth = draft.expiryMonth
             entity.expiryYear = draft.expiryYear
             entity.note = text.note
+            entity.templateRawValue = draft.template.rawValue
             entity.imageFilename = filename
             entity.imageSha256 = imageHash
             entity.imageByteCount = imageByteCount
@@ -627,6 +678,7 @@ public final class CardStore {
             expiryMonth: draft.expiryMonth,
             expiryYear: draft.expiryYear,
             note: text.note,
+            templateRawValue: draft.template.rawValue,
             imageFilename: filename,
             createdAt: now,
             updatedAt: now,
@@ -739,6 +791,10 @@ public final class CardStore {
         }
 
         for card in cards {
+            if CardTemplate(rawValue: card.templateRawValue) == nil {
+                card.templateRawValue = CardTemplate.barcode.rawValue
+                didMutate = true
+            }
             if card.imageSha256.isEmpty || card.imageByteCount == 0 {
                 let url = imageURL(filename: card.imageFilename)
                 if let data = try? Data(contentsOf: url) {
@@ -814,6 +870,7 @@ public final class CardStore {
             expiryMonth: entity.expiryMonth,
             expiryYear: entity.expiryYear,
             note: entity.note,
+            template: CardTemplate(rawValue: entity.templateRawValue) ?? .barcode,
             imageFilename: entity.imageFilename,
             createdAt: entity.createdAt,
             updatedAt: entity.updatedAt,

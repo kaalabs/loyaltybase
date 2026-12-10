@@ -39,23 +39,44 @@ struct CheckoutBarcodeSheet: View {
                 Spacer()
 
                 VStack(spacing: 16) {
-                    if let barcodeCG = makeCheckoutBarcodeImage(displayNumber: card.displayNumber) {
-                        Image(uiImage: UIImage(cgImage: barcodeCG))
-                            .interpolation(.none)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 180)
-                    } else {
-                        Text("Unable to render barcode")
-                            .foregroundStyle(.red)
-                    }
+                    if card.template == .qrCode {
+                        if let qrCG = makeCheckoutQRCodeImage(payload: card.payload) {
+                            Image(uiImage: UIImage(cgImage: qrCG))
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: 280, maxHeight: 280)
+                        } else {
+                            Text("Unable to render QR code")
+                                .foregroundStyle(.red)
+                        }
 
-                    Text(card.displayNumber)
-                        .font(.title2.monospaced().weight(.medium))
-                        .foregroundStyle(.black)
-                        .minimumScaleFactor(0.5)
-                        .lineLimit(1)
+                        Text(card.displayNumber)
+                            .font(card.displayNumber.count > 28 ? .callout.monospaced() : .title2.monospaced().weight(.medium))
+                            .foregroundStyle(.black)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(3)
+                            .truncationMode(.middle)
+                            .minimumScaleFactor(0.6)
+                    } else {
+                        if let barcodeCG = makeCheckoutBarcodeImage(displayNumber: card.displayNumber) {
+                            Image(uiImage: UIImage(cgImage: barcodeCG))
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 180)
+                        } else {
+                            Text("Unable to render barcode")
+                                .foregroundStyle(.red)
+                        }
+
+                        Text(card.displayNumber)
+                            .font(.title2.monospaced().weight(.medium))
+                            .foregroundStyle(.black)
+                            .minimumScaleFactor(0.5)
+                            .lineLimit(1)
+                    }
                 }
                 .padding(.horizontal, 20)
 
@@ -120,6 +141,8 @@ struct CheckoutBarcodeSheet: View {
             modules = code128Modules(metrics.payload)
             leftQuiet = 10
             rightQuiet = 10
+        case .qrCode:
+            return nil
         }
         guard let modules, !modules.isEmpty else { return nil }
 
@@ -149,6 +172,35 @@ struct CheckoutBarcodeSheet: View {
             let x = (leftQuiet + index) * scale
             context.fill(CGRect(x: x, y: 0, width: scale, height: height))
         }
+        return context.makeImage()
+    }
+
+    private func makeCheckoutQRCodeImage(payload: String) -> CGImage? {
+        guard let matrix = qrCodeMatrix(payload) else { return nil }
+        let totalModules = matrix.size + 2 * qrCodeQuietModules
+        let scale = max(6, 768 / max(1, totalModules))
+        let side = totalModules * scale
+
+        guard let context = CGContext(
+            data: nil,
+            width: side,
+            height: side,
+            bitsPerComponent: 8,
+            bytesPerRow: side * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        context.setShouldAntialias(false)
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+
+        let quietPx = CGFloat(qrCodeQuietModules * scale)
+        let symbolPx = CGFloat(matrix.size * scale)
+        let symbolRect = CGRect(x: quietPx, y: quietPx, width: symbolPx, height: symbolPx)
+        drawQRCodeMatrix(matrix, in: symbolRect, context: context)
         return context.makeImage()
     }
 }

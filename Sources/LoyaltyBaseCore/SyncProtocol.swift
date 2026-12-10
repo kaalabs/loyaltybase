@@ -39,6 +39,7 @@ public struct CardSyncDTO: Codable, Equatable, Sendable, Identifiable {
     public var expiryMonth: Int?
     public var expiryYear: Int?
     public var note: String
+    public var template: CardTemplate
     public var imageSha256: String
     public var imageExtension: String
     public var imageByteCount: Int
@@ -54,6 +55,7 @@ public struct CardSyncDTO: Codable, Equatable, Sendable, Identifiable {
         expiryMonth: Int?,
         expiryYear: Int?,
         note: String,
+        template: CardTemplate = .barcode,
         imageSha256: String,
         imageExtension: String,
         imageByteCount: Int,
@@ -68,6 +70,7 @@ public struct CardSyncDTO: Codable, Equatable, Sendable, Identifiable {
         self.expiryMonth = expiryMonth
         self.expiryYear = expiryYear
         self.note = note
+        self.template = template
         self.imageSha256 = imageSha256
         self.imageExtension = imageExtension
         self.imageByteCount = imageByteCount
@@ -76,12 +79,52 @@ public struct CardSyncDTO: Codable, Equatable, Sendable, Identifiable {
         self.revision = revision
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case programName
+        case memberName
+        case cardNumber
+        case expiryMonth
+        case expiryYear
+        case note
+        case template
+        case imageSha256
+        case imageExtension
+        case imageByteCount
+        case createdAt
+        case updatedAt
+        case revision
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        programName = try container.decode(String.self, forKey: .programName)
+        memberName = try container.decode(String.self, forKey: .memberName)
+        cardNumber = try container.decode(String.self, forKey: .cardNumber)
+        expiryMonth = try container.decodeIfPresent(Int.self, forKey: .expiryMonth)
+        expiryYear = try container.decodeIfPresent(Int.self, forKey: .expiryYear)
+        note = try container.decode(String.self, forKey: .note)
+        template = try container.decodeIfPresent(CardTemplate.self, forKey: .template) ?? .barcode
+        imageSha256 = try container.decode(String.self, forKey: .imageSha256)
+        imageExtension = try container.decode(String.self, forKey: .imageExtension)
+        imageByteCount = try container.decode(Int.self, forKey: .imageByteCount)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        revision = try container.decode(Int64.self, forKey: .revision)
+    }
+
     public var displayNumber: String {
         cardNumber.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public var payload: String {
-        barcodePayload(displayNumber: displayNumber)
+        switch template {
+        case .barcode:
+            return barcodePayload(displayNumber: displayNumber)
+        case .qrCode:
+            return qrCodePayload(displayNumber: displayNumber)
+        }
     }
 
     public var expiryDisplay: String? {

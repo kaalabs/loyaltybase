@@ -3,12 +3,20 @@ public struct PrintCandidate: Equatable, Sendable {
     public var memberName: String
     public var imageAvailable: Bool
     public var displayNumber: String
+    public var template: CardTemplate
 
-    public init(programName: String, memberName: String, imageAvailable: Bool, displayNumber: String) {
+    public init(
+        programName: String,
+        memberName: String,
+        imageAvailable: Bool,
+        displayNumber: String,
+        template: CardTemplate = .barcode
+    ) {
         self.programName = programName
         self.memberName = memberName
         self.imageAvailable = imageAvailable
         self.displayNumber = displayNumber
+        self.template = template
     }
 }
 
@@ -28,7 +36,7 @@ public struct PrintBlock: Equatable, Sendable {
 
 public func printBlocks(_ cards: [PrintCandidate], template: PrintTemplate = .default) -> [PrintBlock] {
     cards.compactMap { card in
-        let tooLong = !barcodeMetrics(displayNumber: card.displayNumber, template: template).isPrintable
+        let tooLong = !barcodeMetrics(displayNumber: card.displayNumber, cardTemplate: card.template, template: template).isPrintable
         let missing = !card.imageAvailable
         guard missing || tooLong else { return nil }
         return PrintBlock(programName: card.programName, memberName: card.memberName, imageMissing: missing, barcodeTooLong: tooLong)

@@ -2,6 +2,7 @@ public enum Copy {
     public static let programName = "Enter a program name of 1 to 80 characters."
     public static let memberName = "Enter a member name of 1 to 80 characters."
     public static let cardNumber = "Use 1 to 48 printable characters."
+    public static let qrCodePayload = "Use 1 to 512 characters for the QR code."
     public static let note = "Use at most 2000 characters for the note."
     public static let chooseImage = "Choose a card image."
     public static let expiry = "Enter a complete expiry month and year, or leave both empty."

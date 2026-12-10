@@ -132,11 +132,17 @@ struct CameraScanSheet: View {
 
             HStack(spacing: 12) {
                 if let primaryBarcode = payload.barcodes.first {
-                    Label("Barcode: \(primaryBarcode)", systemImage: "barcode.viewfinder")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.green)
+                    let isQR = payload.detectedTemplate == .qrCode
+                    Label(
+                        isQR ? "QR Code: \(primaryBarcode)" : "Barcode: \(primaryBarcode)",
+                        systemImage: isQR ? "qrcode.viewfinder" : "barcode.viewfinder"
+                    )
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.green)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 } else {
-                    Label("No barcode decoded", systemImage: "exclamationmark.triangle")
+                    Label("No code decoded", systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
@@ -224,13 +230,16 @@ struct CameraScanSheet: View {
         if scanner.mode == .artworkOnly, let back = preservedBackPayload {
             // Merge pristine front artwork with both rectified sides for AI extraction (so member
             // name, program name, and expiry printed on EITHER front or back are captured).
-            let mergedBarcodes = mergeBarcodePayloads(preferred: back.barcodes, decoded: payload.barcodes)
+            let backCodes = back.barcodes.map { DetectedCardCode(payload: $0, template: back.detectedTemplate) }
+            let frontCodes = payload.barcodes.map { DetectedCardCode(payload: $0, template: payload.detectedTemplate) }
+            let mergedCodes = mergeDetectedCodes(preferred: backCodes, decoded: frontCodes)
             reviewPayload = CameraScanPayload(
                 artworkData: payload.artworkData,
                 artworkImage: payload.artworkImage,
                 rectifiedCard: back.rectifiedCard,
                 extractionImages: [back.rectifiedCard, payload.rectifiedCard],
-                barcodes: mergedBarcodes,
+                barcodes: mergedCodes.map(\.payload),
+                detectedTemplate: mergedCodes.first?.template ?? back.detectedTemplate,
                 stackedFrameCount: payload.stackedFrameCount
             )
             usingFrontArtwork = true
@@ -270,6 +279,7 @@ struct CameraScanSheet: View {
             rectifiedCard: current.rectifiedCard,
             extractionImages: updatedExtraction,
             barcodes: current.barcodes,
+            detectedTemplate: current.detectedTemplate,
             stackedFrameCount: current.stackedFrameCount
         )
     }
@@ -285,7 +295,8 @@ struct CameraScanSheet: View {
             image: payload.artworkImage,
             memberName: "Member Name",
             expiryDisplay: nil,
-            displayNumber: payload.barcodes.first ?? ""
+            displayNumber: payload.barcodes.first ?? "",
+            template: payload.detectedTemplate
         )
         return renderCard(face, pixelsPerMillimetre: 8)
     }

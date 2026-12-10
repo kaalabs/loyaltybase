@@ -35,6 +35,7 @@ struct CameraScanPayload: Sendable {
     var rectifiedCard: CGImage
     var extractionImages: [CGImage]
     var barcodes: [String]
+    var detectedTemplate: CardTemplate
     var stackedFrameCount: Int
 
     init(
@@ -43,6 +44,7 @@ struct CameraScanPayload: Sendable {
         rectifiedCard: CGImage,
         extractionImages: [CGImage]? = nil,
         barcodes: [String],
+        detectedTemplate: CardTemplate = .barcode,
         stackedFrameCount: Int
     ) {
         self.artworkData = artworkData
@@ -50,6 +52,7 @@ struct CameraScanPayload: Sendable {
         self.rectifiedCard = rectifiedCard
         self.extractionImages = extractionImages ?? [rectifiedCard]
         self.barcodes = barcodes
+        self.detectedTemplate = detectedTemplate
         self.stackedFrameCount = stackedFrameCount
     }
 }
@@ -723,6 +726,7 @@ private final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBuffer
                 artworkImage: card.image,
                 rectifiedCard: card.rectifiedCard,
                 barcodes: card.barcodes,
+                detectedTemplate: card.detectedTemplate,
                 stackedFrameCount: merged.stackedFrameCount
             )
         )
@@ -756,12 +760,18 @@ private final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBuffer
             applyTextDetailMask: true
         ), let png = encodePNGData(from: extracted.artwork) else { return }
 
+        let mergedCodes = mergeDetectedCodes(
+            preferred: barcodes.map(\.detectedCode),
+            decoded: detectCardCodes(in: extracted.rectifiedCard)
+        )
+
         deliverCapture(
             CameraScanPayload(
                 artworkData: png,
                 artworkImage: extracted.artwork,
                 rectifiedCard: extracted.rectifiedCard,
-                barcodes: barcodes.map(\.payload),
+                barcodes: mergedCodes.map(\.payload),
+                detectedTemplate: mergedCodes.first?.template ?? .barcode,
                 stackedFrameCount: 1
             )
         )

@@ -608,6 +608,108 @@ final class CardRendererTests: XCTestCase {
             )
         }
     }
+
+    func testQRCodeTemplateRendersRightWhiteStripAndDecodesAcrossPayloads() throws {
+        let payloads = [
+            "4539 2218 0041",
+            "https://loyalty.example.com/members/alex-lind?tier=gold&store=ams-01",
+            "CLUB MEMBER — Caf\u{00E9} Nord #90812"
+        ]
+        let photo = solidImage(width: 40, height: 40, red: 220, green: 30, blue: 40)
+
+        for payload in payloads {
+            let face = CardFace(
+                image: photo,
+                memberName: "Alex Lind",
+                expiryDisplay: "08/2028",
+                displayNumber: payload,
+                template: .qrCode
+            )
+            let rendered = renderCard(face, pixelsPerMillimetre: 8, template: .compact)
+            XCTAssertEqual(rendered.width, Int((PrintTemplate.compact.cardWidthMillimetres * 8).rounded()))
+            XCTAssertEqual(rendered.height, Int((PrintTemplate.compact.cardHeightMillimetres * 8).rounded()))
+
+            // Left upper region shows the red artwork
+            let artworkPixel = pixelFromTop(rendered, x: Int(Double(rendered.width) * 0.25), y: Int(Double(rendered.height) * 0.25))
+            XCTAssertGreaterThan(artworkPixel.0, 180)
+            XCTAssertLessThan(artworkPixel.2, 80)
+
+            // Right top corner sits inside the pure white QR panel quiet zone
+            let rightCorner = pixelFromTop(rendered, x: rendered.width - 4, y: 4)
+            XCTAssertGreaterThan(rightCorner.0, 250)
+            XCTAssertGreaterThan(rightCorner.1, 250)
+            XCTAssertGreaterThan(rightCorner.2, 250)
+
+            let detected = detectCardCodes(in: rendered)
+            XCTAssertEqual(detected.first?.payload, payload, "Failed QR decode for \(payload)")
+            XCTAssertEqual(detected.first?.template, .qrCode)
+        }
+    }
+
+    func testMixedBarcodeAndQRCodePocketBookletPDFDecodesAtPrintDPI() throws {
+        let entries: [(number: String, template: CardTemplate, expected: String)] = [
+            ("2621 1000 0000 4", .barcode, "2621100000004"),
+            ("https://loyalty.example.com/pass/qr-001", .qrCode, "https://loyalty.example.com/pass/qr-001"),
+            ("4539 2218 0041", .barcode, "453922180041"),
+            ("MEMBER 9988 7766", .qrCode, "MEMBER 9988 7766"),
+            ("CARD-2026-0006", .barcode, "CARD-2026-0006"),
+            ("https://example.org/loyalty/club?id=42&member=alex", .qrCode, "https://example.org/loyalty/club?id=42&member=alex"),
+        ]
+
+        let a4 = PageMillimetres(width: 210, height: 297)
+        guard case let .pages(pages) = layoutCards(count: entries.count, page: a4, template: .pocketPage, booklet: true) else {
+            return XCTFail("expected booklet pages")
+        }
+
+        let pageW = points(fromMillimetres: a4.width)
+        let pageH = points(fromMillimetres: a4.height)
+        let data = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: pageW, height: pageH)
+        let consumer = try XCTUnwrap(CGDataConsumer(data: data as CFMutableData))
+        let pdf = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &box, nil))
+        let photo = solidImage(width: 40, height: 40, red: 30, green: 90, blue: 180)
+
+        pdf.beginPDFPage(nil)
+        for (index, placed) in pages[0].cards.enumerated() {
+            let entry = entries[index]
+            let rect = paperRect(placed.rect, imageableMinX: 0, imageableMaxY: pageH)
+            let face = CardFace(
+                image: photo,
+                memberName: "Alex Lind",
+                expiryDisplay: "08/2028",
+                displayNumber: entry.number,
+                template: entry.template
+            )
+            drawCard(
+                face,
+                in: CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height),
+                template: .pocketPage,
+                rotation: placed.rotation,
+                context: pdf
+            )
+        }
+        pdf.endPDFPage()
+        pdf.closePDF()
+
+        let pdfText = String(decoding: data as Data, as: UTF8.self)
+        XCTAssertFalse(pdfText.contains("GenericGray"))
+
+        let scale = 300.0 / 72.0
+        let sheetImage = try XCTUnwrap(rasterizePDF(data as Data, scale: scale))
+        for (index, placed) in pages[0].cards.enumerated() {
+            let entry = entries[index]
+            let crop = CGRect(
+                x: floor(points(fromMillimetres: placed.rect.x) * scale),
+                y: floor(points(fromMillimetres: placed.rect.y) * scale),
+                width: ceil(points(fromMillimetres: placed.rect.width) * scale),
+                height: ceil(points(fromMillimetres: placed.rect.height) * scale)
+            )
+            let cardImage = try XCTUnwrap(sheetImage.cropping(to: crop))
+            let decoded = detectCardCodes(in: cardImage)
+            XCTAssertEqual(decoded.first?.payload, entry.expected, "Card \(index) failed decode")
+            XCTAssertEqual(decoded.first?.template, entry.template, "Card \(index) template mismatch")
+        }
+    }
 }
 
 private func transparentImage(width: Int, height: Int) -> CGImage {

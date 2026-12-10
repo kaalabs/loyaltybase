@@ -1,4 +1,129 @@
+import CoreGraphics
+import CoreImage
 import Foundation
+
+public struct QRCodeMatrix: Equatable, Sendable {
+    public var size: Int
+    /// Row-major top-down dark module flags (`row = 0` is the top row, `col = 0` is the left column).
+    public var modules: [Bool]
+
+    public init(size: Int, modules: [Bool]) {
+        self.size = size
+        self.modules = modules
+    }
+
+    public func isDark(row: Int, column: Int) -> Bool {
+        guard row >= 0, row < size, column >= 0, column < size else { return false }
+        return modules[row * size + column]
+    }
+}
+
+public struct QRCodePlacement: Equatable, Sendable {
+    public var moduleWidthMillimetres: Double
+    public var quietZoneMillimetres: Double
+    public var symbolSideMillimetres: Double
+
+    public init(
+        moduleWidthMillimetres: Double,
+        quietZoneMillimetres: Double,
+        symbolSideMillimetres: Double
+    ) {
+        self.moduleWidthMillimetres = moduleWidthMillimetres
+        self.quietZoneMillimetres = quietZoneMillimetres
+        self.symbolSideMillimetres = symbolSideMillimetres
+    }
+}
+
+public let qrCodeQuietModules = 4
+public let qrCodeMaxModuleWidthMillimetres = 1.2
+
+private let qrEncoderCIContext = CIContext(options: [.cacheIntermediates: false])
+
+public func qrCodeMatrix(_ payload: String, correctionLevel: String = "M") -> QRCodeMatrix? {
+    guard !payload.isEmpty,
+          let data = payload.data(using: .utf8),
+          let filter = CIFilter(name: "CIQRCodeGenerator") else {
+        return nil
+    }
+    filter.setValue(data, forKey: "inputMessage")
+    filter.setValue(correctionLevel, forKey: "inputCorrectionLevel")
+    guard let output = filter.outputImage else { return nil }
+    let width = Int(output.extent.width.rounded())
+    let height = Int(output.extent.height.rounded())
+    guard width > 0, width == height else { return nil }
+
+    var bitmap = [UInt8](repeating: 255, count: width * height)
+    qrEncoderCIContext.render(
+        output,
+        toBitmap: &bitmap,
+        rowBytes: width,
+        bounds: output.extent,
+        format: .L8,
+        colorSpace: CGColorSpaceCreateDeviceGray()
+    )
+
+    // `CIContext.render(_:toBitmap:...)` outputs rows top-down (`row 0` = visual top).
+    // Trim any built-in all-white quiet border (CIQRCodeGenerator emits a 1-module white border)
+    // so `size` is the exact ISO/IEC 18004 symbol module count.
+    var minRow = height
+    var maxRow = -1
+    var minCol = width
+    var maxCol = -1
+    for row in 0..<height {
+        let srcOffset = row * width
+        for col in 0..<width where bitmap[srcOffset + col] < 128 {
+            if row < minRow { minRow = row }
+            if row > maxRow { maxRow = row }
+            if col < minCol { minCol = col }
+            if col > maxCol { maxCol = col }
+        }
+    }
+    guard maxRow >= minRow, maxCol >= minCol else { return nil }
+    let trimmedHeight = maxRow - minRow + 1
+    let trimmedWidth = maxCol - minCol + 1
+    guard trimmedWidth == trimmedHeight, trimmedWidth > 0 else { return nil }
+
+    var modules = [Bool](repeating: false, count: trimmedWidth * trimmedHeight)
+    for row in 0..<trimmedHeight {
+        let srcOffset = (minRow + row) * width
+        let dstOffset = row * trimmedWidth
+        for col in 0..<trimmedWidth {
+            modules[dstOffset + col] = bitmap[srcOffset + minCol + col] < 128
+        }
+    }
+    return QRCodeMatrix(size: trimmedWidth, modules: modules)
+}
+
+public func qrCodePlacement(
+    symbolModuleCount: Int,
+    availableSideMillimetres: Double
+) -> QRCodePlacement? {
+    guard symbolModuleCount > 0, availableSideMillimetres.isFinite, availableSideMillimetres > 0 else {
+        return nil
+    }
+    let totalModules = symbolModuleCount + 2 * qrCodeQuietModules
+    let rawModuleMM = availableSideMillimetres / Double(totalModules)
+    let cappedModuleMM = min(rawModuleMM, qrCodeMaxModuleWidthMillimetres)
+
+    let moduleMM: Double
+    if cappedModuleMM >= minimumPrintableModuleWidthMillimetres {
+        let snapped300 = floor(cappedModuleMM / dot300Millimetres) * dot300Millimetres
+        if snapped300 >= minimumPrintableModuleWidthMillimetres {
+            moduleMM = snapped300
+        } else {
+            let snapped600 = floor(cappedModuleMM / dot600Millimetres) * dot600Millimetres
+            moduleMM = snapped600 >= minimumPrintableModuleWidthMillimetres ? snapped600 : cappedModuleMM
+        }
+    } else {
+        moduleMM = cappedModuleMM
+    }
+
+    return QRCodePlacement(
+        moduleWidthMillimetres: moduleMM,
+        quietZoneMillimetres: Double(qrCodeQuietModules) * moduleMM,
+        symbolSideMillimetres: Double(symbolModuleCount) * moduleMM
+    )
+}
 
 public struct BarcodePlacement: Equatable, Sendable {
     public var moduleWidthMillimetres: Double
@@ -47,6 +172,8 @@ public func barcodePlacement(
         leftQuietModules = 10
         rightQuietModules = 10
         maxModuleMM = code128MaxModuleWidthMillimetres
+    case .qrCode:
+        return nil
     }
 
     let totalModules = symbolModuleCount + leftQuietModules + rightQuietModules

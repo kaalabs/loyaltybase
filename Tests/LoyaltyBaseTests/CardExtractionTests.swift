@@ -165,6 +165,87 @@ final class CardExtractionTests: XCTestCase {
         XCTAssertEqual(model.draft.expiryMonth, 11)
         XCTAssertEqual(model.draft.expiryYear, 2029)
         XCTAssertEqual(model.draft.note, "Keep note")
+        XCTAssertEqual(model.draft.template, .barcode)
+
+        model.applyExtractedFields(ExtractedCardFields(
+            programName: "QR Club",
+            cardNumber: "https://club.example.com/m/99887766",
+            barcodeDetected: true,
+            detectedTemplate: .qrCode
+        ))
+        XCTAssertEqual(model.draft.template, .qrCode)
+        XCTAssertEqual(model.draft.cardNumber, "https://club.example.com/m/99887766")
+    }
+
+    func testQRCodeDetectionAndExtractionPreservesExactPayloadAndTemplate() throws {
+        let qrPayload = "https://loyalty.example.com/card/ABCD-1234-5678-9012-EXTRA-LONG-TOKEN"
+        let qrFace = CardFace(
+            image: solidImage(width: 20, height: 20),
+            memberName: "Alex Lind",
+            expiryDisplay: "08/2028",
+            displayNumber: qrPayload,
+            template: .qrCode
+        )
+        let qrImage = renderCard(qrFace, pixelsPerMillimetre: 8)
+        let located = locateBarcodes(in: qrImage)
+        XCTAssertEqual(located.first?.payload, qrPayload)
+        XCTAssertEqual(located.first?.template, .qrCode)
+
+        // Parsing AI extraction with a detected QR code preserves exact QR payload & template
+        let llmJSON = #"{"programName":"Nordic Club","memberName":"Alex Lind","cardNumber":"WRONG OCR NUMBER","expiryMonth":9,"expiryYear":2030}"#
+        let extracted = try XCTUnwrap(parseZenCardExtraction(
+            from: llmJSON,
+            detectedBarcodes: [qrPayload],
+            detectedTemplate: .qrCode
+        ))
+        XCTAssertEqual(extracted.cardNumber, qrPayload)
+        XCTAssertEqual(extracted.detectedTemplate, .qrCode)
+        XCTAssertTrue(extracted.barcodeDetected)
+    }
+
+    func testCameraCardGraphicDetectsQRCodeTemplateInsideGuide() throws {
+        let qrPayload = "https://loyalty.example.com/member/QR-SCAN-7744"
+        let qrFace = CardFace(
+            image: solidImage(width: 40, height: 40),
+            memberName: "Alex Lind",
+            expiryDisplay: nil,
+            displayNumber: qrPayload,
+            template: .qrCode
+        )
+        let cardImg = renderCard(qrFace, pixelsPerMillimetre: 6, template: .standardID1)
+
+        // Place the QR card centered on a contrasting frame (simulating a camera frame)
+        let frameW = 900
+        let frameH = 640
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: frameW,
+            height: frameH,
+            bitsPerComponent: 8,
+            bytesPerRow: frameW * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(red: 0.12, green: 0.12, blue: 0.14, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: frameW, height: frameH))
+        let cardDrawRect = CGRect(
+            x: (frameW - cardImg.width) / 2,
+            y: (frameH - cardImg.height) / 2,
+            width: cardImg.width,
+            height: cardImg.height
+        )
+        ctx.draw(cardImg, in: cardDrawRect)
+        let scene = try XCTUnwrap(ctx.makeImage())
+
+        let guide = CGRect(
+            x: cardDrawRect.minX - 24,
+            y: cardDrawRect.minY - 24,
+            width: cardDrawRect.width + 48,
+            height: cardDrawRect.height + 48
+        )
+        let capture = try XCTUnwrap(cardGraphic(in: scene, alignedTo: guide, requireBarcode: true))
+        XCTAssertEqual(capture.detectedTemplate, .qrCode)
+        XCTAssertEqual(capture.barcodes.first, qrPayload)
     }
 
     private func solidImage(width: Int, height: Int) -> CGImage {

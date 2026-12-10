@@ -49,8 +49,13 @@ public enum GeminiCatalog {
     public static let decisionsURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/decisions")!
 
     public static let defaultVisionModelID = "gemini-4-hydrogen"
-    public static let defaultImageModelID = "gemini-nano-banana-2.1"
+    public static let defaultImageModelID = "gemini-nano-banana-3"
     public static let decisionModelID = "gemini-decision-1"
+
+    public static let legacyImageModelIDs: Set<String> = [
+        "gemini-nano-banana-2.1",
+        "gemini-3.1-flash-image",
+    ]
 
     public static let visionModels: [GeminiModel] = [
         GeminiModel(id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", subtitle: "Fast, balanced"),
@@ -60,7 +65,7 @@ public enum GeminiCatalog {
     ]
 
     public static let imageModels: [GeminiModel] = [
-        GeminiModel(id: "gemini-nano-banana-2.1", name: "Nano Banana 2.1", subtitle: "Default, high efficiency"),
+        GeminiModel(id: "gemini-nano-banana-3", name: "Nano Banana 3", subtitle: "Default, precision editing"),
         GeminiModel(id: "gemini-3-pro-image", name: "Nano Banana Pro", subtitle: "High quality"),
         GeminiModel(id: "gemini-3.1-flash-lite-image", name: "Nano Banana 2 Lite", subtitle: "Ultra-fast"),
     ]
@@ -76,7 +81,9 @@ public enum GeminiCatalog {
 
     public static func resolveImageModel(id: String) -> GeminiModel {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveID = trimmed.isEmpty ? defaultImageModelID : trimmed
+        let effectiveID = (trimmed.isEmpty || legacyImageModelIDs.contains(trimmed.lowercased()))
+            ? defaultImageModelID
+            : trimmed
         if let match = imageModels.first(where: { $0.id == effectiveID }) {
             return match
         }
@@ -215,13 +222,34 @@ public func geminiImageModelSupportsGoogleSearch(_ modelID: String) -> Bool {
 
 func geminiImageGroundingTools(forModelID modelID: String) -> [[String: Any]]? {
     let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if lower.contains("nano-banana-2.1") || (lower.contains("3.1-flash-image") && !lower.contains("lite")) {
+    let effective = lower.isEmpty ? GeminiCatalog.defaultImageModelID : lower
+    if effective.contains("nano-banana-3")
+        || effective.contains("nano-banana-2.1")
+        || (effective.contains("3.1-flash-image") && !effective.contains("lite")) {
         return [["type": "google_search", "search_types": ["web_search", "image_search"]]]
     }
-    if lower.contains("3-pro-image") {
+    if effective.contains("3-pro-image") {
         return [["type": "google_search"]]
     }
     return nil
+}
+
+func geminiImageResponseFormat(
+    aspectRatio: String,
+    imageSize: String = "1K",
+    modelID: String
+) -> [String: Any] {
+    var format: [String: Any] = [
+        "type": "image",
+        "aspect_ratio": aspectRatio,
+        "image_size": imageSize,
+    ]
+    let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let effective = lower.isEmpty ? GeminiCatalog.defaultImageModelID : lower
+    if effective.contains("nano-banana-3") {
+        format["background"] = "opaque"
+    }
+    return format
 }
 
 public enum GeminiError: Error, Equatable, Sendable {
@@ -315,6 +343,7 @@ public func makeGeminiQueryPlanRequest(
 public func makeGeminiVisualRankRequest(
     programName: String,
     candidates: [ZenImageInput],
+    cardTemplate: CardTemplate = .barcode,
     modelID: String = GeminiCatalog.defaultVisionModelID,
     apiKey: String
 ) throws -> GeminiHTTPRequest {
@@ -343,7 +372,7 @@ public func makeGeminiVisualRankRequest(
     return try makeGeminiInteractionRequest(
         modelID: modelID,
         apiKey: apiKey,
-        systemInstruction: AIPrompts.visualRankSystemPrompt,
+        systemInstruction: AIPrompts.visualRankSystemPrompt(for: cardTemplate),
         input: inputBlocks,
         responseFormat: [
             "type": "text",
@@ -364,6 +393,7 @@ public func makeGeminiVisualRankRequest(
 public func makeGeminiDecisionVisualRankRequest(
     programName: String,
     candidates: [ZenImageInput],
+    cardTemplate: CardTemplate = .barcode,
     modelID: String = GeminiCatalog.decisionModelID,
     apiKey: String
 ) throws -> GeminiHTTPRequest {
@@ -376,10 +406,51 @@ public func makeGeminiDecisionVisualRankRequest(
     // Decisions API supports up to 1,000 questions per call (3 questions per candidate -> max 333).
     let cappedCandidates = Array(candidates.prefix(333))
 
+    let introText: String
+    let cleanCriteria: [String]
+    let fitCriteria: [String]
+    let cleanInstructionSuffix: String
+    let fitInstructionSuffix: String
+
+    switch cardTemplate {
+    case .barcode:
+        introText = "Rendered ID-1 loyalty card previews for program \"\(trimmed)\". Each preview already shows the final center-crop with the white barcode strip and member-name overlay applied.\n"
+        cleanCriteria = [
+            "Cluttered, noisy, watermarked, blurry, or a hand-held or skewed photo.",
+            "Noticeable background clutter, low contrast, or visual artifacts near the barcode strip.",
+            "Mostly clean, legible, and usable alongside the white barcode strip.",
+            "Crisp, flat, uncluttered, and high-contrast with the white barcode strip and member-name scrim.",
+        ]
+        fitCriteria = [
+            "Clipped or cut-off logo, tiny unreadable icon, or random storefront.",
+            "Awkward framing or logo crowded against the card edges or bottom overlay.",
+            "Acceptable card-front composition in the visible upper card area.",
+            "Well-balanced official card front or cleanly centered brand logo/wordmark in the upper area.",
+        ]
+        cleanInstructionSuffix = "as a printed card with the white barcode strip and member-name overlay?"
+        fitInstructionSuffix = "as a loyalty card front in the visible upper area above the barcode strip?"
+    case .qrCode:
+        introText = "Rendered ID-1 QR loyalty card previews for program \"\(trimmed)\". Each preview already shows the final center-crop inside the square left artwork panel (left 60%) with the bottom-left member-name scrim and the white QR code panel along the right 40%.\n"
+        cleanCriteria = [
+            "Cluttered, noisy, watermarked, blurry, or a hand-held or skewed photo.",
+            "Noticeable background clutter, low contrast, or visual artifacts beside the QR panel.",
+            "Mostly clean, legible, and usable alongside the white right-side QR panel.",
+            "Crisp, flat, uncluttered, and high-contrast beside the white QR panel and bottom-left member-name scrim.",
+        ]
+        fitCriteria = [
+            "Clipped or cut-off logo or wordmark, tiny unreadable icon, or random storefront.",
+            "Awkward framing or logo crowded against the square left panel edges or bottom-left overlay.",
+            "Acceptable composition in the visible square left artwork panel.",
+            "Well-balanced brand emblem, square badge, or cleanly centered logo/wordmark inside the square left artwork panel.",
+        ]
+        cleanInstructionSuffix = "as a printed QR card beside the white right-side QR panel and bottom-left member-name overlay?"
+        fitInstructionSuffix = "inside the visible square left artwork panel without clipping the logo?"
+    }
+
     var inputBlocks: [[String: Any]] = [
         [
             "type": "text",
-            "text": "Rendered ID-1 loyalty card previews for program \"\(trimmed)\". Each preview already shows the final center-crop with the white barcode strip and member-name overlay applied.\n",
+            "text": introText,
         ],
     ]
     var questions: [String: Any] = [:]
@@ -390,18 +461,6 @@ public func makeGeminiDecisionVisualRankRequest(
         "Ambiguous or only tangentially related to the requested brand.",
         "Matches the exact requested brand, but shows a storefront, generic photo, or secondary graphic.",
         "Unmistakably the exact requested brand's official loyalty card design or crisp official logo.",
-    ]
-    let cleanCriteria = [
-        "Cluttered, noisy, watermarked, blurry, or a hand-held or skewed photo.",
-        "Noticeable background clutter, low contrast, or visual artifacts near the barcode strip.",
-        "Mostly clean, legible, and usable alongside the white barcode strip.",
-        "Crisp, flat, uncluttered, and high-contrast with the white barcode strip and member-name scrim.",
-    ]
-    let fitCriteria = [
-        "Clipped or cut-off logo, tiny unreadable icon, or random storefront.",
-        "Awkward framing or logo crowded against the card edges or bottom overlay.",
-        "Acceptable card-front composition in the visible upper card area.",
-        "Well-balanced official card front or cleanly centered brand logo/wordmark in the upper area.",
     ]
 
     for item in cappedCandidates {
@@ -424,12 +483,12 @@ public func makeGeminiDecisionVisualRankRequest(
         ]
         questions["c\(item.index)_clean"] = [
             "type": "score",
-            "instructions": "Evaluate Candidate \(item.index) visually. How clean, sharp, flat, and uncluttered does Candidate \(item.index) look as a printed card with the white barcode strip and member-name overlay?",
+            "instructions": "Evaluate Candidate \(item.index) visually. How clean, sharp, flat, and uncluttered does Candidate \(item.index) look \(cleanInstructionSuffix)",
             "criteria": cleanCriteria,
         ]
         questions["c\(item.index)_fit"] = [
             "type": "score",
-            "instructions": "Evaluate Candidate \(item.index) visually. How well framed and composed is Candidate \(item.index) as a loyalty card front in the visible upper area above the barcode strip?",
+            "instructions": "Evaluate Candidate \(item.index) visually. How well framed and composed is Candidate \(item.index) \(fitInstructionSuffix)",
             "criteria": fitCriteria,
         ]
     }
@@ -689,6 +748,7 @@ public func parseGeminiBrandStyleBrief(
 public func makeGeminiCardArtworkRequest(
     programName: String,
     stylePrompt: String = "",
+    cardTemplate: CardTemplate = .barcode,
     references: [GeminiArtworkReference] = [],
     brandBrief: GeminiBrandStyleBrief? = nil,
     useGoogleSearch: Bool = true,
@@ -698,13 +758,16 @@ public func makeGeminiCardArtworkRequest(
     let trimmedProgram = programName.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedProgram.isEmpty else { throw GeminiError.invalidResponse }
 
+    let trimmedModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+    let effectiveModelID = trimmedModel.isEmpty ? GeminiCatalog.defaultImageModelID : trimmedModel
     let clampedRefs = Array(references.prefix(3))
-    let groundingTools = useGoogleSearch ? geminiImageGroundingTools(forModelID: modelID) : nil
+    let groundingTools = useGoogleSearch ? geminiImageGroundingTools(forModelID: effectiveModelID) : nil
 
     let trimmedStyle = stylePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    let openZoneSummary = cardTemplate == .qrCode ? "open bottom 25%" : "open lower 55%"
     let styleClause = trimmedStyle.isEmpty
         ? "Clean, authentic, contemporary retail loyalty-card graphic design with crisp flat edges and balanced contrast."
-        : "Interpret this aesthetic preference while keeping the flat full-bleed canvas, open lower 55%, and recognizable brand identity: <style_preference>\(trimmedStyle)</style_preference>."
+        : "Interpret this aesthetic preference while keeping the flat full-bleed canvas, \(openZoneSummary), and recognizable brand identity: <style_preference>\(trimmedStyle)</style_preference>."
 
     var brandContextSections: [String] = []
     if groundingTools != nil {
@@ -731,19 +794,41 @@ public func makeGeminiCardArtworkRequest(
 
     let brandBlock = brandContextSections.isEmpty ? "" : "\n\n" + brandContextSections.joined(separator: "\n\n")
 
-    // Semantic positive prompting aligned with Nano Banana guidelines and CardRenderer's actual
-    // ID-1 overlay geometry (bottom ~55-59% is covered by the white barcode band + dark member-name scrim).
-    let prompt = """
-    Create flat, orthographic, print-ready 2D digital artwork for the background layer of a physical loyalty card for "\(trimmedProgram)".\(brandBlock)
+    let prompt: String
+    let aspectRatio: String
+    switch cardTemplate {
+    case .barcode:
+        aspectRatio = "3:2"
+        // Semantic positive prompting aligned with Nano Banana guidelines and CardRenderer's actual
+        // ID-1 barcode overlay geometry (bottom ~55-59% is covered by the white barcode band + dark member-name scrim).
+        prompt = """
+        Create flat, orthographic, print-ready 2D digital artwork for the background layer of a physical loyalty card for "\(trimmedProgram)".\(brandBlock)
 
-    Step-by-step composition:
-    1. Full-bleed background: Fill 100% of the rectangular canvas edge-to-edge with sharp 90-degree corners, rendered as a direct flat 2D vector-style print export. Use \(trimmedProgram)'s signature brand background color, subtle tonal motif, or smooth gradient.
-    2. Upper focal zone (10% to 45% from the top edge, with generous 10% left and right margins): Compose the recognizable brand emblem and crisp, high-contrast wordmark reading exactly "\(trimmedProgram)" (preserving exact spelling verbatim) in the brand's authentic typographic style so the card is immediately recognizable in a wallet.
-    3. Open lower field (bottom 55% of the canvas): Continue the background color or smooth gradient as a completely blank, uninterrupted, visually calm surface reserved for the app to print member details and a white barcode strip over it later.
+        Step-by-step composition:
+        1. Full-bleed background: Fill 100% of the rectangular canvas edge-to-edge with sharp 90-degree corners, rendered as a direct flat 2D vector-style print export. Use \(trimmedProgram)'s signature brand background color, subtle tonal motif, or smooth gradient.
+        2. Upper focal zone (10% to 45% from the top edge, with generous 10% left and right margins): Compose the recognizable brand emblem and crisp, high-contrast wordmark reading exactly "\(trimmedProgram)" (preserving exact spelling verbatim) in the brand's authentic typographic style so the card is immediately recognizable in a wallet.
+        3. Open lower field (bottom 55% of the canvas): Continue the background color or smooth gradient as a completely blank, uninterrupted, visually calm surface reserved for the app to print member details and a white barcode strip over it later.
 
-    Aesthetic direction:
-    \(styleClause)
-    """
+        Aesthetic direction:
+        \(styleClause)
+        """
+    case .qrCode:
+        aspectRatio = "1:1"
+        // In the QR card template, the artwork fills the left 60% of the ID-1 card (~0.95:1 square),
+        // with a bottom ~22% dark scrim for member name + expiry, while the right 40% is a separate
+        // solid white panel rendered by CardRenderer for the QR code and compact number.
+        prompt = """
+        Create flat, orthographic, print-ready 2D digital artwork for the square left artwork panel (left 60% of a physical ID-1 QR loyalty card) for "\(trimmedProgram)". The app will render a separate solid white QR code panel to the right of this square artwork and a subtle member-name scrim along its bottom edge.\(brandBlock)
+
+        Step-by-step composition:
+        1. Full-bleed square background: Fill 100% of the 1:1 square canvas edge-to-edge with sharp 90-degree corners, rendered as a direct flat 2D vector-style print export. Use \(trimmedProgram)'s signature brand background color, subtle tonal motif, or smooth gradient. Do not draw any QR code, barcode, white side strip, border, card number, or member name.
+        2. Upper-to-middle focal zone (10% to 72% from the top edge, with generous 10% left and right margins): Compose the recognizable brand emblem and crisp, high-contrast wordmark reading exactly "\(trimmedProgram)" (preserving exact spelling verbatim) in the brand's authentic typographic style, stacked or proportioned cleanly for a square frame so nothing is cropped at the left or right edges.
+        3. Open bottom edge (bottom 25% of the canvas): Continue the background color or smooth gradient as a completely blank, uninterrupted, visually calm surface reserved for the app to print the member name and expiry date over a subtle dark gradient scrim later.
+
+        Aesthetic direction:
+        \(styleClause)
+        """
+    }
 
     let input: Any
     if clampedRefs.isEmpty {
@@ -767,16 +852,16 @@ public func makeGeminiCardArtworkRequest(
     }
 
     return try makeGeminiInteractionRequest(
-        modelID: modelID,
+        modelID: effectiveModelID,
         apiKey: apiKey,
         systemInstruction: nil,
         input: input,
         tools: groundingTools,
-        responseFormat: [
-            "type": "image",
-            "aspect_ratio": "3:2",
-            "image_size": "1K",
-        ],
+        responseFormat: geminiImageResponseFormat(
+            aspectRatio: aspectRatio,
+            imageSize: "1K",
+            modelID: effectiveModelID
+        ),
         thinkingLevel: nil,
         maxOutputTokens: nil,
         timeout: 90
@@ -787,6 +872,7 @@ public func makeGeminiRestoreArtworkRequest(
     image: CGImage,
     programName: String = "",
     memberName: String = "",
+    cardTemplate: CardTemplate = .barcode,
     modelID: String = GeminiCatalog.defaultImageModelID,
     apiKey: String
 ) throws -> GeminiHTTPRequest {
@@ -804,18 +890,38 @@ public func makeGeminiRestoreArtworkRequest(
         ? ""
         : " (including \"\(trimmedMember)\")"
 
-    let prompt = """
-    Restore the preceding loyalty card scan into a crisp, flat, print-ready 2D full-bleed background graphic filling 100% of the rectangular canvas with sharp 90-degree corners.
+    let prompt: String
+    let aspectRatio: String
+    switch cardTemplate {
+    case .barcode:
+        aspectRatio = "3:2"
+        prompt = """
+        Restore the preceding loyalty card scan into a crisp, flat, print-ready 2D full-bleed background graphic filling 100% of the rectangular canvas with sharp 90-degree corners.
 
-    Preserve faithfully:
-    - Keep the card's authentic brand artwork, graphic motifs, true printed colors (normalized under even, neutral studio lighting), and exact logo/wordmark spelling\(programClause).
-    - Maintain the authentic layout and placement of the brand artwork within the upper half of the card rather than inventing a new design.
+        Preserve faithfully:
+        - Keep the card's authentic brand artwork, graphic motifs, true printed colors (normalized under even, neutral studio lighting), and exact logo/wordmark spelling\(programClause).
+        - Maintain the authentic layout and placement of the brand artwork within the upper half of the card rather than inventing a new design.
 
-    Restore and clean:
-    - Remove glare, specular reflections, uneven shadows, dust, scratches, scuffs, moiré, and camera grain so logos and typography are razor-sharp.
-    - If any perspective skew, rounded corner gaps, outer borders, fingers, or table surfaces remain around the card, straighten and extend the card surface edge-to-edge across the full rectangular frame.
-    - Seamlessly inpaint and remove all variable and personal markings—including printed barcodes, QR codes, membership numbers, expiry or "member since" dates, signature or magnetic strips, and any printed cardholder name\(memberClause)—extending the card's natural background color, gradient, or subtle texture smoothly across the lower 55% of the canvas so the app can print a fresh barcode strip and member name cleanly over it.
-    """
+        Restore and clean:
+        - Remove glare, specular reflections, uneven shadows, dust, scratches, scuffs, moiré, and camera grain so logos and typography are razor-sharp.
+        - If any perspective skew, rounded corner gaps, outer borders, fingers, or table surfaces remain around the card, straighten and extend the card surface edge-to-edge across the full rectangular frame.
+        - Seamlessly inpaint and remove all variable and personal markings—including printed barcodes, QR codes, membership numbers, expiry or "member since" dates, signature or magnetic strips, and any printed cardholder name\(memberClause)—extending the card's natural background color, gradient, or subtle texture smoothly across the lower 55% of the canvas so the app can print a fresh barcode strip and member name cleanly over it.
+        """
+    case .qrCode:
+        aspectRatio = "1:1"
+        prompt = """
+        Restore the preceding loyalty card scan into a crisp, flat, print-ready 2D full-bleed 1:1 square artwork graphic filling 100% of the square canvas with sharp 90-degree corners. This square graphic will fill the left 60% artwork panel of an ID-1 QR loyalty card while the app renders a separate solid white QR code panel along the right 40% edge.
+
+        Preserve faithfully:
+        - Keep the card's authentic brand artwork, graphic motifs, true printed colors (normalized under even, neutral studio lighting), and exact logo/wordmark spelling\(programClause).
+        - Reframe the authentic brand logo and focal artwork cleanly inside the upper 72% of the square canvas with comfortable 10% left and right margins so nothing is clipped on a square panel, rather than inventing an unrelated design.
+
+        Restore and clean:
+        - Remove glare, specular reflections, uneven shadows, dust, scratches, scuffs, moiré, and camera grain so logos and typography are razor-sharp.
+        - If any perspective skew, rounded corner gaps, outer borders, fingers, or table surfaces remain around the card, straighten and extend the card surface edge-to-edge across the full square frame.
+        - Seamlessly inpaint and remove all variable and personal markings—including printed QR codes, barcodes, white code panels, membership numbers, expiry or "member since" dates, signature or magnetic strips, and any printed cardholder name\(memberClause)—extending the card's natural background color, gradient, or subtle texture smoothly across the bottom 25% of the square canvas so the app can print the member name and expiry over a subtle bottom scrim cleanly.
+        """
+    }
 
     // Place the source image first, followed by the editing instructions (official Nano Banana editing pattern).
     let inputBlocks: [[String: Any]] = [
@@ -827,16 +933,101 @@ public func makeGeminiRestoreArtworkRequest(
         ["type": "text", "text": prompt],
     ]
 
+    let trimmedModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+    let effectiveModelID = trimmedModel.isEmpty ? GeminiCatalog.defaultImageModelID : trimmedModel
+
     return try makeGeminiInteractionRequest(
-        modelID: modelID,
+        modelID: effectiveModelID,
         apiKey: apiKey,
         systemInstruction: nil,
         input: inputBlocks,
-        responseFormat: [
+        responseFormat: geminiImageResponseFormat(
+            aspectRatio: aspectRatio,
+            imageSize: "1K",
+            modelID: effectiveModelID
+        ),
+        thinkingLevel: nil,
+        maxOutputTokens: nil,
+        timeout: 90
+    )
+}
+
+public func makeGeminiReworkArtworkRequest(
+    existingArtwork: CGImage,
+    programName: String = "",
+    fromTemplate: CardTemplate,
+    toTemplate: CardTemplate,
+    stylePrompt: String = "",
+    modelID: String = GeminiCatalog.defaultImageModelID,
+    apiKey: String
+) throws -> GeminiHTTPRequest {
+    guard let jpeg = makeVisionThumbnailJPEG(existingArtwork, maxDimension: 1400, quality: 0.88) else {
+        throw GeminiError.invalidResponse
+    }
+
+    let trimmedProgram = programName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedStyle = stylePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    let programClause = trimmedProgram.isEmpty
+        ? ""
+        : " for \"\(trimmedProgram)\" (preserve the exact spelling \"\(trimmedProgram)\" verbatim)"
+    let styleLine = trimmedStyle.isEmpty
+        ? ""
+        : "\nAdditional aesthetic direction: <style_preference>\(trimmedStyle)</style_preference>."
+
+    let prompt: String
+    let aspectRatio: String
+    switch toTemplate {
+    case .qrCode:
+        aspectRatio = "1:1"
+        prompt = """
+        Use the preceding existing loyalty card artwork as the exact visual styling guide and rework it into a flat, orthographic, print-ready 2D 1:1 square artwork graphic\(programClause). This square graphic fills the left 60% artwork panel of an ID-1 QR loyalty card while the app renders a separate solid white QR code panel along the right 40% edge.
+
+        Preserve the existing artwork's visual identity:
+        - Keep the exact brand color palette, background gradient or subtle texture, graphic motifs, logo emblem, and wordmark typography style from the existing artwork rather than inventing an unrelated design.
+
+        Recompose for the 1:1 square QR card template geometry:
+        1. Full-bleed square canvas: Fill 100% of the 1:1 square canvas edge-to-edge with sharp 90-degree corners. Do not draw any QR code, barcode, white side strip, border, card number, expiry date, or member name.
+        2. Upper-to-middle focal zone (10% to 72% from the top edge, with generous 10% left and right margins): Rebalance and center the brand emblem and wordmark cleanly for a square frame—stacking or tightening wide horizontal lockups naturally so nothing gets clipped near the left or right edges.
+        3. Open bottom edge (bottom 25% of the canvas): Continue the existing artwork's background color, gradient, or calm texture smoothly across the bottom 25% so the app can overlay the member name and expiry date over a subtle dark gradient scrim cleanly.\(styleLine)
+        """
+    case .barcode:
+        aspectRatio = "3:2"
+        prompt = """
+        Use the preceding existing loyalty card artwork as the exact visual styling guide and rework it into a flat, orthographic, print-ready 2D 3:2 landscape background graphic\(programClause). This landscape graphic fills the full ID-1 loyalty card while the app overlays a dark member-name scrim and solid white barcode strip along the bottom edge.
+
+        Preserve the existing artwork's visual identity:
+        - Keep the exact brand color palette, background gradient or subtle texture, graphic motifs, logo emblem, and wordmark typography style from the existing artwork rather than inventing an unrelated design.
+
+        Recompose for the 3:2 landscape barcode card template geometry:
+        1. Full-bleed landscape canvas: Fill 100% of the 3:2 rectangular canvas edge-to-edge with sharp 90-degree corners. Do not draw any barcode, QR code, white strip, border, card number, expiry date, or member name.
+        2. Upper focal zone (10% to 45% from the top edge, with generous 10% left and right margins): Rebalance and center the brand emblem and wordmark cleanly across the upper header band so the card is immediately recognizable in a wallet.
+        3. Open lower field (bottom 55% of the canvas): Extend the existing artwork's background color, smooth gradient, or calm texture cleanly as a completely blank, uninterrupted surface across the bottom 55% reserved for the app's member-name scrim and white barcode strip.\(styleLine)
+        """
+    }
+
+    let inputBlocks: [[String: Any]] = [
+        [
             "type": "image",
-            "aspect_ratio": "3:2",
-            "image_size": "1K",
+            "data": jpeg.base64EncodedString(),
+            "mime_type": "image/jpeg",
         ],
+        ["type": "text", "text": prompt],
+    ]
+
+    let trimmedModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+    let effectiveModelID = trimmedModel.isEmpty ? GeminiCatalog.defaultImageModelID : trimmedModel
+
+    return try makeGeminiInteractionRequest(
+        modelID: effectiveModelID,
+        apiKey: apiKey,
+        systemInstruction: nil,
+        input: inputBlocks,
+        responseFormat: geminiImageResponseFormat(
+            aspectRatio: aspectRatio,
+            imageSize: "1K",
+            modelID: effectiveModelID
+        ),
         thinkingLevel: nil,
         maxOutputTokens: nil,
         timeout: 90

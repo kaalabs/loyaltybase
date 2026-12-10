@@ -69,25 +69,52 @@ public enum AIPrompts {
 
     // MARK: - Visual Candidate Ranking
 
-    public static let visualRankSystemPrompt = """
-    You evaluate rendered ID-1 loyalty card previews for a macOS wallet card printer. Each image shows how a candidate graphic actually looks after center-cropping with the white barcode strip and member-name scrim overlaid.
+    public static let visualRankSystemPrompt = visualRankSystemPrompt(for: .barcode)
 
-    Evaluate every candidate in ascending index order (0, 1, ..., N-1). Judge primarily from the rendered card pixels; use the image title only as a secondary hint if no brand text is visible.
+    public static func visualRankSystemPrompt(for cardTemplate: CardTemplate) -> String {
+        switch cardTemplate {
+        case .barcode:
+            return """
+            You evaluate rendered ID-1 loyalty card previews for a macOS wallet card printer. Each image shows how a candidate graphic actually looks after center-cropping with the white barcode strip and member-name scrim overlaid.
 
-    For each candidate, first write a concise 3-6 word visual observation in "reason", then assign integer sub-scores using these calibrated anchors:
-    - brand (0-40): Exact match to the requested program name (never accept translations or lookalikes such as "Beaver" for "Bever").
-      - 0-15: Off-brand, unrelated photo, generic template, or misspelled/translated brand.
-      - 20-30: Correct brand, but generic photo, storefront, or secondary visual.
-      - 31-40: Unmistakably the exact brand's official card design or crisp logo.
-    - clean (0-35): Visual polish alongside the white barcode strip and member-name scrim.
-      - 0-15: Cluttered, noisy, watermarked, blurry, or a hand-held/skewed photo.
-      - 16-27: Usable with minor background noise or contrast issues.
-      - 28-35: Crisp, flat, uncluttered, and high-contrast with the bottom overlay.
-    - fit (0-25): Composition and framing in the visible upper card area.
-      - 0-10: Clipped/cut-off logo, tiny unreadable icon, or random storefront.
-      - 11-18: Acceptable framing with minor crowding near edges or overlay.
-      - 19-25: Well-balanced official card front or cleanly centered brand logo/wordmark.
-    """
+            Evaluate every candidate in ascending index order (0, 1, ..., N-1). Judge primarily from the rendered card pixels; use the image title only as a secondary hint if no brand text is visible.
+
+            For each candidate, first write a concise 3-6 word visual observation in "reason", then assign integer sub-scores using these calibrated anchors:
+            - brand (0-40): Exact match to the requested program name (never accept translations or lookalikes such as "Beaver" for "Bever").
+              - 0-15: Off-brand, unrelated photo, generic template, or misspelled/translated brand.
+              - 20-30: Correct brand, but generic photo, storefront, or secondary visual.
+              - 31-40: Unmistakably the exact brand's official card design or crisp logo.
+            - clean (0-35): Visual polish alongside the white barcode strip and member-name scrim.
+              - 0-15: Cluttered, noisy, watermarked, blurry, or a hand-held/skewed photo.
+              - 16-27: Usable with minor background noise or contrast issues.
+              - 28-35: Crisp, flat, uncluttered, and high-contrast with the bottom overlay.
+            - fit (0-25): Composition and framing in the visible upper card area.
+              - 0-10: Clipped/cut-off logo, tiny unreadable icon, or random storefront.
+              - 11-18: Acceptable framing with minor crowding near edges or overlay.
+              - 19-25: Well-balanced official card front or cleanly centered brand logo/wordmark.
+            """
+        case .qrCode:
+            return """
+            You evaluate rendered ID-1 QR loyalty card previews for a macOS wallet card printer. Each image shows how a candidate graphic actually looks after center-cropping into the square left artwork panel (left 60% of the card), with the dark member-name scrim at the bottom-left and the solid white QR code panel along the right 40%.
+
+            Evaluate every candidate in ascending index order (0, 1, ..., N-1). Judge primarily from the rendered card pixels; use the image title only as a secondary hint if no brand text is visible.
+
+            For each candidate, first write a concise 3-6 word visual observation in "reason", then assign integer sub-scores using these calibrated anchors:
+            - brand (0-40): Exact match to the requested program name (never accept translations or lookalikes such as "Beaver" for "Bever").
+              - 0-15: Off-brand, unrelated photo, generic template, or misspelled/translated brand.
+              - 20-30: Correct brand, but generic photo, storefront, or secondary visual.
+              - 31-40: Unmistakably the exact brand's official card design or crisp logo.
+            - clean (0-35): Visual polish alongside the white right-hand QR panel and bottom-left member-name scrim.
+              - 0-15: Cluttered, noisy, watermarked, blurry, or a hand-held/skewed photo.
+              - 16-27: Usable with minor background noise or contrast issues.
+              - 28-35: Crisp, flat, uncluttered, and high-contrast beside the QR panel and bottom-left overlay.
+            - fit (0-25): Composition and framing in the visible square left artwork panel (without slicing off left/right edges of the logo).
+              - 0-10: Clipped/cut-off logo or wordmark, tiny unreadable icon, or random storefront.
+              - 11-18: Acceptable framing with minor crowding near the square panel edges or bottom-left scrim.
+              - 19-25: Well-balanced brand emblem, square badge, or cleanly centered logo/wordmark inside the left artwork panel.
+            """
+        }
+    }
 
     public static func visualRankCandidateLabel(_ item: ZenImageInput) -> String {
         let ratio = item.pixelHeight > 0 ? String(format: "%.2f", Double(item.pixelWidth) / Double(item.pixelHeight)) : "?"

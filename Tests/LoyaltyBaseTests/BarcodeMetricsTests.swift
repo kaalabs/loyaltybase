@@ -131,4 +131,52 @@ final class BarcodeMetricsTests: XCTestCase {
             XCTAssertTrue(ean.isPrintable, template.id)
         }
     }
+
+    func testQRCodeMatrixOrientationAndMetricsAcrossTemplates() throws {
+        XCTAssertEqual(qrCodePayload(displayNumber: "  MEMBER 123 \u{00E9}  "), "MEMBER 123 \u{00E9}")
+
+        let payload = "https://loyalty.example.com/members/4539-2218-0041?tier=gold"
+        let matrix = try XCTUnwrap(qrCodeMatrix(payload))
+        XCTAssertGreaterThanOrEqual(matrix.size, 21)
+        XCTAssertEqual(matrix.modules.count, matrix.size * matrix.size)
+
+        // Verify the 3 QR finder pattern outer borders sit at top-left, top-right, and bottom-left
+        // (and NOT bottom-right), confirming upright non-mirrored row ordering.
+        func hasFinderCenter(row: Int, col: Int) -> Bool {
+            matrix.isDark(row: row, column: col)
+                && matrix.isDark(row: row - 1, column: col)
+                && matrix.isDark(row: row + 1, column: col)
+                && matrix.isDark(row: row, column: col - 1)
+                && matrix.isDark(row: row, column: col + 1)
+                && !matrix.isDark(row: row - 2, column: col)
+                && !matrix.isDark(row: row + 2, column: col)
+                && matrix.isDark(row: row - 3, column: col)
+                && matrix.isDark(row: row + 3, column: col)
+        }
+        XCTAssertTrue(hasFinderCenter(row: 3, col: 3), "Top-left finder missing")
+        XCTAssertTrue(hasFinderCenter(row: 3, col: matrix.size - 4), "Top-right finder missing")
+        XCTAssertTrue(hasFinderCenter(row: matrix.size - 4, col: 3), "Bottom-left finder missing")
+        XCTAssertFalse(hasFinderCenter(row: matrix.size - 4, col: matrix.size - 4), "Bottom-right should not have a finder")
+
+        let dot300MM = 25.4 / 300.0
+        for template in PrintTemplate.builtIn {
+            let metrics = barcodeMetrics(displayNumber: payload, cardTemplate: .qrCode, template: template)
+            XCTAssertEqual(metrics.kind, .qrCode, template.id)
+            XCTAssertEqual(metrics.payload, payload, template.id)
+            XCTAssertEqual(metrics.moduleCount, matrix.size + 2 * qrCodeQuietModules, template.id)
+            XCTAssertTrue(metrics.isPrintable, template.id)
+
+            let placement = try XCTUnwrap(
+                qrCodePlacement(
+                    symbolModuleCount: matrix.size,
+                    availableSideMillimetres: qrCodeAvailableSideMillimetres(template: template)
+                )
+            )
+            XCTAssertGreaterThanOrEqual(placement.moduleWidthMillimetres, minimumPrintableModuleWidthMillimetres, template.id)
+            XCTAssertLessThanOrEqual(placement.moduleWidthMillimetres, qrCodeMaxModuleWidthMillimetres + 0.0001, template.id)
+            let dotsAt300 = placement.moduleWidthMillimetres / dot300MM
+            XCTAssertEqual(dotsAt300, dotsAt300.rounded(), accuracy: 0.0001, template.id)
+            XCTAssertEqual(placement.quietZoneMillimetres, 4 * placement.moduleWidthMillimetres, accuracy: 0.0001, template.id)
+        }
+    }
 }

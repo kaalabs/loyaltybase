@@ -90,5 +90,15 @@ final class PrintEligibilityTests: XCTestCase {
         )
         XCTAssertEqual(compatibleTemplates(for: [missingImage]), [])
         XCTAssertFalse(isPrintActionAvailable([missingImage]))
+
+        let qrLongURL = PrintCandidate(
+            programName: "QR Club",
+            memberName: "Alex",
+            imageAvailable: true,
+            displayNumber: "https://loyalty.example.com/members/alex-lind?id=1234567890&tier=platinum",
+            template: .qrCode
+        )
+        XCTAssertEqual(compatibleTemplates(for: [qrLongURL]), PrintTemplate.builtIn)
+        XCTAssertTrue(isPrintActionAvailable([qrLongURL]))
     }
 }

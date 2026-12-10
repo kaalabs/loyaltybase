@@ -89,4 +89,57 @@ final class CardValidationTests: XCTestCase {
         let result = validate(draft: draft(program: "", member: "", number: ""), hasImage: false)
         XCTAssertEqual(result.message, "Enter a program name of 1 to 80 characters.")
     }
+
+    func testQRCodeTemplateAllowsLongPayloadsSpacesAndUTF8() throws {
+        let url = "https://loyalty.example.com/member/caf\u{00E9}?id=12345&token=abcdef0123456789"
+        let qrDraft = CardDraft(
+            programName: "Cafe Club",
+            memberName: "Alex Lind",
+            cardNumber: url,
+            expiryMonth: nil,
+            expiryYear: nil,
+            note: "",
+            template: .qrCode
+        )
+        XCTAssertTrue(validate(draft: qrDraft, hasImage: true).isValid)
+
+        let maxLenDraft = CardDraft(
+            programName: "Cafe Club",
+            memberName: "Alex Lind",
+            cardNumber: String(repeating: "Q", count: maxQRCodePayloadLength),
+            expiryMonth: nil,
+            expiryYear: nil,
+            note: "",
+            template: .qrCode
+        )
+        XCTAssertTrue(validate(draft: maxLenDraft, hasImage: true).isValid)
+
+        let tooLongDraft = CardDraft(
+            programName: "Cafe Club",
+            memberName: "Alex Lind",
+            cardNumber: String(repeating: "Q", count: maxQRCodePayloadLength + 1),
+            expiryMonth: nil,
+            expiryYear: nil,
+            note: "",
+            template: .qrCode
+        )
+        XCTAssertEqual(validate(draft: tooLongDraft, hasImage: true).message, Copy.qrCodePayload)
+
+        let emptyDraft = CardDraft(
+            programName: "Cafe Club",
+            memberName: "Alex Lind",
+            cardNumber: "   ",
+            expiryMonth: nil,
+            expiryYear: nil,
+            note: "",
+            template: .qrCode
+        )
+        XCTAssertEqual(validate(draft: emptyDraft, hasImage: true).message, Copy.qrCodePayload)
+
+        let legacyJSON = Data("""
+        {"programName":"Northwind","memberName":"Alex","cardNumber":"1234","note":""}
+        """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(CardDraft.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.template, .barcode)
+    }
 }

@@ -394,17 +394,20 @@ public struct CardScanCapture: Sendable {
     public var rectifiedCard: CGImage
     public var barcodes: [String]
     public var outline: CardOutline
+    public var detectedTemplate: CardTemplate
 
     public init(
         image: CGImage,
         rectifiedCard: CGImage? = nil,
         barcodes: [String],
-        outline: CardOutline = CardOutline(rect: .zero)
+        outline: CardOutline = CardOutline(rect: .zero),
+        detectedTemplate: CardTemplate = .barcode
     ) {
         self.image = image
         self.rectifiedCard = rectifiedCard ?? image
         self.barcodes = barcodes
         self.outline = outline
+        self.detectedTemplate = detectedTemplate
     }
 }
 
@@ -441,7 +444,8 @@ public func cardGraphic(
         image: extracted.artwork,
         rectifiedCard: extracted.rectifiedCard,
         barcodes: barcodes.map(\.payload),
-        outline: outline
+        outline: outline,
+        detectedTemplate: barcodes.first?.template ?? .barcode
     )
 }
 
@@ -494,7 +498,8 @@ public func extractCardFromPhoto(_ image: CGImage) -> CardScanCapture? {
         image: extracted.artwork,
         rectifiedCard: extracted.rectifiedCard,
         barcodes: insideBarcodes.map(\.payload),
-        outline: outline
+        outline: outline,
+        detectedTemplate: insideBarcodes.first?.template ?? .barcode
     )
 }
 

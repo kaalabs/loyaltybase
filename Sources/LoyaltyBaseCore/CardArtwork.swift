@@ -148,8 +148,9 @@ public func extractCardArtwork(
     let usableHints = mappedBarcodes.filter { saneBarcode($0, imageSize: cardSize) }
     var (oriented, hints) = barcodeAtBottom(cardImage, barcodeRects: usableHints)
     var detected = detectedBarcodes(in: oriented)
-    if !detected.isEmpty,
-       detected.allSatisfy({ $0.midY < CGFloat(oriented.height) * 0.5 }),
+    let wideDetected = wideHorizontalBarcodes(detected, imageSize: CGSize(width: oriented.width, height: oriented.height))
+    if !wideDetected.isEmpty,
+       wideDetected.allSatisfy({ $0.midY < CGFloat(oriented.height) * 0.5 }),
        let turned = rotated180(oriented) {
         oriented = turned
         detected = detectedBarcodes(in: oriented)
@@ -183,8 +184,9 @@ public func extractCardArtwork(
     let usableHints = mappedBarcodes.filter { saneBarcode($0, imageSize: cardSize) }
     var (oriented, hints) = barcodeAtBottom(cardImage, barcodeRects: usableHints)
     var detected = detectedBarcodes(in: oriented)
-    if !detected.isEmpty,
-       detected.allSatisfy({ $0.midY < CGFloat(oriented.height) * 0.5 }),
+    let wideDetected = wideHorizontalBarcodes(detected, imageSize: CGSize(width: oriented.width, height: oriented.height))
+    if !wideDetected.isEmpty,
+       wideDetected.allSatisfy({ $0.midY < CGFloat(oriented.height) * 0.5 }),
        let turned = rotated180(oriented) {
         oriented = turned
         detected = detectedBarcodes(in: oriented)
@@ -198,15 +200,16 @@ public func extractCardArtwork(
         applyTextDetailMask: applyTextDetailMask,
         isStacked: burst.stackedFrameCount >= 2
     )
-    let payloads = mergeBarcodePayloads(
-        preferred: burst.bestSample.barcodes.map(\.payload),
-        decoded: detectBarcodes(in: oriented)
+    let mergedCodes = mergeDetectedCodes(
+        preferred: burst.bestSample.barcodes.map(\.detectedCode),
+        decoded: detectCardCodes(in: oriented)
     )
     return CardScanCapture(
         image: sanitized,
         rectifiedCard: oriented,
-        barcodes: payloads,
-        outline: burst.consensusOutline
+        barcodes: mergedCodes.map(\.payload),
+        outline: burst.consensusOutline,
+        detectedTemplate: mergedCodes.first?.template ?? .barcode
     )
 }
 
@@ -405,12 +408,18 @@ private func saneBarcode(_ rect: CGRect, imageSize: CGSize) -> Bool {
         && rect.midX < imageSize.width
 }
 
+private func wideHorizontalBarcodes(_ rects: [CGRect], imageSize: CGSize) -> [CGRect] {
+    rects.filter { $0.width >= imageSize.width * 0.36 && $0.width > $0.height * 1.15 }
+}
+
 private func barcodeAtBottom(_ image: CGImage, barcodeRects: [CGRect]) -> (CGImage, [CGRect]) {
-    let midY = barcodeRects.map(\.midY).reduce(0, +) / CGFloat(max(barcodeRects.count, 1))
-    guard !barcodeRects.isEmpty, midY < CGFloat(image.height) * 0.5, let turned = rotated180(image) else {
+    let imageSize = CGSize(width: image.width, height: image.height)
+    let wide = wideHorizontalBarcodes(barcodeRects, imageSize: imageSize)
+    let midY = wide.map(\.midY).reduce(0, +) / CGFloat(max(wide.count, 1))
+    guard !wide.isEmpty, midY < CGFloat(image.height) * 0.5, let turned = rotated180(image) else {
         return (image, barcodeRects)
     }
-    let flipped = flipRects180(barcodeRects, imageSize: CGSize(width: image.width, height: image.height))
+    let flipped = flipRects180(barcodeRects, imageSize: imageSize)
     return (turned, flipped)
 }
 

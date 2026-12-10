@@ -3,6 +3,7 @@ import Foundation
 public enum BarcodeKind: Equatable, Sendable {
     case ean13
     case code128
+    case qrCode
 }
 
 public struct BarcodeMetrics: Equatable, Sendable {
@@ -15,6 +16,17 @@ public struct BarcodeMetrics: Equatable, Sendable {
 
 public func barcodePayload(displayNumber: String) -> String {
     displayNumber.replacingOccurrences(of: "\u{0020}", with: "")
+}
+
+public func qrCodePayload(displayNumber: String) -> String {
+    displayNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+public func qrCodeAvailableSideMillimetres(template: PrintTemplate) -> Double {
+    let face = template.faceMetrics
+    let panelWidth = min(face.qrPanelWidthMillimetres, template.cardWidthMillimetres)
+    let panelHeight = max(0, template.cardHeightMillimetres - face.qrNumberBandHeightMillimetres)
+    return max(0, min(panelWidth, panelHeight))
 }
 
 public func barcodeMetrics(
@@ -47,6 +59,38 @@ public func barcodeMetrics(
 
 public func barcodeMetrics(displayNumber: String, template: PrintTemplate) -> BarcodeMetrics {
     barcodeMetrics(displayNumber: displayNumber, cardWidthMillimetres: template.cardWidthMillimetres)
+}
+
+public func barcodeMetrics(
+    displayNumber: String,
+    cardTemplate: CardTemplate,
+    template: PrintTemplate = .default
+) -> BarcodeMetrics {
+    switch cardTemplate {
+    case .barcode:
+        return barcodeMetrics(displayNumber: displayNumber, template: template)
+    case .qrCode:
+        let payload = qrCodePayload(displayNumber: displayNumber)
+        let availableSide = qrCodeAvailableSideMillimetres(template: template)
+        guard !payload.isEmpty, availableSide > 0, let matrix = qrCodeMatrix(payload) else {
+            return BarcodeMetrics(
+                payload: payload,
+                kind: .qrCode,
+                moduleCount: 0,
+                moduleWidthMillimetres: 0,
+                isPrintable: false
+            )
+        }
+        let totalModules = matrix.size + 2 * qrCodeQuietModules
+        let width = availableSide / Double(totalModules)
+        return BarcodeMetrics(
+            payload: payload,
+            kind: .qrCode,
+            moduleCount: totalModules,
+            moduleWidthMillimetres: width,
+            isPrintable: width >= minimumPrintableModuleWidthMillimetres
+        )
+    }
 }
 
 private func ean13CheckDigit(_ payload: String) -> Int? {

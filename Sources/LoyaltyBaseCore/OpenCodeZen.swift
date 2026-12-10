@@ -279,6 +279,7 @@ public func makeCardPreviewThumbnailJPEG(
     memberName: String = "Alex Lind",
     displayNumber: String = "4539 2218 0041",
     expiryDisplay: String? = "08/2028",
+    cardTemplate: CardTemplate = .barcode,
     quality: Double = 0.72
 ) -> Data? {
     let name = memberName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -287,32 +288,57 @@ public func makeCardPreviewThumbnailJPEG(
         image: image,
         memberName: name.isEmpty ? "Alex Lind" : name,
         expiryDisplay: expiryDisplay,
-        displayNumber: number.isEmpty ? "4539 2218 0041" : number
+        displayNumber: number.isEmpty ? "4539 2218 0041" : number,
+        template: cardTemplate
     )
-    // 4 px/mm produces an exact 300x189 preview with the real crop, scrim, and barcode strip.
+    // 4 px/mm produces an exact 300x189 preview with the real crop, scrim, and code region.
     let rendered = renderCard(face, pixelsPerMillimetre: 4)
     return makeVisionThumbnailJPEG(rendered, maxDimension: 360, quality: quality)
 }
 
-public func localImageQualityAdjustment(pixelWidth: Int, pixelHeight: Int) -> Int {
+public func localImageQualityAdjustment(
+    pixelWidth: Int,
+    pixelHeight: Int,
+    cardTemplate: CardTemplate = .barcode
+) -> Int {
     guard pixelWidth > 0, pixelHeight > 0 else { return -15 }
     var adjustment = 0
 
-    // Resolution quality for 75mm print card width
-    if pixelWidth >= 600 && pixelHeight >= 350 {
-        adjustment += 4
-    } else if pixelWidth < 250 || pixelHeight < 160 {
-        adjustment -= 10
-    } else if pixelWidth < 400 || pixelHeight < 240 {
-        adjustment -= 4
+    // Resolution quality for print card artwork region
+    switch cardTemplate {
+    case .barcode:
+        if pixelWidth >= 600 && pixelHeight >= 350 {
+            adjustment += 4
+        } else if pixelWidth < 250 || pixelHeight < 160 {
+            adjustment -= 10
+        } else if pixelWidth < 400 || pixelHeight < 240 {
+            adjustment -= 4
+        }
+    case .qrCode:
+        if pixelWidth >= 450 && pixelHeight >= 450 {
+            adjustment += 4
+        } else if pixelWidth < 220 || pixelHeight < 220 {
+            adjustment -= 10
+        } else if pixelWidth < 340 || pixelHeight < 340 {
+            adjustment -= 4
+        }
     }
 
-    // Aspect ratio match to ID-1 (1.586:1)
+    // Aspect ratio match: ID-1 landscape (~1.586:1) for barcode vs ~0.95:1 square left panel for QR
     let aspect = Double(pixelWidth) / Double(pixelHeight)
-    if (1.25...2.10).contains(aspect) {
-        adjustment += 3
-    } else if aspect < 0.80 || aspect > 3.20 {
-        adjustment -= 5
+    switch cardTemplate {
+    case .barcode:
+        if (1.25...2.10).contains(aspect) {
+            adjustment += 3
+        } else if aspect < 0.80 || aspect > 3.20 {
+            adjustment -= 5
+        }
+    case .qrCode:
+        if (0.75...1.45).contains(aspect) {
+            adjustment += 3
+        } else if aspect < 0.55 || aspect > 2.40 {
+            adjustment -= 5
+        }
     }
 
     return adjustment
@@ -320,14 +346,16 @@ public func localImageQualityAdjustment(pixelWidth: Int, pixelHeight: Int) -> In
 
 public func combineVisualAndLocalScores(
     _ ranked: [ZenRankedCandidate],
-    candidates: [ZenImageInput]
+    candidates: [ZenImageInput],
+    cardTemplate: CardTemplate = .barcode
 ) -> [ZenRankedCandidate] {
     let byIndex = Dictionary(uniqueKeysWithValues: candidates.map { ($0.index, $0) })
     let adjusted = ranked.map { item -> ZenRankedCandidate in
         guard let candidate = byIndex[item.index] else { return item }
         let delta = localImageQualityAdjustment(
             pixelWidth: candidate.pixelWidth,
-            pixelHeight: candidate.pixelHeight
+            pixelHeight: candidate.pixelHeight,
+            cardTemplate: cardTemplate
         )
         // Only grant positive print-quality bonuses to on-brand candidates.
         let appliedDelta = (item.score < 40 && delta > 0) ? 0 : delta
@@ -361,11 +389,12 @@ public func makeZenQueryPlanRequest(programName: String, model: ZenModel, token:
 public func makeZenVisualRankRequest(
     programName: String,
     candidates: [ZenImageInput],
+    cardTemplate: CardTemplate = .barcode,
     model: ZenModel,
     token: String
 ) throws -> ZenHTTPRequest {
     let systemPrompt = AIPrompts.zenSystemPrompt(
-        AIPrompts.visualRankSystemPrompt,
+        AIPrompts.visualRankSystemPrompt(for: cardTemplate),
         jsonFormatHint: #"{"ranked":[{"index":0,"reason":"Crisp official card front","brand":36,"clean":30,"fit":22}]}"#
     )
     let userPrompt = AIPrompts.visualRankClosingPrompt(

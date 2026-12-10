@@ -149,6 +149,9 @@ public struct EditorModel: Equatable, Sendable {
             draft.expiryMonth = month
             draft.expiryYear = year
         }
+        if let template = extracted.detectedTemplate {
+            draft.template = template
+        }
     }
 
     private var validation: CardValidation {

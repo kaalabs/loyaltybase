@@ -136,4 +136,36 @@ final class CardStoreTests: XCTestCase {
         XCTAssertThrowsError(try store.save(draft: draft(" ", "Alex"), image: pngImage(), replacing: nil))
         XCTAssertTrue(try store.allCards().isEmpty)
     }
+
+    func testQRCodeTemplatePersistsAndSyncsExactPayload() throws {
+        let (store, directory) = try temporaryStore()
+        let qrPayload = "https://loyalty.example.com/u/Alex Lind?id=9988"
+        let qrDraft = CardDraft(
+            programName: "Coffee Co",
+            memberName: "Alex",
+            cardNumber: qrPayload,
+            expiryMonth: 5,
+            expiryYear: 2029,
+            note: "QR pass",
+            template: .qrCode
+        )
+        let cardID = try store.save(draft: qrDraft, image: pngImage(), replacing: nil)
+
+        let reopened = try CardStore(directory: directory)
+        let saved = try XCTUnwrap(try reopened.allCards().first { $0.id == cardID })
+        XCTAssertEqual(saved.template, .qrCode)
+        XCTAssertEqual(saved.payload, qrPayload)
+        XCTAssertEqual(saved.syncDTO().template, .qrCode)
+        XCTAssertEqual(saved.syncDTO().payload, qrPayload)
+
+        // Switching template while keeping existing image updates persistence and revision
+        var switchedDraft = qrDraft
+        switchedDraft.cardNumber = "4539 2218 0041"
+        switchedDraft.template = .barcode
+        _ = try reopened.save(draft: switchedDraft, keepingExistingImageFor: cardID)
+
+        let updated = try XCTUnwrap(try reopened.allCards().first { $0.id == cardID })
+        XCTAssertEqual(updated.template, .barcode)
+        XCTAssertEqual(updated.payload, "453922180041")
+    }
 }

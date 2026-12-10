@@ -125,6 +125,7 @@ enum OpenCodeZenClient {
     static func rankCandidates(
         programName: String,
         candidates: [ZenImageInput],
+        cardTemplate: CardTemplate = .barcode,
         model: ZenModel,
         token: String
     ) async -> Result<[ZenRankedCandidate], ZenError>? {
@@ -132,6 +133,7 @@ enum OpenCodeZenClient {
         guard let httpRequest = try? makeZenVisualRankRequest(
             programName: programName,
             candidates: candidates,
+            cardTemplate: cardTemplate,
             model: model,
             token: token
         ) else {
@@ -143,7 +145,7 @@ enum OpenCodeZenClient {
         switch textResult {
         case let .success(text):
             if let ranked = parseZenVisualRanking(from: text, candidateCount: candidates.count) {
-                return .success(combineVisualAndLocalScores(ranked, candidates: candidates))
+                return .success(combineVisualAndLocalScores(ranked, candidates: candidates, cardTemplate: cardTemplate))
             }
             logger.error("rankCandidates parse failed for \(model.id, privacy: .public); snippet: \(String(text.prefix(240)), privacy: .public)")
             return .failure(.invalidResponse)
@@ -155,12 +157,14 @@ enum OpenCodeZenClient {
     static func extractCardFields(
         from image: CGImage,
         detectedBarcodes: [String],
+        detectedTemplate: CardTemplate? = nil,
         model: ZenModel,
         token: String
     ) async -> Result<ExtractedCardFields, ZenError>? {
         await extractCardFields(
             from: [image],
             detectedBarcodes: detectedBarcodes,
+            detectedTemplate: detectedTemplate,
             model: model,
             token: token
         )
@@ -169,6 +173,7 @@ enum OpenCodeZenClient {
     static func extractCardFields(
         from images: [CGImage],
         detectedBarcodes: [String],
+        detectedTemplate: CardTemplate? = nil,
         model: ZenModel,
         token: String
     ) async -> Result<ExtractedCardFields, ZenError>? {
@@ -185,7 +190,11 @@ enum OpenCodeZenClient {
         }
         switch textResult {
         case let .success(text):
-            if let extracted = parseZenCardExtraction(from: text, detectedBarcodes: detectedBarcodes) {
+            if let extracted = parseZenCardExtraction(
+                from: text,
+                detectedBarcodes: detectedBarcodes,
+                detectedTemplate: detectedTemplate
+            ) {
                 return .success(extracted)
             }
             logger.error("extractCardFields parse failed for \(model.id, privacy: .public); snippet: \(String(text.prefix(240)), privacy: .public)")

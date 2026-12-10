@@ -62,6 +62,48 @@ final class SyncProtocolTests: XCTestCase {
         let decodedWhole = try SyncJSONCoding.makeDecoder().decode(TombstoneSyncDTO.self, from: wholeSecondJSON)
         XCTAssertEqual(decodedWhole.id, deletedID)
         XCTAssertEqual(decodedWhole.revision, 9)
+
+        // Backward compatibility: CardSyncDTO JSON without a `template` field defaults to `.barcode`
+        let legacyCardJSON = Data("""
+        {
+          "cardNumber": "4539 2218 0041",
+          "createdAt": "2026-12-07T12:00:00Z",
+          "id": "\(cardID.uuidString)",
+          "imageByteCount": 128,
+          "imageExtension": "png",
+          "imageSha256": "\(sha256Hex("legacy"))",
+          "memberName": "Remco",
+          "note": "",
+          "programName": "Legacy Shop",
+          "revision": 2,
+          "updatedAt": "2026-12-07T12:00:00Z"
+        }
+        """.utf8)
+        let decodedLegacy = try SyncJSONCoding.makeDecoder().decode(CardSyncDTO.self, from: legacyCardJSON)
+        XCTAssertEqual(decodedLegacy.template, .barcode)
+        XCTAssertEqual(decodedLegacy.payload, "453922180041")
+
+        // QR CardSyncDTO round-trips template and preserves exact whitespace in payload
+        let qrCard = CardSyncDTO(
+            id: UUID(),
+            programName: "QR Cafe",
+            memberName: "Remco",
+            cardNumber: "MEMBER 1234 5678",
+            expiryMonth: nil,
+            expiryYear: nil,
+            note: "",
+            template: .qrCode,
+            imageSha256: sha256Hex("qr"),
+            imageExtension: "png",
+            imageByteCount: 256,
+            createdAt: created,
+            updatedAt: updated,
+            revision: 10
+        )
+        let qrData = try SyncJSONCoding.makeEncoder().encode(qrCard)
+        let decodedQR = try SyncJSONCoding.makeDecoder().decode(CardSyncDTO.self, from: qrData)
+        XCTAssertEqual(decodedQR, qrCard)
+        XCTAssertEqual(decodedQR.payload, "MEMBER 1234 5678")
     }
 
     func testServerInfoAndPairClaimRoundTrip() throws {

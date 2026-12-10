@@ -19,8 +19,11 @@ struct CardDetailView: View {
                 Button {
                     showCheckoutBarcode = true
                 } label: {
-                    Label("Show Checkout Barcode", systemImage: "barcode.viewfinder")
-                        .frame(maxWidth: .infinity)
+                    Label(
+                        card.template == .qrCode ? "Show Checkout QR Code" : "Show Checkout Barcode",
+                        systemImage: card.template == .qrCode ? "qrcode.viewfinder" : "barcode.viewfinder"
+                    )
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
@@ -30,7 +33,7 @@ struct CardDetailView: View {
                     detailField(label: "Member", value: card.memberName)
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Card Number")
+                        Text(card.template == .qrCode ? "QR Code" : "Card Number")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         HStack {
@@ -113,7 +116,8 @@ struct CardDetailView: View {
             image: artwork,
             memberName: card.memberName,
             expiryDisplay: card.expiryDisplay,
-            displayNumber: card.displayNumber
+            displayNumber: card.displayNumber,
+            template: card.template
         )
         return renderCard(face, pixelsPerMillimetre: 12)
     }

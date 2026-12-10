@@ -27,9 +27,20 @@ struct EditorSheet: View {
         case programName
     }
 
+    private struct CachedTemplateArtwork {
+        var prepared: PreparedImage
+        var image: CGImage
+        var caption: String?
+        var detail: String?
+        var isOriginal: Bool
+    }
+
     var store: CardStore
     var replacing: UUID?
     var onClose: (UUID?) -> Void
+
+    private let originalExistingTemplate: CardTemplate?
+    private let originalExistingArtwork: (prepared: PreparedImage, image: CGImage)?
 
     @State private var editor: EditorModel
     @State private var monthText: String
@@ -54,6 +65,7 @@ struct EditorSheet: View {
     @State private var scannedUnmaskedRectifiedImage: CGImage?
     @State private var usingRectifiedPhoto = false
     @State private var scannedBarcodeVerified = false
+    @State private var scannedVerifiedTemplate: CardTemplate?
     @State private var showCameraScan = false
     @State private var isDropTargeted = false
     @State private var aiNotice: String?
@@ -68,9 +80,12 @@ struct EditorSheet: View {
     @State private var chosenSlotURL: URL?
     @State private var chosenFromScan = false
     @State private var chosenFromGemini = false
+    @State private var chosenFromTemplateRework = false
     @State private var chosenGeminiCaption: String?
     @State private var chosenGeminiDetail: String?
     @State private var chosenGeminiGrounding: GeminiGroundingMetadata?
+    @State private var templateArtworkCache: [CardTemplate: CachedTemplateArtwork]
+    @State private var suppressTemplateAutoRework = false
     @State private var lastSearchedProgramName = ""
     @State private var pendingTempURL: URL?
     @State private var didSave = false
@@ -84,7 +99,25 @@ struct EditorSheet: View {
         let draft = initialModel.draft
         _monthText = State(initialValue: draft.expiryMonth.map(String.init) ?? "")
         _yearText = State(initialValue: draft.expiryYear.map(String.init) ?? "")
-        _chosenImage = State(initialValue: initialModel.chosen.flatMap { cgImage(from: $0.data) })
+        let initialDecoded = initialModel.chosen.flatMap { cgImage(from: $0.data) }
+        _chosenImage = State(initialValue: initialDecoded)
+        if replacing != nil, let initialPrepared = initialModel.chosen, let initialDecoded {
+            self.originalExistingTemplate = draft.template
+            self.originalExistingArtwork = (initialPrepared, initialDecoded)
+            _templateArtworkCache = State(initialValue: [
+                draft.template: CachedTemplateArtwork(
+                    prepared: initialPrepared,
+                    image: initialDecoded,
+                    caption: nil,
+                    detail: nil,
+                    isOriginal: true
+                ),
+            ])
+        } else {
+            self.originalExistingTemplate = nil
+            self.originalExistingArtwork = nil
+            _templateArtworkCache = State(initialValue: [:])
+        }
     }
 
     var body: some View {
@@ -113,7 +146,9 @@ struct EditorSheet: View {
                     }
                     .disabled(isProgramNameEmpty || !hasGeminiKey || artworkStatus != nil)
                     .help(hasGeminiKey
-                        ? "Generate custom ID-1 card artwork with \(geminiImageModelName)"
+                        ? (editor.draft.template == .qrCode
+                            ? "Generate custom QR card artwork with \(geminiImageModelName)"
+                            : "Generate custom ID-1 card artwork with \(geminiImageModelName)")
                         : Copy.geminiKeyMissingArtwork)
                 }
                 HStack(spacing: 6) {
@@ -176,8 +211,23 @@ struct EditorSheet: View {
                     .foregroundStyle(.red)
             }
             TextField("Member name", text: $editor.draft.memberName)
-            TextField("Card number", text: $editor.draft.cardNumber)
-                .autocorrectionDisabled()
+            HStack(spacing: 10) {
+                Text("Card template")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Picker("Card template", selection: $editor.draft.template) {
+                    Label("Barcode", systemImage: "barcode").tag(CardTemplate.barcode)
+                    Label("QR Code", systemImage: "qrcode").tag(CardTemplate.qrCode)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 240)
+            }
+            TextField(
+                editor.draft.template == .qrCode ? "QR code value" : "Card number",
+                text: $editor.draft.cardNumber
+            )
+            .autocorrectionDisabled()
             HStack {
                 TextField("Expiry month (MM)", text: $monthText)
                 TextField("Expiry year (YYYY)", text: $yearText)
@@ -209,7 +259,7 @@ struct EditorSheet: View {
             }
             if let chosenImage {
                 HStack(alignment: .bottom, spacing: 12) {
-                    ID1Thumbnail(image: chosenImage, width: 180)
+                    ID1Thumbnail(image: liveCardPreview(for: chosenImage), width: 180)
                         .overlay(Rectangle().stroke(Color.accentColor, lineWidth: 3))
                     if let slot = selectedSlot, let reason = slot.aiReason, !reason.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
@@ -236,17 +286,51 @@ struct EditorSheet: View {
                                 SearchSuggestionsWebView(html: html)
                                     .frame(height: 36)
                             }
-                            if !isProgramNameEmpty,
-                               hasGeminiKey,
-                               artworkStatus == nil {
-                                Button("Regenerate", action: startArtworkGeneration)
-                                    .controlSize(.small)
+                            if hasGeminiKey, artworkStatus == nil {
+                                HStack(spacing: 8) {
+                                    if chosenFromTemplateRework, let original = originalExistingArtwork {
+                                        Button("Re-adapt") {
+                                            startTemplateArtworkRework(
+                                                from: originalExistingTemplate ?? .barcode,
+                                                to: editor.draft.template,
+                                                sourceImage: original.image
+                                            )
+                                        }
+                                        .controlSize(.small)
+                                        Button("Keep Original") {
+                                            restoreOriginalArtwork(original)
+                                        }
+                                        .controlSize(.small)
+                                    } else if !isProgramNameEmpty {
+                                        Button("Regenerate", action: startArtworkGeneration)
+                                            .controlSize(.small)
+                                    }
+                                }
                             }
                         }
                     } else if chosenFromScan {
                         Text("Using scanned photo")
                             .font(.callout)
                             .foregroundStyle(.secondary)
+                    } else if replacing != nil,
+                              let original = originalExistingArtwork,
+                              let originalTemplate = originalExistingTemplate,
+                              editor.draft.template != originalTemplate,
+                              hasGeminiKey,
+                              artworkStatus == nil {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Using original \(originalTemplate.displayName.lowercased()) artwork")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button("Adapt for \(editor.draft.template.displayName)") {
+                                startTemplateArtworkRework(
+                                    from: originalTemplate,
+                                    to: editor.draft.template,
+                                    sourceImage: original.image
+                                )
+                            }
+                            .controlSize(.small)
+                        }
                     }
                 }
             }
@@ -281,6 +365,9 @@ struct EditorSheet: View {
         .onChange(of: editor.draft) { _, _ in
             saveMessage = nil
         }
+        .onChange(of: editor.draft.template) { oldTemplate, newTemplate in
+            handleTemplateChanged(from: oldTemplate, to: newTemplate)
+        }
         .onChange(of: chosenSlotURL) { _, _ in
             saveMessage = nil
         }
@@ -308,7 +395,8 @@ struct EditorSheet: View {
                 startCardScan(
                     imageData: payload.artworkData,
                     extractionImages: payload.extractionImages,
-                    decodedBarcodes: payload.barcodes
+                    decodedBarcodes: payload.barcodes,
+                    detectedTemplate: payload.barcodes.isEmpty ? nil : payload.detectedTemplate
                 )
             }
         }
@@ -348,9 +436,13 @@ struct EditorSheet: View {
                         }
                         HStack(spacing: 8) {
                             if scannedBarcodeVerified {
-                                Label("Barcode verified", systemImage: "barcode.viewfinder")
-                                    .font(.caption)
-                                    .foregroundStyle(.green)
+                                let isQR = scannedVerifiedTemplate == .qrCode
+                                Label(
+                                    isQR ? "QR code verified" : "Barcode verified",
+                                    systemImage: isQR ? "qrcode.viewfinder" : "barcode.viewfinder"
+                                )
+                                .font(.caption)
+                                .foregroundStyle(.green)
                             }
                             if scannedPrepared != nil {
                                 Button("Use Photo", action: useScannedPhoto)
@@ -489,6 +581,7 @@ struct EditorSheet: View {
         chosenSlotURL = nil
         chosenFromScan = true
         chosenFromGemini = false
+        chosenFromTemplateRework = false
         chosenGeminiCaption = nil
         chosenGeminiDetail = nil
         chosenGeminiGrounding = nil
@@ -503,12 +596,14 @@ struct EditorSheet: View {
         image: CGImage,
         caption: String,
         detail: String? = nil,
-        grounding: GeminiGroundingMetadata? = nil
+        grounding: GeminiGroundingMetadata? = nil,
+        fromTemplateRework: Bool = false
     ) {
         mutate { $0.chosen = prepared }
         chosenSlotURL = nil
         chosenFromScan = false
         chosenFromGemini = true
+        chosenFromTemplateRework = fromTemplateRework
         chosenGeminiCaption = caption
         chosenGeminiDetail = detail
         chosenGeminiGrounding = grounding
@@ -516,6 +611,130 @@ struct EditorSheet: View {
         saveMessage = nil
         cleanupPendingTemp()
         pendingTempURL = try? store.writeTempImage(prepared)
+    }
+
+    private func restoreOriginalArtwork(_ original: (prepared: PreparedImage, image: CGImage)) {
+        artworkGate.cancel()
+        artworkStatus = nil
+        artworkError = nil
+        mutate { $0.chosen = original.prepared }
+        chosenSlotURL = nil
+        chosenFromScan = false
+        chosenFromGemini = false
+        chosenFromTemplateRework = false
+        chosenGeminiCaption = nil
+        chosenGeminiDetail = nil
+        chosenGeminiGrounding = nil
+        chosenImage = original.image
+        saveMessage = nil
+        cleanupPendingTemp()
+    }
+
+    private func handleTemplateChanged(from oldTemplate: CardTemplate, to newTemplate: CardTemplate) {
+        guard oldTemplate != newTemplate else { return }
+        if suppressTemplateAutoRework {
+            suppressTemplateAutoRework = false
+            return
+        }
+        artworkGate.cancel()
+        artworkStatus = nil
+        artworkError = nil
+
+        if let cached = templateArtworkCache[newTemplate] {
+            if cached.isOriginal {
+                restoreOriginalArtwork((cached.prepared, cached.image))
+            } else {
+                stageGeminiArtwork(
+                    prepared: cached.prepared,
+                    image: cached.image,
+                    caption: cached.caption ?? "Adapted for \(newTemplate.displayName) with \(geminiImageModelName)",
+                    detail: cached.detail,
+                    fromTemplateRework: true
+                )
+            }
+            return
+        }
+
+        guard replacing != nil, let original = originalExistingArtwork else { return }
+        let apiKey = GeminiKeychain.effectiveKey()
+        hasGeminiKey = !apiKey.isEmpty
+        guard !apiKey.isEmpty else { return }
+
+        startTemplateArtworkRework(
+            from: originalExistingTemplate ?? oldTemplate,
+            to: newTemplate,
+            sourceImage: original.image
+        )
+    }
+
+    private func startTemplateArtworkRework(
+        from fromTemplate: CardTemplate,
+        to toTemplate: CardTemplate,
+        sourceImage: CGImage
+    ) {
+        let apiKey = GeminiKeychain.effectiveKey()
+        hasGeminiKey = !apiKey.isEmpty
+        guard !apiKey.isEmpty else {
+            artworkError = Copy.geminiKeyMissingArtwork
+            return
+        }
+
+        let imageModel = GeminiPreferences.selectedImageModel
+        geminiImageModelName = imageModel.name
+        let programName = editor.draft.programName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stylePrompt = artworkStylePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let generation = artworkGate.advance()
+        artworkError = nil
+        artworkStatus = "Adapting artwork for \(toTemplate.displayName) with \(imageModel.name)…"
+
+        artworkGate.task = Task { @MainActor in
+            let result = await GeminiClient.reworkCardArtwork(
+                from: sourceImage,
+                programName: programName,
+                fromTemplate: fromTemplate,
+                toTemplate: toTemplate,
+                stylePrompt: stylePrompt,
+                modelID: imageModel.id,
+                apiKey: apiKey
+            )
+            guard !Task.isCancelled, artworkGate.generation == generation else { return }
+            artworkStatus = nil
+
+            guard let result else { return }
+            switch result {
+            case let .success(reworked):
+                let decoded: (PreparedImage, CGImage)? = await Task.detached(priority: .userInitiated) {
+                    guard let prepared = prepareImage(reworked.data),
+                          let cg = decodeImage(prepared.data) else { return nil }
+                    return (prepared, cg)
+                }.value
+                guard !Task.isCancelled, artworkGate.generation == generation else { return }
+                if let (prepared, cg) = decoded {
+                    let caption = "Adapted for \(toTemplate.displayName) with \(imageModel.name)"
+                    let detail = "Styled from existing card artwork"
+                    templateArtworkCache[toTemplate] = CachedTemplateArtwork(
+                        prepared: prepared,
+                        image: cg,
+                        caption: caption,
+                        detail: detail,
+                        isOriginal: false
+                    )
+                    if editor.draft.template == toTemplate {
+                        stageGeminiArtwork(
+                            prepared: prepared,
+                            image: cg,
+                            caption: caption,
+                            detail: detail,
+                            fromTemplateRework: true
+                        )
+                    }
+                } else {
+                    artworkError = Copy.geminiArtworkFailed
+                }
+            case let .failure(error):
+                artworkError = error.userSummary ?? Copy.geminiArtworkFailed
+            }
+        }
     }
 
     private func startArtworkGeneration() {
@@ -533,6 +752,7 @@ struct EditorSheet: View {
         geminiImageModelName = imageModel.name
         let visionModelID = GeminiPreferences.selectedVisionModel.id
         let stylePrompt = artworkStylePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cardTemplate = editor.draft.template
         let generation = artworkGate.advance()
         artworkError = nil
 
@@ -650,6 +870,7 @@ struct EditorSheet: View {
             let result = await GeminiClient.generateCardArtwork(
                 programName: programName,
                 stylePrompt: stylePrompt,
+                cardTemplate: cardTemplate,
                 references: encodedRefs,
                 brandBrief: brandBrief,
                 useGoogleSearch: modelSupportsNativeSearch,
@@ -715,6 +936,7 @@ struct EditorSheet: View {
         geminiImageModelName = imageModel.name
         let programName = editor.draft.programName.trimmingCharacters(in: .whitespacesAndNewlines)
         let memberName = editor.draft.memberName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cardTemplate = editor.draft.template
         let generation = artworkGate.advance()
         artworkError = nil
         artworkStatus = "Restoring card artwork with \(imageModel.name)…"
@@ -724,6 +946,7 @@ struct EditorSheet: View {
                 from: sourceImage,
                 programName: programName,
                 memberName: memberName,
+                cardTemplate: cardTemplate,
                 modelID: imageModel.id,
                 apiKey: apiKey
             )
@@ -770,12 +993,14 @@ struct EditorSheet: View {
     private func startCardScan(
         imageData: Data,
         extractionImages: [CGImage] = [],
-        decodedBarcodes: [String] = []
+        decodedBarcodes: [String] = [],
+        detectedTemplate: CardTemplate? = nil
     ) {
         let generation = scanGate.advance()
         scanError = nil
         scanNotice = nil
         scannedBarcodeVerified = false
+        scannedVerifiedTemplate = nil
         scannedOriginalPrepared = nil
         scannedOriginalImage = nil
         scannedRectifiedPrepared = nil
@@ -798,27 +1023,34 @@ struct EditorSheet: View {
         refreshAIAvailability()
         let activeBackend = ActiveAIVisionBackend.resolve()
 
-        scanStatus = fromCamera ? "Decoding barcode…" : "Inspecting card photo…"
+        scanStatus = fromCamera ? "Decoding card code…" : "Inspecting card photo…"
+
+        let preferredCodes = decodedBarcodes.map {
+            DetectedCardCode(payload: $0, template: detectedTemplate ?? .barcode)
+        }
 
         scanGate.task = Task { @MainActor in
-            let preparedScan: (barcodes: [String], ocrImages: [CGImage], rectifiedPrepared: PreparedImage?, rectifiedImage: CGImage?, unmaskedRectified: CGImage?) = await Task.detached(priority: .userInitiated) {
+            let preparedScan: (codes: [DetectedCardCode], ocrImages: [CGImage], rectifiedPrepared: PreparedImage?, rectifiedImage: CGImage?, unmaskedRectified: CGImage?) = await Task.detached(priority: .userInitiated) {
                 if !extractionImages.isEmpty {
-                    let decodedFromSides = extractionImages.flatMap { detectBarcodes(in: $0) }
-                    let barcodes = mergeBarcodePayloads(preferred: decodedBarcodes, decoded: decodedFromSides)
+                    let decodedFromSides = extractionImages.flatMap { detectCardCodes(in: $0) }
+                    let codes = mergeDetectedCodes(preferred: preferredCodes, decoded: decodedFromSides)
                     let preferredUnmasked = extractionImages.count > 1 ? extractionImages[1] : extractionImages.first
-                    return (barcodes, extractionImages, nil, nil, preferredUnmasked)
+                    return (codes, extractionImages, nil, nil, preferredUnmasked)
                 }
                 if let extracted = extractCardFromPhoto(decoded),
                    let png = encodePNGData(from: extracted.image),
                    let rectifiedPrepared = prepareImage(png) {
-                    let barcodes = mergeBarcodePayloads(
-                        preferred: extracted.barcodes,
-                        decoded: detectBarcodes(in: extracted.rectifiedCard)
+                    let extractedCodes = extracted.barcodes.map {
+                        DetectedCardCode(payload: $0, template: extracted.detectedTemplate)
+                    }
+                    let codes = mergeDetectedCodes(
+                        preferred: extractedCodes,
+                        decoded: detectCardCodes(in: extracted.rectifiedCard)
                     )
-                    return (barcodes, [extracted.rectifiedCard], rectifiedPrepared, extracted.image, extracted.rectifiedCard)
+                    return (codes, [extracted.rectifiedCard], rectifiedPrepared, extracted.image, extracted.rectifiedCard)
                 }
-                let barcodes = mergeBarcodePayloads(preferred: decodedBarcodes, decoded: detectBarcodes(in: decoded))
-                return (barcodes, [decoded], nil, nil, decoded)
+                let codes = mergeDetectedCodes(preferred: preferredCodes, decoded: detectCardCodes(in: decoded))
+                return (codes, [decoded], nil, nil, decoded)
             }.value
             guard !Task.isCancelled, scanGate.generation == generation else { return }
 
@@ -834,14 +1066,21 @@ struct EditorSheet: View {
                 scannedImage = rectifiedImage
             }
 
-            let barcodes = preparedScan.barcodes
+            let codes = preparedScan.codes
+            let barcodes = codes.map(\.payload)
+            let resolvedTemplate: CardTemplate? = codes.first?.template ?? detectedTemplate
             let ocrImages = preparedScan.ocrImages
             scannedBarcodeVerified = !barcodes.isEmpty
+            scannedVerifiedTemplate = barcodes.isEmpty ? nil : resolvedTemplate
 
             guard let activeBackend else {
                 scanStatus = nil
                 if let primary = barcodes.first {
-                    applyExtracted(ExtractedCardFields(cardNumber: primary, barcodeDetected: true))
+                    applyExtracted(ExtractedCardFields(
+                        cardNumber: primary,
+                        barcodeDetected: true,
+                        detectedTemplate: resolvedTemplate
+                    ))
                     scanNotice = Copy.scanBarcodeOnlyNoKey
                 } else {
                     scanNotice = Copy.aiKeyMissingHelp
@@ -852,7 +1091,8 @@ struct EditorSheet: View {
             scanStatus = "Reading card with \(activeBackend.modelDisplayName)…"
             let result = await activeBackend.extractCardFields(
                 from: ocrImages,
-                detectedBarcodes: barcodes
+                detectedBarcodes: barcodes,
+                detectedTemplate: resolvedTemplate
             )
             guard !Task.isCancelled, scanGate.generation == generation else { return }
             scanStatus = nil
@@ -893,9 +1133,14 @@ struct EditorSheet: View {
                 }
             case let .failure(error):
                 if let primary = barcodes.first {
-                    applyExtracted(ExtractedCardFields(cardNumber: primary, barcodeDetected: true))
+                    applyExtracted(ExtractedCardFields(
+                        cardNumber: primary,
+                        barcodeDetected: true,
+                        detectedTemplate: resolvedTemplate
+                    ))
                     let detail = error.userSummary ?? "AI text extraction failed."
-                    scanNotice = "Barcode decoded (\(primary)). \(detail)"
+                    let codeLabel = resolvedTemplate == .qrCode ? "QR code" : "Barcode"
+                    scanNotice = "\(codeLabel) decoded (\(primary)). \(detail)"
                 } else {
                     scanError = error.userSummary ?? Copy.scanAIFailed
                 }
@@ -904,6 +1149,9 @@ struct EditorSheet: View {
     }
 
     private func applyExtracted(_ extracted: ExtractedCardFields) {
+        if let detected = extracted.detectedTemplate, detected != editor.draft.template {
+            suppressTemplateAutoRework = true
+        }
         mutate { $0.applyExtractedFields(extracted) }
         if let month = extracted.expiryMonth, let year = extracted.expiryYear {
             monthText = String(format: "%02d", month)
@@ -966,6 +1214,7 @@ struct EditorSheet: View {
         chosenSlotURL = url
         chosenFromScan = false
         chosenFromGemini = false
+        chosenFromTemplateRework = false
         chosenGeminiCaption = nil
         chosenGeminiDetail = nil
         chosenGeminiGrounding = nil
@@ -1144,13 +1393,15 @@ struct EditorSheet: View {
                 previewExpiry = "08/2028"
             }
 
+            let previewTemplate = editor.draft.template
             let visionInputs: [ZenImageInput] = await Task.detached(priority: .userInitiated) {
                 rawCandidates.compactMap { item in
                     guard let jpeg = makeCardPreviewThumbnailJPEG(
                         item.image,
                         memberName: previewMember,
                         displayNumber: previewNumber,
-                        expiryDisplay: previewExpiry
+                        expiryDisplay: previewExpiry,
+                        cardTemplate: previewTemplate
                     ) else { return nil }
                     return ZenImageInput(
                         index: item.index,
@@ -1170,7 +1421,8 @@ struct EditorSheet: View {
 
             let rankResult = await activeBackend.rankCandidates(
                 programName: programName,
-                candidates: visionInputs
+                candidates: visionInputs,
+                cardTemplate: previewTemplate
             )
             guard !Task.isCancelled, searchGate.generation == generation else { return }
             searchStatus = nil
@@ -1225,6 +1477,26 @@ struct EditorSheet: View {
         artworkStatus = nil
         cleanupPendingTemp()
         onClose(nil)
+    }
+
+    private func liveCardPreview(for artwork: CGImage) -> CGImage {
+        let member = editor.draft.memberName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let number = editor.draft.cardNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expiry: String?
+        if let month = editor.draft.expiryMonth, let year = editor.draft.expiryYear,
+           (1...12).contains(month), (1...9999).contains(year) {
+            expiry = expiryDisplay(month: month, year: year)
+        } else {
+            expiry = nil
+        }
+        let face = CardFace(
+            image: artwork,
+            memberName: member.isEmpty ? "Member Name" : member,
+            expiryDisplay: expiry,
+            displayNumber: number,
+            template: editor.draft.template
+        )
+        return renderCard(face, pixelsPerMillimetre: 6)
     }
 
     private func mutate(_ body: (inout EditorModel) -> Void) {

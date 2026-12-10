@@ -434,6 +434,10 @@ final class OpenCodeZenTests: XCTestCase {
         XCTAssertEqual(combined[0].score, 87) // 80 + 7
         XCTAssertEqual(combined[1].score, 75) // 82 - 10 + 3
         XCTAssertEqual(combined[2].score, 10) // off-brand gets no positive bonus
+
+        // QR template rewards square artwork and penalizes extreme wide banners
+        XCTAssertEqual(localImageQualityAdjustment(pixelWidth: 600, pixelHeight: 600, cardTemplate: .qrCode), 7)
+        XCTAssertEqual(localImageQualityAdjustment(pixelWidth: 1600, pixelHeight: 500, cardTemplate: .qrCode), -1) // +4 res, -5 banner aspect
     }
 
     private func solidImage(width: Int, height: Int) -> CGImage {
