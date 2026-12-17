@@ -1,3 +1,4 @@
+#if RemoteAccess
 import AppKit
 import Combine
 import Foundation
@@ -286,7 +287,7 @@ final class ServerController: ObservableObject {
             ? preferredSocket
             : "/tmp/loyaltybase-\(getuid())/edge.sock"
 
-        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.1.0"
+        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.1.1"
         let authKey = (try? TailscaleKeychain.store.readToken())
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { $0.isEmpty ? nil : $0 }
@@ -318,3 +319,4 @@ final class ServerController: ObservableObject {
         return bundled
     }
 }
+#endif

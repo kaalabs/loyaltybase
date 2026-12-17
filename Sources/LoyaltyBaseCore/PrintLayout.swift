@@ -52,14 +52,17 @@ public enum CardRotation: Int, Equatable, Hashable, Codable, Sendable {
 }
 
 public struct PlacedCard: Equatable, Sendable {
+    public var cardIndex: Int
     public var rect: MillimetreRect
     public var cropMarks: [MillimetreSegment]
     public var rotation: CardRotation
     public init(
+        cardIndex: Int = 0,
         rect: MillimetreRect,
         cropMarks: [MillimetreSegment],
         rotation: CardRotation = .degrees0
     ) {
+        self.cardIndex = cardIndex
         self.rect = rect
         self.cropMarks = cropMarks
         self.rotation = rotation
@@ -67,14 +70,17 @@ public struct PlacedCard: Equatable, Sendable {
 }
 
 public struct PlacedTargetPage: Equatable, Sendable {
+    public var pageIndex: Int
     public var rect: MillimetreRect
     public var cropMarks: [MillimetreSegment]
     public var rotation: CardRotation
     public init(
+        pageIndex: Int = 0,
         rect: MillimetreRect,
         cropMarks: [MillimetreSegment],
         rotation: CardRotation = .degrees0
     ) {
+        self.pageIndex = pageIndex
         self.rect = rect
         self.cropMarks = cropMarks
         self.rotation = rotation
@@ -261,6 +267,7 @@ private func layoutDirectSheet(
     let perPage = capacityColumns * capacityRows
     var pages: [PrintPage] = []
     var remaining = count
+    var nextCardIndex = 0
     while remaining > 0 {
         let pageCount = min(remaining, perPage)
         let columns = pageCount < capacityColumns ? pageCount : capacityColumns
@@ -283,7 +290,8 @@ private func layoutDirectSheet(
             let marks = template.showsCropMarks
                 ? cropMarks(around: rect, gap: template.cropMarkGapMillimetres, length: template.cropMarkLengthMillimetres)
                 : []
-            cards.append(PlacedCard(rect: rect, cropMarks: marks))
+            cards.append(PlacedCard(cardIndex: nextCardIndex, rect: rect, cropMarks: marks))
+            nextCardIndex += 1
         }
         pages.append(PrintPage(cards: cards))
         remaining -= pageCount
@@ -320,6 +328,8 @@ private func layoutTargetPages(
     var sheets: [PrintPage] = []
     var remainingTargetPages = totalTargetPages
     var remainingCards = count
+    var nextTargetPageIndex = 0
+    var nextCardIndex = 0
 
     while remainingTargetPages > 0 {
         let sheetTargetCount = min(remainingTargetPages, targetPagesPerSheet)
@@ -346,7 +356,8 @@ private func layoutTargetPages(
             let tpMarks = target.showsPageCropMarks
                 ? cropMarks(around: tpRect, gap: target.pageCropMarkGapMillimetres, length: target.pageCropMarkLengthMillimetres)
                 : []
-            placedTargetPages.append(PlacedTargetPage(rect: tpRect, cropMarks: tpMarks))
+            placedTargetPages.append(PlacedTargetPage(pageIndex: nextTargetPageIndex, rect: tpRect, cropMarks: tpMarks))
+            nextTargetPageIndex += 1
 
             let cardsOnThisPage = min(remainingCards, cardsPerTargetPage)
             for slot in 0..<cardsOnThisPage {
@@ -361,7 +372,8 @@ private func layoutTargetPages(
                 let cardMarks = target.showsCardCropMarks
                     ? cropMarks(around: cardRect, gap: template.cropMarkGapMillimetres, length: template.cropMarkLengthMillimetres)
                     : []
-                placedCards.append(PlacedCard(rect: cardRect, cropMarks: cardMarks))
+                placedCards.append(PlacedCard(cardIndex: nextCardIndex, rect: cardRect, cropMarks: cardMarks))
+                nextCardIndex += 1
             }
             remainingCards -= cardsOnThisPage
         }
@@ -659,30 +671,48 @@ private func layoutBooklet(
 
     let targetPagesPerSheet = geometry.quadrants.count
     let totalTargetPages = (count + cardsPerTargetPage - 1) / cardsPerTargetPage
+    let sheetCount = (totalTargetPages + targetPagesPerSheet - 1) / targetPagesPerSheet
+    let totalBookletPages = sheetCount * targetPagesPerSheet
     let cardWidth = template.cardWidthMillimetres
     let cardHeight = template.cardHeightMillimetres
     let cardGutter = template.cardGutterMillimetres
 
     var sheets: [PrintPage] = []
-    var remainingTargetPages = totalTargetPages
-    var remainingCards = count
+    sheets.reserveCapacity(sheetCount)
 
-    while remainingTargetPages > 0 {
-        let sheetTargetCount = min(remainingTargetPages, targetPagesPerSheet)
+    // Saddle-stitch nested imposition: sheet 0 is outermost, sheet (sheetCount - 1) is innermost.
+    // Folding each A4 sheet individually (horizontally blank-to-blank with fold at top, then
+    // vertically with spine on the left) and nesting sheet 1 inside sheet 0, sheet 2 inside
+    // sheet 1, etc. orders all booklet pages 0..<(4 * sheetCount) sequentially as pages are turned:
+    // - Quadrant 0 (TL, 180°, front outer):  2 * s
+    // - Quadrant 1 (BL, 0°,   inside left):  2 * s + 1
+    // - Quadrant 2 (BR, 0°,   inside right): totalBookletPages - 2 - 2 * s
+    // - Quadrant 3 (TR, 180°, back outer):   totalBookletPages - 1 - 2 * s
+    for sheetIndex in 0..<sheetCount {
+        let quadrantPageIndices = [
+            2 * sheetIndex,
+            2 * sheetIndex + 1,
+            totalBookletPages - 2 - 2 * sheetIndex,
+            totalBookletPages - 1 - 2 * sheetIndex,
+        ]
         var placedTargetPages: [PlacedTargetPage] = []
-        placedTargetPages.reserveCapacity(sheetTargetCount)
+        placedTargetPages.reserveCapacity(targetPagesPerSheet)
         var placedCards: [PlacedCard] = []
 
-        for pageIndex in 0..<sheetTargetCount {
-            let placement = geometry.quadrants[pageIndex]
+        for (quadrantIndex, bookletPageIndex) in quadrantPageIndices.enumerated() {
+            let firstCardIndex = bookletPageIndex * cardsPerTargetPage
+            guard firstCardIndex < count else { continue }
+
+            let placement = geometry.quadrants[quadrantIndex]
             let rotation = placement.slot.rotation
             placedTargetPages.append(PlacedTargetPage(
+                pageIndex: bookletPageIndex,
                 rect: placement.pageRect,
                 cropMarks: [],
                 rotation: rotation
             ))
 
-            let cardsOnThisPage = min(remainingCards, cardsPerTargetPage)
+            let cardsOnThisPage = min(count - firstCardIndex, cardsPerTargetPage)
             for slotIndex in 0..<cardsOnThisPage {
                 let uprightCol = slotIndex % target.columns
                 let uprightRow = slotIndex / target.columns
@@ -696,12 +726,12 @@ private func layoutBooklet(
                     height: cardHeight
                 )
                 placedCards.append(PlacedCard(
+                    cardIndex: firstCardIndex + slotIndex,
                     rect: cardRect,
                     cropMarks: [],
                     rotation: rotation
                 ))
             }
-            remainingCards -= cardsOnThisPage
         }
 
         sheets.append(PrintPage(
@@ -710,7 +740,6 @@ private func layoutBooklet(
             foldMarks: geometry.foldMarks,
             trimMarks: geometry.trimMarks
         ))
-        remainingTargetPages -= sheetTargetCount
     }
 
     return .pages(sheets)

@@ -177,4 +177,32 @@ final class CardStoreSyncTests: XCTestCase {
             XCTAssertEqual(error as? CardStoreError, .missingDevice)
         }
     }
+
+    func testReorderCardsBumpsRevisionOnceAndSyncsSortOrder() throws {
+        let (store, _) = try temporaryStore()
+        var observedRevisions: [Int64] = []
+        store.onRevisionChange = { observedRevisions.append($0) }
+
+        let firstID = try store.save(draft: draft("Alpha", "Alex"), image: pngImage(), replacing: nil)
+        let secondID = try store.save(draft: draft("Beta", "Mia"), image: pngImage(), replacing: nil)
+        XCTAssertEqual(observedRevisions, [1, 2])
+
+        try store.reorderCards(orderedIDs: [secondID, firstID])
+        XCTAssertEqual(observedRevisions, [1, 2, 3])
+
+        // Repeating the exact same order is a no-op and does not bump revision.
+        try store.reorderCards(orderedIDs: [secondID, firstID])
+        XCTAssertEqual(observedRevisions, [1, 2, 3])
+
+        let list = try store.cardsForSync()
+        XCTAssertEqual(list.latestRevision, 3)
+        XCTAssertEqual(list.cards.map(\.id), [secondID, firstID])
+        XCTAssertEqual(list.cards.map(\.sortOrder), [0, 1])
+
+        let delta = try store.changes(since: 2)
+        XCTAssertEqual(delta.latestRevision, 3)
+        XCTAssertEqual(Set(delta.upserted.map(\.id)), Set([firstID, secondID]))
+        XCTAssertEqual(delta.upserted.first(where: { $0.id == secondID })?.sortOrder, 0)
+        XCTAssertEqual(delta.upserted.first(where: { $0.id == firstID })?.sortOrder, 1)
+    }
 }

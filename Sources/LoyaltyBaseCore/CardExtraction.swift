@@ -174,83 +174,13 @@ public func mergeDetectedCodes(
     return result
 }
 
-public func makeZenCardExtractionRequest(
-    image: CGImage,
-    detectedBarcodes: [String],
-    model: ZenModel,
-    token: String
-) throws -> ZenHTTPRequest {
-    try makeZenCardExtractionRequest(
-        images: [image],
-        detectedBarcodes: detectedBarcodes,
-        model: model,
-        token: token
-    )
-}
-
-public func makeZenCardExtractionRequest(
-    images: [CGImage],
-    detectedBarcodes: [String],
-    model: ZenModel,
-    token: String
-) throws -> ZenHTTPRequest {
-    guard !images.isEmpty else { throw ZenError.invalidResponse }
-    var inputs: [ZenImageInput] = []
-    inputs.reserveCapacity(images.count)
-    for (idx, image) in images.enumerated() {
-        guard let jpeg = makeVisionThumbnailJPEG(image, maxDimension: 1280, quality: 0.82) else {
-            throw ZenError.invalidResponse
-        }
-        let title = AIPrompts.cardSideTitle(index: idx, totalCount: images.count)
-        inputs.append(ZenImageInput(
-            index: idx,
-            title: title,
-            pixelWidth: image.width,
-            pixelHeight: image.height,
-            jpegBase64: jpeg.base64EncodedString()
-        ))
-    }
-
-    let systemPrompt = AIPrompts.zenSystemPrompt(
-        AIPrompts.cardExtractionSystemPrompt,
-        jsonFormatHint: """
-        {
-          "programName": "string or null",
-          "memberName": "string or null",
-          "cardNumber": "string or null",
-          "expiryMonth": integer 1-12 or null,
-          "expiryYear": 4-digit integer or null
-        }
-        """
-    )
-
-    let userPrompt = AIPrompts.cardExtractionClosingPrompt(
-        sideCount: inputs.count,
-        detectedBarcodes: detectedBarcodes
-    )
-
-    return try makeZenInferenceRequest(
-        model: model,
-        token: token,
-        systemPrompt: systemPrompt,
-        userText: userPrompt,
-        images: inputs,
-        imageDetail: .high,
-        imageLabel: { "\($0.title):" },
-        maxTokens: 1536,
-        timeout: 45,
-        preferJSON: true,
-        jsonSchema: AIPrompts.cardExtractionSchema(useAnyOfNullability: true)
-    )
-}
-
-public func parseZenCardExtraction(
+public func parseCardExtraction(
     from text: String,
     detectedBarcodes: [String],
     detectedTemplate: CardTemplate? = nil
 ) -> ExtractedCardFields? {
     guard let jsonData = extractJSONObjectData(from: text),
-          let payload = try? JSONDecoder().decode(ZenCardExtractionPayload.self, from: jsonData) else {
+          let payload = try? JSONDecoder().decode(CardExtractionPayload.self, from: jsonData) else {
         return nil
     }
 
@@ -332,7 +262,7 @@ private func resolvedExpiry(month: Int?, year: Int?) -> (Int?, Int?) {
     return (month, normalizedYear)
 }
 
-private struct ZenCardExtractionPayload: Decodable {
+private struct CardExtractionPayload: Decodable {
     var programName: String?
     var memberName: String?
     var cardNumber: String?

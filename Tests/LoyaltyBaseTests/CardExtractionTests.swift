@@ -35,80 +35,7 @@ final class CardExtractionTests: XCTestCase {
         XCTAssertEqual(detectBarcodes(in: code128Image), ["453922180041"])
     }
 
-    func testMakeZenCardExtractionRequestCoversAllFourAPIFamilies() throws {
-        let image = solidImage(width: 400, height: 250)
-        let models = [
-            (ZenModel(id: "deepseek-v4.1-flash", name: "DeepSeek", apiFamily: .chatCompletions), "https://opencode.ai/inference/openai/v1/chat/completions"),
-            (ZenModel(id: "gpt-6-luna", name: "GPT", apiFamily: .responses), "https://opencode.ai/inference/openai/v1/responses"),
-            (ZenModel(id: "claude-haiku-5-5", name: "Claude", apiFamily: .messages), "https://opencode.ai/inference/anthropic/v1/messages"),
-            (ZenModel(id: "gemini-3.5-flash-lite", name: "Gemini", apiFamily: .generateContent), "https://opencode.ai/inference/google/v1beta/models/gemini-3.5-flash-lite:generateContent"),
-        ]
-        for (model, expectedURL) in models {
-            let request = try makeZenCardExtractionRequest(
-                image: image,
-                detectedBarcodes: ["2621100000004"],
-                model: model,
-                token: "oc_sk_scan"
-            )
-            XCTAssertEqual(request.url.absoluteString, expectedURL)
-            XCTAssertEqual(request.headers["Authorization"], "Bearer oc_sk_scan")
-            let body = try XCTUnwrap(String(data: request.body, encoding: .utf8))
-            XCTAssertTrue(body.contains("2621100000004"), "Missing barcode hint for \(model.apiFamily)")
-            XCTAssertFalse(body.contains("Candidate 0:"), "Card scan should use side title, not Candidate 0:, for \(model.apiFamily)")
-
-            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
-            switch model.apiFamily {
-            case .chatCompletions:
-                let messages = try XCTUnwrap(json["messages"] as? [[String: Any]])
-                let content = try XCTUnwrap(messages[1]["content"] as? [[String: Any]])
-                let img = try XCTUnwrap(content.first { ($0["type"] as? String) == "image_url" }?["image_url"] as? [String: Any])
-                XCTAssertEqual(img["detail"] as? String, "high")
-            case .responses:
-                let input = try XCTUnwrap(json["input"] as? [[String: Any]])
-                let content = try XCTUnwrap(input.first?["content"] as? [[String: Any]])
-                let img = try XCTUnwrap(content.first { ($0["type"] as? String) == "input_image" })
-                XCTAssertEqual(img["detail"] as? String, "high")
-                let textCfg = try XCTUnwrap(json["text"] as? [String: Any])
-                let fmt = try XCTUnwrap(textCfg["format"] as? [String: Any])
-                let schema = try XCTUnwrap(fmt["schema"] as? [String: Any])
-                let props = try XCTUnwrap(schema["properties"] as? [String: [String: Any]])
-                XCTAssertNotNil(props["programName"]?["anyOf"], "OpenAI strict schema should use anyOf for nullable fields")
-            case .messages:
-                let outputCfg = try XCTUnwrap(json["output_config"] as? [String: Any])
-                let fmt = try XCTUnwrap(outputCfg["format"] as? [String: Any])
-                let schema = try XCTUnwrap(fmt["schema"] as? [String: Any])
-                XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
-            case .generateContent:
-                let genCfg = try XCTUnwrap(json["generationConfig"] as? [String: Any])
-                XCTAssertNotNil(genCfg["responseJsonSchema"] as? [String: Any])
-            }
-        }
-    }
-
-    func testMakeZenCardExtractionRequestIncludesBothFrontAndBackSides() throws {
-        let back = solidImage(width: 400, height: 250)
-        let front = solidImage(width: 400, height: 250)
-        let model = ZenModel(id: "claude-haiku-5-5", name: "Claude", apiFamily: .messages)
-        let request = try makeZenCardExtractionRequest(
-            images: [back, front],
-            detectedBarcodes: ["2621100000004"],
-            model: model,
-            token: "oc_sk_scan"
-        )
-        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
-        let messages = try XCTUnwrap(json["messages"] as? [[String: Any]])
-        let content = try XCTUnwrap(messages.first?["content"] as? [[String: Any]])
-        let imageBlocks = content.filter { ($0["type"] as? String) == "image" }
-        XCTAssertEqual(imageBlocks.count, 2, "Expected both back and front images in request")
-        let textJoined = content.compactMap { $0["text"] as? String }.joined(separator: "\n")
-        XCTAssertTrue(textJoined.contains("back / barcode side"))
-        XCTAssertTrue(textJoined.contains("front / artwork side"))
-        XCTAssertTrue(textJoined.contains("2621100000004"))
-        XCTAssertFalse(textJoined.contains("Candidate 0"), "Multi-side scan should not label sides as Candidate 0")
-        XCTAssertEqual(content.last?["type"] as? String, "text", "Closing extraction prompt should come after images")
-    }
-
-    func testParseZenCardExtractionPreservesBarcodeSpacingAndFixesOCRTypos() throws {
+    func testParseCardExtractionPreservesBarcodeSpacingAndFixesOCRTypos() throws {
         let spacedMatch = """
         ```json
         {
@@ -120,7 +47,7 @@ final class CardExtractionTests: XCTestCase {
         }
         ```
         """
-        let extracted = try XCTUnwrap(parseZenCardExtraction(from: spacedMatch, detectedBarcodes: ["2621100000004"]))
+        let extracted = try XCTUnwrap(parseCardExtraction(from: spacedMatch, detectedBarcodes: ["2621100000004"]))
         XCTAssertEqual(extracted.programName, "Albert Heijn")
         XCTAssertEqual(extracted.memberName, "Alex Lind")
         XCTAssertEqual(extracted.cardNumber, "2621 1000 0000 4")
@@ -131,19 +58,19 @@ final class CardExtractionTests: XCTestCase {
 
         // When LLM misreads a digit, the exact machine-decoded barcode wins
         let typoJSON = #"{"programName":"Albert Heijn","memberName":null,"cardNumber":"2621100000008","expiryMonth":8,"expiryYear":null}"#
-        let corrected = try XCTUnwrap(parseZenCardExtraction(from: typoJSON, detectedBarcodes: ["2621100000004"]))
+        let corrected = try XCTUnwrap(parseCardExtraction(from: typoJSON, detectedBarcodes: ["2621100000004"]))
         XCTAssertEqual(corrected.cardNumber, "2621100000004")
         XCTAssertNil(corrected.expiryMonth)
         XCTAssertNil(corrected.expiryYear)
 
         // When LLM returns non-ASCII or null card number, falls back to barcode or nil
         let nonASCII = #"{"programName":"IKEA Family","memberName":null,"cardNumber":"12\u00e54","expiryMonth":null,"expiryYear":null}"#
-        let fallbackToNil = try XCTUnwrap(parseZenCardExtraction(from: nonASCII, detectedBarcodes: []))
+        let fallbackToNil = try XCTUnwrap(parseCardExtraction(from: nonASCII, detectedBarcodes: []))
         XCTAssertEqual(fallbackToNil.programName, "IKEA Family")
         XCTAssertNil(fallbackToNil.cardNumber)
         XCTAssertFalse(fallbackToNil.barcodeDetected)
 
-        let fallbackToBarcode = try XCTUnwrap(parseZenCardExtraction(from: nonASCII, detectedBarcodes: ["99887766"]))
+        let fallbackToBarcode = try XCTUnwrap(parseCardExtraction(from: nonASCII, detectedBarcodes: ["99887766"]))
         XCTAssertEqual(fallbackToBarcode.cardNumber, "99887766")
     }
 
@@ -193,7 +120,7 @@ final class CardExtractionTests: XCTestCase {
 
         // Parsing AI extraction with a detected QR code preserves exact QR payload & template
         let llmJSON = #"{"programName":"Nordic Club","memberName":"Alex Lind","cardNumber":"WRONG OCR NUMBER","expiryMonth":9,"expiryYear":2030}"#
-        let extracted = try XCTUnwrap(parseZenCardExtraction(
+        let extracted = try XCTUnwrap(parseCardExtraction(
             from: llmJSON,
             detectedBarcodes: [qrPayload],
             detectedTemplate: .qrCode

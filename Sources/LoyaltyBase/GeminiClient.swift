@@ -3,6 +3,10 @@ import Foundation
 import LoyaltyBaseCore
 import OSLog
 
+extension Notification.Name {
+    static let loyaltyBaseSettingsChanged = Notification.Name("app.loyaltybase.settingsChanged")
+}
+
 enum GeminiKeychain {
     static let service = "app.loyaltybase.LoyaltyBase"
     static let account = "gemini-api-key"
@@ -21,26 +25,9 @@ enum GeminiKeychain {
     }
 }
 
-enum AIVisionProvider: String, CaseIterable, Identifiable, Sendable {
-    case gemini = "gemini"
-    case openCodeZen = "opencode-zen"
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .gemini:
-            return "Gemini API (Direct)"
-        case .openCodeZen:
-            return "OpenCode Zen"
-        }
-    }
-}
-
 enum GeminiPreferences {
     private static let visionModelIDKey = "geminiVisionModelID"
     private static let imageModelIDKey = "geminiImageModelID"
-    private static let preferredVisionProviderKey = "preferredAIVisionProvider"
     private static let useDecisionRankingKey = "geminiUseDecisionRanking"
 
     static var visionModelID: String {
@@ -75,19 +62,6 @@ enum GeminiPreferences {
         }
     }
 
-    static var preferredVisionProvider: AIVisionProvider {
-        get {
-            guard let raw = UserDefaults.standard.string(forKey: preferredVisionProviderKey),
-                  let parsed = AIVisionProvider(rawValue: raw) else {
-                return .gemini
-            }
-            return parsed
-        }
-        set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: preferredVisionProviderKey)
-        }
-    }
-
     static var useDecisionRanking: Bool {
         get {
             guard UserDefaults.standard.object(forKey: useDecisionRankingKey) != nil else {
@@ -113,121 +87,61 @@ struct AIBackendError: Error, Equatable, Sendable {
     var isAuthError: Bool
     var userSummary: String?
 
-    init(zen error: ZenError) {
-        self.isAuthError = (error == .unauthorized || error == .forbidden)
-        self.userSummary = error.userSummary
-    }
-
     init(gemini error: GeminiError) {
         self.isAuthError = (error == .unauthorized || error == .forbidden)
         self.userSummary = error.userSummary
     }
 }
 
-enum ActiveAIVisionBackend: Sendable {
-    case gemini(model: GeminiModel, apiKey: String, useDecisionRanking: Bool)
-    case openCodeZen(model: ZenModel, token: String)
+struct ActiveAIVisionBackend: Sendable {
+    let model: GeminiModel
+    let apiKey: String
+    let useDecisionRanking: Bool
 
     var modelDisplayName: String {
-        switch self {
-        case let .gemini(model, _, _):
-            return model.name
-        case let .openCodeZen(model, _):
-            return model.name
-        }
+        model.name
     }
 
     var rankingModelDisplayName: String {
-        switch self {
-        case let .gemini(model, _, useDecisionRanking):
-            return useDecisionRanking ? "Gemini Decision 1" : model.name
-        case let .openCodeZen(model, _):
-            return model.name
-        }
-    }
-
-    var providerDisplayName: String {
-        switch self {
-        case .gemini:
-            return "Gemini"
-        case .openCodeZen:
-            return "OpenCode Zen"
-        }
+        useDecisionRanking ? "Gemini Decision 1" : model.name
     }
 
     var authFailureNotice: String {
-        switch self {
-        case .gemini:
-            return Copy.geminiUnauthorized
-        case .openCodeZen:
-            return Copy.aiUnauthorized
-        }
+        Copy.geminiUnauthorized
     }
 
     @MainActor
     static func resolve() -> ActiveAIVisionBackend? {
         let geminiKey = GeminiKeychain.effectiveKey()
-        let zenToken = (try? OpenCodeZenKeychain.store.readToken())?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-        let hasGemini = !geminiKey.isEmpty
-        let hasZen = !zenToken.isEmpty
-
-        switch (hasGemini, hasZen, GeminiPreferences.preferredVisionProvider) {
-        case (true, true, .gemini), (true, false, _):
-            return .gemini(
-                model: GeminiPreferences.selectedVisionModel,
-                apiKey: geminiKey,
-                useDecisionRanking: GeminiPreferences.useDecisionRanking
-            )
-        case (true, true, .openCodeZen), (false, true, _):
-            return .openCodeZen(model: OpenCodeZenPreferences.selectedModel, token: zenToken)
-        case (false, false, _):
-            return nil
-        }
+        guard !geminiKey.isEmpty else { return nil }
+        return ActiveAIVisionBackend(
+            model: GeminiPreferences.selectedVisionModel,
+            apiKey: geminiKey,
+            useDecisionRanking: GeminiPreferences.useDecisionRanking
+        )
     }
 
     func planQueries(programName: String) async -> Result<[String], AIBackendError>? {
-        switch self {
-        case let .gemini(model, apiKey, _):
-            return await GeminiClient.planQueries(
-                programName: programName,
-                modelID: model.id,
-                apiKey: apiKey
-            )?.mapError(AIBackendError.init(gemini:))
-        case let .openCodeZen(model, token):
-            return await OpenCodeZenClient.planQueries(
-                programName: programName,
-                model: model,
-                token: token
-            )?.mapError(AIBackendError.init(zen:))
-        }
+        await GeminiClient.planQueries(
+            programName: programName,
+            modelID: model.id,
+            apiKey: apiKey
+        )?.mapError(AIBackendError.init(gemini:))
     }
 
     func rankCandidates(
         programName: String,
-        candidates: [ZenImageInput],
+        candidates: [VisionImageInput],
         cardTemplate: CardTemplate = .barcode
-    ) async -> Result<[ZenRankedCandidate], AIBackendError>? {
-        switch self {
-        case let .gemini(model, apiKey, useDecisionRanking):
-            return await GeminiClient.rankCandidates(
-                programName: programName,
-                candidates: candidates,
-                cardTemplate: cardTemplate,
-                modelID: model.id,
-                apiKey: apiKey,
-                useDecisionModel: useDecisionRanking
-            )?.mapError(AIBackendError.init(gemini:))
-        case let .openCodeZen(model, token):
-            return await OpenCodeZenClient.rankCandidates(
-                programName: programName,
-                candidates: candidates,
-                cardTemplate: cardTemplate,
-                model: model,
-                token: token
-            )?.mapError(AIBackendError.init(zen:))
-        }
+    ) async -> Result<[RankedCandidate], AIBackendError>? {
+        await GeminiClient.rankCandidates(
+            programName: programName,
+            candidates: candidates,
+            cardTemplate: cardTemplate,
+            modelID: model.id,
+            apiKey: apiKey,
+            useDecisionModel: useDecisionRanking
+        )?.mapError(AIBackendError.init(gemini:))
     }
 
     func extractCardFields(
@@ -235,24 +149,13 @@ enum ActiveAIVisionBackend: Sendable {
         detectedBarcodes: [String],
         detectedTemplate: CardTemplate? = nil
     ) async -> Result<ExtractedCardFields, AIBackendError>? {
-        switch self {
-        case let .gemini(model, apiKey, _):
-            return await GeminiClient.extractCardFields(
-                from: images,
-                detectedBarcodes: detectedBarcodes,
-                detectedTemplate: detectedTemplate,
-                modelID: model.id,
-                apiKey: apiKey
-            )?.mapError(AIBackendError.init(gemini:))
-        case let .openCodeZen(model, token):
-            return await OpenCodeZenClient.extractCardFields(
-                from: images,
-                detectedBarcodes: detectedBarcodes,
-                detectedTemplate: detectedTemplate,
-                model: model,
-                token: token
-            )?.mapError(AIBackendError.init(zen:))
-        }
+        await GeminiClient.extractCardFields(
+            from: images,
+            detectedBarcodes: detectedBarcodes,
+            detectedTemplate: detectedTemplate,
+            modelID: model.id,
+            apiKey: apiKey
+        )?.mapError(AIBackendError.init(gemini:))
     }
 }
 
@@ -275,18 +178,18 @@ enum GeminiClient {
             return nil
         }
         return textResult.map { text in
-            parseZenQueryPlan(from: text, fallbackProgramName: programName)
+            parseQueryPlan(from: text, fallbackProgramName: programName)
         }
     }
 
     static func rankCandidates(
         programName: String,
-        candidates: [ZenImageInput],
+        candidates: [VisionImageInput],
         cardTemplate: CardTemplate = .barcode,
         modelID: String,
         apiKey: String,
         useDecisionModel: Bool = true
-    ) async -> Result<[ZenRankedCandidate], GeminiError>? {
+    ) async -> Result<[RankedCandidate], GeminiError>? {
         guard !candidates.isEmpty else { return .failure(.invalidResponse) }
 
         if useDecisionModel,
@@ -334,7 +237,7 @@ enum GeminiClient {
         }
         switch textResult {
         case let .success(text):
-            if let ranked = parseZenVisualRanking(from: text, candidateCount: candidates.count) {
+            if let ranked = parseVisualRanking(from: text, candidateCount: candidates.count) {
                 return .success(combineVisualAndLocalScores(ranked, candidates: candidates, cardTemplate: cardTemplate))
             }
             logger.error("rankCandidates parse failed for \(modelID, privacy: .public); snippet: \(String(text.prefix(240)), privacy: .public)")
@@ -364,7 +267,7 @@ enum GeminiClient {
         }
         switch textResult {
         case let .success(text):
-            if let extracted = parseZenCardExtraction(
+            if let extracted = parseCardExtraction(
                 from: text,
                 detectedBarcodes: detectedBarcodes,
                 detectedTemplate: detectedTemplate

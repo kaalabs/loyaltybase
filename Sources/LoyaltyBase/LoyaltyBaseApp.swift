@@ -1,23 +1,33 @@
+#if RemoteAccess
 import AppKit
 import LoyaltyBaseServer
+#endif
 import SwiftUI
 
+#if RemoteAccess
 final class LoyaltyBaseAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
 }
+#endif
 
 @main
 struct LoyaltyBaseApp: App {
+    #if RemoteAccess
     @NSApplicationDelegateAdaptor(LoyaltyBaseAppDelegate.self) private var appDelegate
+    #endif
     @StateObject private var session: LibrarySession
+    #if RemoteAccess
     @StateObject private var serverController: ServerController
+    #endif
 
     init() {
         let librarySession = LibrarySession()
         _session = StateObject(wrappedValue: librarySession)
+        #if RemoteAccess
         _serverController = StateObject(wrappedValue: ServerController(store: librarySession.store))
+        #endif
     }
 
     var body: some Scene {
@@ -41,6 +51,7 @@ struct LoyaltyBaseApp: App {
             }
         }
 
+        #if RemoteAccess
         Window("Pair iOS Device", id: "pair-device") {
             PairDeviceWindowContent(serverController: serverController)
         }
@@ -63,8 +74,14 @@ struct LoyaltyBaseApp: App {
         } label: {
             Label("LoyaltyBase", systemImage: menuBarSymbolName)
         }
+        #else
+        Settings {
+            SettingsView()
+        }
+        #endif
     }
 
+    #if RemoteAccess
     private var menuBarSymbolName: String {
         switch serverController.status {
         case .running:
@@ -77,8 +94,10 @@ struct LoyaltyBaseApp: App {
             return "creditcard"
         }
     }
+    #endif
 }
 
+#if RemoteAccess
 private struct PairDeviceWindowContent: View {
     @ObservedObject var serverController: ServerController
     @Environment(\.dismissWindow) private var dismissWindow
@@ -161,3 +180,4 @@ private struct ServerMenuBarContent: View {
         }
     }
 }
+#endif

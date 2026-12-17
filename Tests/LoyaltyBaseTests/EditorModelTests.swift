@@ -80,8 +80,8 @@ final class EditorModelTests: XCTestCase {
 
         // downloadedIndices maps candidate 0 -> slot 0, candidate 1 -> slot 2
         let picked = model.applyAIRanking([
-            ZenRankedCandidate(index: 1, score: 94, reason: "Official flat card art"),
-            ZenRankedCandidate(index: 0, score: 40, reason: "Cluttered photo"),
+            RankedCandidate(index: 1, score: 94, reason: "Official flat card art"),
+            RankedCandidate(index: 0, score: 40, reason: "Cluttered photo"),
         ], downloadedIndices: [0, 2])
 
         XCTAssertEqual(picked, u2)

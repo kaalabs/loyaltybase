@@ -1,3 +1,4 @@
+#if RemoteAccess
 import AppKit
 import CoreImage
 import LoyaltyBaseCore
@@ -169,3 +170,4 @@ private struct QRCodeImage: View {
         return context.createCGImage(output, from: output.extent)
     }
 }
+#endif

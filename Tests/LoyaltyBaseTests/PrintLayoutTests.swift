@@ -439,17 +439,144 @@ final class PrintLayoutTests: XCTestCase {
         XCTAssertEqual(card.rect.x - 15.0, 13.0, accuracy: 0.01)
     }
 
-    func testPocketBookletThirteenthCardStartsSecondSheet() {
+    func testPocketBookletThirteenthCardStartsSecondSheetNestedInsideFirst() {
         guard case let .pages(pages) = layoutCards(count: 13, page: a4, template: .pocketPage, booklet: true) else {
             return XCTFail("expected 2 booklet sheets")
         }
         XCTAssertEqual(pages.count, 2)
-        XCTAssertEqual(pages[0].targetPages.count, 4)
-        XCTAssertEqual(pages[0].cards.count, 12)
-        XCTAssertEqual(pages[1].targetPages.count, 1)
-        XCTAssertEqual(pages[1].cards.count, 1)
-        XCTAssertEqual(pages[1].cards[0].rotation, .degrees180)
+        // Outer sheet (Sheet 0): Front cover (Page 1: cards 0..2) and Inside Left (Page 2: cards 3..5);
+        // Pages 7 & 8 (BR & TR) are blank trailing pages at the back of the nested booklet.
+        XCTAssertEqual(pages[0].targetPages.map(\.pageIndex), [0, 1])
+        XCTAssertEqual(pages[0].cards.map(\.cardIndex), [0, 1, 2, 3, 4, 5])
+        XCTAssertEqual(pages[0].foldMarks.count, 6)
+
+        // Inner sheet (Sheet 1, nested inside Sheet 0):
+        // TL (Page 3: cards 6..8), BL (Page 4: cards 9..11), BR (Page 5: card 12 upright); TR (Page 6) is blank.
+        XCTAssertEqual(pages[1].targetPages.map(\.pageIndex), [2, 3, 4])
+        XCTAssertEqual(pages[1].cards.map(\.cardIndex), [6, 7, 8, 9, 10, 11, 12])
+        XCTAssertEqual(pages[1].cards.last?.rotation, .degrees0)
         XCTAssertEqual(pages[1].foldMarks.count, 6)
+    }
+
+    func testPocketBookletTwoAndThreeSheetNestedImpositionMatchesSaddleStitchOrder() {
+        // 24 cards = 8 full pages across 2 nested A4 sheets
+        guard case let .pages(twoSheets) = layoutCards(count: 24, page: a4, template: .pocketPage, booklet: true) else {
+            return XCTFail("expected 2 booklet sheets")
+        }
+        XCTAssertEqual(twoSheets.count, 2)
+        // Outer sheet (Sheet 0): pages 0 (TL), 1 (BL), 6 (BR), 7 (TR)
+        XCTAssertEqual(twoSheets[0].targetPages.map(\.pageIndex), [0, 1, 6, 7])
+        XCTAssertEqual(twoSheets[0].cards.map(\.cardIndex), [0, 1, 2, 3, 4, 5, 18, 19, 20, 21, 22, 23])
+        // Inner sheet (Sheet 1): pages 2 (TL), 3 (BL), 4 (BR), 5 (TR)
+        XCTAssertEqual(twoSheets[1].targetPages.map(\.pageIndex), [2, 3, 4, 5])
+        XCTAssertEqual(twoSheets[1].cards.map(\.cardIndex), [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+
+        // 36 cards = 12 full pages across 3 nested A4 sheets
+        guard case let .pages(threeSheets) = layoutCards(count: 36, page: a4, template: .pocketPage, booklet: true) else {
+            return XCTFail("expected 3 booklet sheets")
+        }
+        XCTAssertEqual(threeSheets.count, 3)
+        XCTAssertEqual(threeSheets[0].targetPages.map(\.pageIndex), [0, 1, 10, 11])
+        XCTAssertEqual(threeSheets[0].cards.map(\.cardIndex), [0, 1, 2, 3, 4, 5, 30, 31, 32, 33, 34, 35])
+        XCTAssertEqual(threeSheets[1].targetPages.map(\.pageIndex), [2, 3, 8, 9])
+        XCTAssertEqual(threeSheets[1].cards.map(\.cardIndex), [6, 7, 8, 9, 10, 11, 24, 25, 26, 27, 28, 29])
+        XCTAssertEqual(threeSheets[2].targetPages.map(\.pageIndex), [4, 5, 6, 7])
+        XCTAssertEqual(threeSheets[2].cards.map(\.cardIndex), [12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23])
+    }
+
+    func testPocketBookletPhysicalFoldAndNestSimulationPreservesUIListOrderForAllCardCounts() {
+        let midX = a4.width / 2
+        let midY = a4.height / 2
+
+        enum Quadrant { case topLeft, bottomLeft, bottomRight, topRight }
+
+        func quadrant(of card: PlacedCard) -> Quadrant {
+            let cx = card.rect.x + card.rect.width / 2
+            let cy = card.rect.y + card.rect.height / 2
+            switch (cx < midX, cy < midY) {
+            case (true, true): return .topLeft
+            case (true, false): return .bottomLeft
+            case (false, false): return .bottomRight
+            case (false, true): return .topRight
+            }
+        }
+
+        func foldedTopDistance(of card: PlacedCard, in quad: Quadrant) -> Double {
+            switch quad {
+            case .topLeft, .topRight:
+                return midY - (card.rect.y + card.rect.height)
+            case .bottomLeft, .bottomRight:
+                return card.rect.y - midY
+            }
+        }
+
+        for count in 1...50 {
+            guard case let .pages(sheets) = layoutCards(count: count, page: a4, template: .pocketPage, booklet: true) else {
+                return XCTFail("expected booklet sheets for count \(count)")
+            }
+
+            // Classify cards on each sheet strictly from their physical A4 coordinates
+            // and verify upright orientation after horizontal blank-to-blank + vertical spine folds.
+            var bySheetAndQuad: [[Quadrant: [PlacedCard]]] = []
+            for sheet in sheets {
+                var grouped: [Quadrant: [PlacedCard]] = [
+                    .topLeft: [],
+                    .bottomLeft: [],
+                    .bottomRight: [],
+                    .topRight: []
+                ]
+                for card in sheet.cards {
+                    let quad = quadrant(of: card)
+                    let expectedRotation: CardRotation = (quad == .topLeft || quad == .topRight) ? .degrees180 : .degrees0
+                    XCTAssertEqual(card.rotation, expectedRotation, "Wrong rotation for count \(count), card \(card.cardIndex)")
+                    grouped[quad, default: []].append(card)
+                }
+                for quad in [Quadrant.topLeft, .bottomLeft, .bottomRight, .topRight] {
+                    grouped[quad]?.sort { foldedTopDistance(of: $0, in: quad) < foldedTopDistance(of: $1, in: quad) }
+                }
+                bySheetAndQuad.append(grouped)
+            }
+
+            // Physically turn pages through the nested stack (sheet 0 outermost .. sheet S-1 innermost):
+            // Front half: for s = 0 ..< S, turn sheet s front-outer (TL) then inside-left (BL).
+            // Back half:  for s = S-1 down to 0, turn sheet s inside-right (BR) then back-outer (TR).
+            var turnedPages: [[PlacedCard]] = []
+            for s in 0..<sheets.count {
+                turnedPages.append(bySheetAndQuad[s][.topLeft] ?? [])
+                turnedPages.append(bySheetAndQuad[s][.bottomLeft] ?? [])
+            }
+            for s in stride(from: sheets.count - 1, through: 0, by: -1) {
+                turnedPages.append(bySheetAndQuad[s][.bottomRight] ?? [])
+                turnedPages.append(bySheetAndQuad[s][.topRight] ?? [])
+            }
+
+            // Trailing blanks only: once an empty page appears, every remaining page must also be empty.
+            var sawEmptyPage = false
+            var readingOrder: [Int] = []
+            for pageCards in turnedPages {
+                if pageCards.isEmpty {
+                    sawEmptyPage = true
+                } else {
+                    XCTAssertFalse(sawEmptyPage, "Found non-empty page after blank page for count \(count)")
+                    readingOrder.append(contentsOf: pageCards.map(\.cardIndex))
+                }
+            }
+
+            XCTAssertEqual(readingOrder, Array(0..<count), "Nested booklet reading order mismatch for count \(count)")
+        }
+    }
+
+    func testDirectAndNonBookletLayoutsAssignSequentialCardIndicesAcrossSheets() {
+        guard case let .pages(directPages) = layoutCards(count: 13, page: a4, template: .compact) else {
+            return XCTFail("expected direct pages")
+        }
+        XCTAssertEqual(directPages.flatMap { $0.cards.map(\.cardIndex) }, Array(0..<13))
+
+        guard case let .pages(pocketPages) = layoutCards(count: 15, page: a4, template: .pocketPage, booklet: false) else {
+            return XCTFail("expected pocket pages")
+        }
+        XCTAssertEqual(pocketPages.flatMap { $0.targetPages.map(\.pageIndex) }, Array(0..<5))
+        XCTAssertEqual(pocketPages.flatMap { $0.cards.map(\.cardIndex) }, Array(0..<15))
     }
 
     func testPocketBookletFitsHighMarginA4PrinterSymmetricallyAndRejectsTooSmallMedia() {

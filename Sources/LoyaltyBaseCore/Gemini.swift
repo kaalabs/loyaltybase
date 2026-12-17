@@ -342,7 +342,7 @@ public func makeGeminiQueryPlanRequest(
 
 public func makeGeminiVisualRankRequest(
     programName: String,
-    candidates: [ZenImageInput],
+    candidates: [VisionImageInput],
     cardTemplate: CardTemplate = .barcode,
     modelID: String = GeminiCatalog.defaultVisionModelID,
     apiKey: String
@@ -392,7 +392,7 @@ public func makeGeminiVisualRankRequest(
 /// zero output tokens.
 public func makeGeminiDecisionVisualRankRequest(
     programName: String,
-    candidates: [ZenImageInput],
+    candidates: [VisionImageInput],
     cardTemplate: CardTemplate = .barcode,
     modelID: String = GeminiCatalog.decisionModelID,
     apiKey: String
@@ -516,7 +516,7 @@ public func extractGeminiDecisionVisualRanking(
     status: Int,
     body: Data,
     candidateCount: Int
-) -> Result<[ZenRankedCandidate], GeminiError> {
+) -> Result<[RankedCandidate], GeminiError> {
     if let httpFailure = geminiHTTPFailure(status: status, body: body) {
         return .failure(httpFailure)
     }
@@ -526,7 +526,7 @@ public func extractGeminiDecisionVisualRanking(
         return .failure(.invalidResponse)
     }
 
-    var scored: [(candidate: ZenRankedCandidate, rawTotal: Double)] = []
+    var scored: [(candidate: RankedCandidate, rawTotal: Double)] = []
     scored.reserveCapacity(candidateCount)
 
     for index in 0..<candidateCount {
@@ -543,14 +543,14 @@ public func extractGeminiDecisionVisualRanking(
         let clean = cleanNorm * 35.0
         let fit = fitNorm * 25.0
         var total = brand + clean + fit
-        // Match the on-brand gate used by Interactions/Zen ranking so off-brand graphics never outrank real cards.
+        // Match the on-brand gate used by Interactions ranking so off-brand graphics never outrank real cards.
         if brand < 20.0 {
             total = min(total, brand)
         }
 
         let intScore = min(100, max(0, Int(total.rounded())))
         let reason = decisionVisualReason(brand: brand, clean: clean, fit: fit)
-        scored.append((ZenRankedCandidate(index: index, score: intScore, reason: reason), total))
+        scored.append((RankedCandidate(index: index, score: intScore, reason: reason), total))
     }
 
     guard !scored.isEmpty else {

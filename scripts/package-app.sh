@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 
 bump_mode="build"
 explicit_version=""
+remote_access=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -28,6 +29,14 @@ while [ $# -gt 0 ]; do
             bump_mode="none"
             shift
             ;;
+        --remote-access)
+            remote_access=1
+            shift
+            ;;
+        --no-remote-access)
+            remote_access=0
+            shift
+            ;;
         -h|--help)
             cat <<'EOF'
 Usage: scripts/package-app.sh [options]
@@ -36,6 +45,8 @@ Options:
   --bump <build|patch|minor|major>  Version bump to apply before packaging (default: build)
   --version <X.Y[.Z]>               Set explicit marketing version and increment build
   --no-bump                         Package without changing scripts/Info.plist
+  --remote-access                   Include built-in Tailscale remote access server and helper
+  --no-remote-access                Exclude remote access functionality (default)
 EOF
             exit 0
             ;;
@@ -61,16 +72,22 @@ if [ -z "${DEVELOPER_DIR:-}" ]; then
     fi
 fi
 
-swift build -c release
+if [ "$remote_access" -eq 1 ]; then
+    swift build -c release --traits RemoteAccess
+else
+    swift build -c release
+fi
 
 edge_helper_bin=""
-if [ -x "Tools/tsnet-edge/build.sh" ] && command -v go >/dev/null 2>&1; then
-    ./Tools/tsnet-edge/build.sh .build/helpers
-    edge_helper_bin=".build/helpers/loyaltybase-tsnet-edge"
-elif [ -x ".build/helpers/loyaltybase-tsnet-edge" ]; then
-    edge_helper_bin=".build/helpers/loyaltybase-tsnet-edge"
-else
-    echo "Note: Go toolchain not found; packaging LoyaltyBase.app without Contents/Helpers/loyaltybase-tsnet-edge." >&2
+if [ "$remote_access" -eq 1 ]; then
+    if [ -x "Tools/tsnet-edge/build.sh" ] && command -v go >/dev/null 2>&1; then
+        ./Tools/tsnet-edge/build.sh .build/helpers
+        edge_helper_bin=".build/helpers/loyaltybase-tsnet-edge"
+    elif [ -x ".build/helpers/loyaltybase-tsnet-edge" ]; then
+        edge_helper_bin=".build/helpers/loyaltybase-tsnet-edge"
+    else
+        echo "Note: Go toolchain not found; packaging LoyaltyBase.app without Contents/Helpers/loyaltybase-tsnet-edge." >&2
+    fi
 fi
 
 case "$bump_mode" in
@@ -124,4 +141,8 @@ if [ -x "LoyaltyBase.app/Contents/Helpers/loyaltybase-tsnet-edge" ]; then
 fi
 codesign --force --sign "${CODESIGN_IDENTITY:--}" LoyaltyBase.app
 
-echo "Packaged LoyaltyBase.app $(./scripts/bump-version.sh show)"
+if [ "$remote_access" -eq 1 ]; then
+    echo "Packaged LoyaltyBase.app $(./scripts/bump-version.sh show) (RemoteAccess enabled)"
+else
+    echo "Packaged LoyaltyBase.app $(./scripts/bump-version.sh show) (RemoteAccess disabled)"
+fi

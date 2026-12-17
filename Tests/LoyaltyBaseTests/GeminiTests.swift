@@ -74,7 +74,7 @@ final class GeminiTests: XCTestCase {
         guard case let .success(qText) = qTextResult else {
             return XCTFail("Query plan failed HTTP \(qStatus): \(qTextResult) body=\(String(data: qData.prefix(500), encoding: .utf8) ?? "")")
         }
-        let queries = parseZenQueryPlan(from: qText, fallbackProgramName: "Bever")
+        let queries = parseQueryPlan(from: qText, fallbackProgramName: "Bever")
         XCTAssertFalse(queries.isEmpty, "Expected planned queries, got: \(qText)")
         XCTAssertTrue(queries.contains { $0.lowercased().contains("bever") }, "Expected exact brand spelling in \(queries)")
 
@@ -99,7 +99,7 @@ final class GeminiTests: XCTestCase {
         guard case let .success(eText) = eTextResult else {
             return XCTFail("Card extraction failed HTTP \(eStatus): \(eTextResult) body=\(String(data: eData.prefix(500), encoding: .utf8) ?? "")")
         }
-        let extracted = try XCTUnwrap(parseZenCardExtraction(from: eText, detectedBarcodes: ["2621100000004"]))
+        let extracted = try XCTUnwrap(parseCardExtraction(from: eText, detectedBarcodes: ["2621100000004"]))
         XCTAssertEqual(extracted.memberName, "Alex Lind")
         XCTAssertEqual(extracted.expiryMonth, 8)
         XCTAssertEqual(extracted.expiryYear, 2028)
@@ -203,8 +203,8 @@ final class GeminiTests: XCTestCase {
 
     func testVisualRankRequestEmbedsInlineImagesAndSchema() throws {
         let candidates = [
-            ZenImageInput(index: 0, title: "AH Bonuskaart", pixelWidth: 856, pixelHeight: 540, jpegBase64: "AAAA"),
-            ZenImageInput(index: 1, title: "AH Logo", pixelWidth: 600, pixelHeight: 400, jpegBase64: "BBBB"),
+            VisionImageInput(index: 0, title: "AH Bonuskaart", pixelWidth: 856, pixelHeight: 540, jpegBase64: "AAAA"),
+            VisionImageInput(index: 1, title: "AH Logo", pixelWidth: 600, pixelHeight: 400, jpegBase64: "BBBB"),
         ]
         let request = try makeGeminiVisualRankRequest(
             programName: "Albert Heijn",
@@ -244,9 +244,9 @@ final class GeminiTests: XCTestCase {
 
     func testDecisionVisualRankRequestAndCalibratedExtraction() throws {
         let candidates = [
-            ZenImageInput(index: 0, title: "Random beaver photo", pixelWidth: 800, pixelHeight: 500, jpegBase64: "AAAA"),
-            ZenImageInput(index: 1, title: "Bever klantenkaart", pixelWidth: 856, pixelHeight: 540, jpegBase64: "BBBB"),
-            ZenImageInput(index: 2, title: "Bever logo", pixelWidth: 700, pixelHeight: 450, jpegBase64: "CCCC"),
+            VisionImageInput(index: 0, title: "Random beaver photo", pixelWidth: 800, pixelHeight: 500, jpegBase64: "AAAA"),
+            VisionImageInput(index: 1, title: "Bever klantenkaart", pixelWidth: 856, pixelHeight: 540, jpegBase64: "BBBB"),
+            VisionImageInput(index: 2, title: "Bever logo", pixelWidth: 700, pixelHeight: 450, jpegBase64: "CCCC"),
         ]
         let request = try makeGeminiDecisionVisualRankRequest(
             programName: "Bever",
@@ -630,7 +630,7 @@ final class GeminiTests: XCTestCase {
 
         // 3. Visual ranking (Interactions + Decision 1) for QR template describes right-side QR panel & square left artwork
         let candidates = [
-            ZenImageInput(index: 0, title: "Nordic Coffee badge", pixelWidth: 600, pixelHeight: 600, jpegBase64: "AAAA"),
+            VisionImageInput(index: 0, title: "Nordic Coffee badge", pixelWidth: 600, pixelHeight: 600, jpegBase64: "AAAA"),
         ]
         let rankReq = try makeGeminiVisualRankRequest(
             programName: "Nordic Coffee",
@@ -733,7 +733,7 @@ final class GeminiTests: XCTestCase {
             return XCTFail("Expected text extraction success")
         }
         XCTAssertFalse(text.contains("Considering queries"))
-        let queries = parseZenQueryPlan(from: text, fallbackProgramName: "Bever")
+        let queries = parseQueryPlan(from: text, fallbackProgramName: "Bever")
         XCTAssertEqual(queries, ["Bever klantenkaart", "Bever logo"])
     }
 

@@ -1,6 +1,6 @@
 import Foundation
 
-/// Controls per-image vision token allocation across providers (Gemini `resolution`, OpenAI `detail`).
+/// Controls per-image vision token allocation (Gemini `resolution`).
 public enum AIImageDetail: String, Equatable, Sendable {
     case low
     case high
@@ -17,8 +17,8 @@ public struct AIStructuredSchema {
     }
 }
 
-/// Shared, static system prompts and structured schemas used by both Direct Gemini and OpenCode Zen
-/// so prompt behavior stays consistent and prefix-cacheable across providers.
+/// Shared, static system prompts and structured schemas used by Gemini vision and search flows
+/// so prompt behavior stays consistent and prefix-cacheable.
 public enum AIPrompts {
     // MARK: - Query Planning
 
@@ -116,7 +116,7 @@ public enum AIPrompts {
         }
     }
 
-    public static func visualRankCandidateLabel(_ item: ZenImageInput) -> String {
+    public static func visualRankCandidateLabel(_ item: VisionImageInput) -> String {
         let ratio = item.pixelHeight > 0 ? String(format: "%.2f", Double(item.pixelWidth) / Double(item.pixelHeight)) : "?"
         let cleanTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let titlePart = cleanTitle.isEmpty ? "untitled" : cleanTitle
@@ -251,14 +251,4 @@ public enum AIPrompts {
         )
     }
 
-    // MARK: - Zen JSON Reminder Helper
-
-    public static func zenSystemPrompt(_ base: String, jsonFormatHint: String) -> String {
-        """
-        \(base)
-
-        Return only a valid JSON object matching this shape (no markdown fences or commentary):
-        \(jsonFormatHint)
-        """
-    }
 }

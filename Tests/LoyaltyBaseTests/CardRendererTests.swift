@@ -710,6 +710,64 @@ final class CardRendererTests: XCTestCase {
             XCTAssertEqual(decoded.first?.template, entry.template, "Card \(index) template mismatch")
         }
     }
+
+    func testMultiSheetNestedPocketBookletPDFPlacesCardsByCardIndex() throws {
+        let numbers = (1...14).map { String(format: "NESTED-%02d", $0) }
+        let a4 = PageMillimetres(width: 210, height: 297)
+        guard case let .pages(pages) = layoutCards(count: numbers.count, page: a4, template: .pocketPage, booklet: true) else {
+            return XCTFail("expected 2 nested booklet sheets")
+        }
+        XCTAssertEqual(pages.count, 2)
+
+        let pageW = points(fromMillimetres: a4.width)
+        let pageH = points(fromMillimetres: a4.height)
+        let photo = solidImage(width: 40, height: 40, red: 30, green: 90, blue: 180)
+        let scale = 300.0 / 72.0
+
+        for (sheetIndex, page) in pages.enumerated() {
+            let data = NSMutableData()
+            var box = CGRect(x: 0, y: 0, width: pageW, height: pageH)
+            let consumer = try XCTUnwrap(CGDataConsumer(data: data as CFMutableData))
+            let pdf = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &box, nil))
+
+            pdf.beginPDFPage(nil)
+            for placed in page.cards {
+                let rect = paperRect(placed.rect, imageableMinX: 0, imageableMaxY: pageH)
+                let face = CardFace(
+                    image: photo,
+                    memberName: "Alex Lind",
+                    expiryDisplay: "08/2028",
+                    displayNumber: numbers[placed.cardIndex]
+                )
+                drawCard(
+                    face,
+                    in: CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height),
+                    template: .pocketPage,
+                    rotation: placed.rotation,
+                    context: pdf
+                )
+            }
+            pdf.endPDFPage()
+            pdf.closePDF()
+
+            let sheetImage = try XCTUnwrap(rasterizePDF(data as Data, scale: scale))
+            for placed in page.cards {
+                let crop = CGRect(
+                    x: floor(points(fromMillimetres: placed.rect.x) * scale),
+                    y: floor(points(fromMillimetres: placed.rect.y) * scale),
+                    width: ceil(points(fromMillimetres: placed.rect.width) * scale),
+                    height: ceil(points(fromMillimetres: placed.rect.height) * scale)
+                )
+                let cardImage = try XCTUnwrap(sheetImage.cropping(to: crop))
+                let decoded = detectBarcodes(in: cardImage)
+                let expected = numbers[placed.cardIndex]
+                XCTAssertTrue(
+                    decoded.contains(expected),
+                    "Sheet \(sheetIndex) cardIndex \(placed.cardIndex) expected \(expected), decoded \(decoded)"
+                )
+            }
+        }
+    }
 }
 
 private func transparentImage(width: Int, height: Int) -> CGImage {

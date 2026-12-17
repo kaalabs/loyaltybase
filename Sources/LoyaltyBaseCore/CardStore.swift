@@ -17,6 +17,7 @@ public struct StoredCard: Codable, Equatable, Sendable {
     public var revision: Int64
     public var imageSha256: String
     public var imageByteCount: Int
+    public var sortOrder: Int?
 
     public init(
         id: UUID,
@@ -32,7 +33,8 @@ public struct StoredCard: Codable, Equatable, Sendable {
         updatedAt: Date,
         revision: Int64 = 0,
         imageSha256: String = "",
-        imageByteCount: Int = 0
+        imageByteCount: Int = 0,
+        sortOrder: Int? = nil
     ) {
         self.id = id
         self.programName = programName
@@ -48,6 +50,7 @@ public struct StoredCard: Codable, Equatable, Sendable {
         self.revision = revision
         self.imageSha256 = imageSha256
         self.imageByteCount = imageByteCount
+        self.sortOrder = sortOrder
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -65,6 +68,7 @@ public struct StoredCard: Codable, Equatable, Sendable {
         case revision
         case imageSha256
         case imageByteCount
+        case sortOrder
     }
 
     public init(from decoder: Decoder) throws {
@@ -83,6 +87,7 @@ public struct StoredCard: Codable, Equatable, Sendable {
         revision = try container.decodeIfPresent(Int64.self, forKey: .revision) ?? 0
         imageSha256 = try container.decodeIfPresent(String.self, forKey: .imageSha256) ?? ""
         imageByteCount = try container.decodeIfPresent(Int.self, forKey: .imageByteCount) ?? 0
+        sortOrder = try container.decodeIfPresent(Int.self, forKey: .sortOrder)
     }
 
     public var displayNumber: String {
@@ -122,7 +127,8 @@ public struct StoredCard: Codable, Equatable, Sendable {
             imageByteCount: imageByteCount,
             createdAt: createdAt,
             updatedAt: updatedAt,
-            revision: revision
+            revision: revision,
+            sortOrder: sortOrder
         )
     }
 }
@@ -150,6 +156,7 @@ final class CardEntity {
     var revision: Int64 = 0
     var imageSha256: String = ""
     var imageByteCount: Int = 0
+    var sortOrder: Int?
 
     init(
         id: UUID,
@@ -165,7 +172,8 @@ final class CardEntity {
         updatedAt: Date,
         revision: Int64 = 0,
         imageSha256: String = "",
-        imageByteCount: Int = 0
+        imageByteCount: Int = 0,
+        sortOrder: Int? = nil
     ) {
         self.id = id
         self.programName = programName
@@ -181,6 +189,7 @@ final class CardEntity {
         self.revision = revision
         self.imageSha256 = imageSha256
         self.imageByteCount = imageByteCount
+        self.sortOrder = sortOrder
     }
 }
 
@@ -559,6 +568,7 @@ public final class CardStore {
         let destination = imageURL(filename: filename)
         try FileManager.default.moveItem(at: tempImageURL, to: destination)
         let now = Date()
+        let nextSortOrder = try nextCustomSortOrder()
         let nextRevision = try bumpRevision()
         let entity = CardEntity(
             id: cardID,
@@ -574,7 +584,8 @@ public final class CardStore {
             updatedAt: now,
             revision: nextRevision,
             imageSha256: imageHash,
-            imageByteCount: imageByteCount
+            imageByteCount: imageByteCount,
+            sortOrder: nextSortOrder
         )
         context.insert(entity)
         try removeTombstone(id: cardID)
@@ -669,6 +680,7 @@ public final class CardStore {
         let cardID = UUID()
         let filename = try writeImage(image, id: cardID)
         let now = Date()
+        let nextSortOrder = try nextCustomSortOrder()
         let nextRevision = try bumpRevision()
         let entity = CardEntity(
             id: cardID,
@@ -684,7 +696,8 @@ public final class CardStore {
             updatedAt: now,
             revision: nextRevision,
             imageSha256: imageHash,
-            imageByteCount: imageByteCount
+            imageByteCount: imageByteCount,
+            sortOrder: nextSortOrder
         )
         context.insert(entity)
         try removeTombstone(id: cardID)
@@ -697,6 +710,47 @@ public final class CardStore {
         }
         onRevisionChange?(nextRevision)
         return cardID
+    }
+
+    public func reorderCards(orderedIDs: [UUID]) throws {
+        let entities = try context.fetch(FetchDescriptor<CardEntity>())
+        guard !entities.isEmpty else { return }
+
+        let entityByID = Dictionary(uniqueKeysWithValues: entities.map { ($0.id, $0) })
+        var seen = Set<UUID>()
+        var finalOrder: [CardEntity] = []
+        finalOrder.reserveCapacity(entities.count)
+
+        for id in orderedIDs {
+            if seen.insert(id).inserted, let entity = entityByID[id] {
+                finalOrder.append(entity)
+            }
+        }
+
+        let remaining = entities
+            .filter { !seen.contains($0.id) }
+            .sorted { sortBefore(storedCard($0), storedCard($1)) }
+        finalOrder.append(contentsOf: remaining)
+
+        let hasChange = finalOrder.enumerated().contains { index, entity in
+            entity.sortOrder != index
+        }
+        guard hasChange else { return }
+
+        let now = Date()
+        let nextRevision = try bumpRevision()
+        for (index, entity) in finalOrder.enumerated() where entity.sortOrder != index {
+            entity.sortOrder = index
+            entity.updatedAt = now
+            entity.revision = nextRevision
+        }
+        do {
+            try context.save()
+        } catch {
+            context.rollback()
+            throw error
+        }
+        onRevisionChange?(nextRevision)
     }
 
     public func delete(ids: [UUID]) throws {
@@ -861,6 +915,14 @@ public final class CardStore {
         )
     }
 
+    private func nextCustomSortOrder() throws -> Int? {
+        let existing = try context.fetch(FetchDescriptor<CardEntity>())
+        guard let maxOrder = existing.compactMap(\.sortOrder).max() else {
+            return nil
+        }
+        return maxOrder + 1
+    }
+
     private func storedCard(_ entity: CardEntity) -> StoredCard {
         StoredCard(
             id: entity.id,
@@ -876,7 +938,8 @@ public final class CardStore {
             updatedAt: entity.updatedAt,
             revision: entity.revision,
             imageSha256: entity.imageSha256,
-            imageByteCount: entity.imageByteCount
+            imageByteCount: entity.imageByteCount,
+            sortOrder: entity.sortOrder
         )
     }
 
@@ -900,6 +963,16 @@ private func fileExtension(forImageFilename filename: String) -> String {
 }
 
 private func sortBefore(_ lhs: StoredCard, _ rhs: StoredCard) -> Bool {
+    switch (lhs.sortOrder, rhs.sortOrder) {
+    case let (left?, right?) where left != right:
+        return left < right
+    case (_?, nil):
+        return true
+    case (nil, _?):
+        return false
+    default:
+        break
+    }
     let program = lhs.programName.localizedStandardCompare(rhs.programName)
     if program != .orderedSame {
         return program == .orderedAscending

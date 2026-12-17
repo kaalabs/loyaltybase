@@ -1,3 +1,4 @@
+#if RemoteAccess
 import AppKit
 import LoyaltyBaseCore
 import LoyaltyBaseServer
@@ -321,3 +322,4 @@ struct RemoteAccessSettingsView: View {
         }
     }
 }
+#endif

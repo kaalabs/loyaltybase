@@ -46,6 +46,7 @@ public struct CardSyncDTO: Codable, Equatable, Sendable, Identifiable {
     public var createdAt: Date
     public var updatedAt: Date
     public var revision: Int64
+    public var sortOrder: Int?
 
     public init(
         id: UUID,
@@ -61,7 +62,8 @@ public struct CardSyncDTO: Codable, Equatable, Sendable, Identifiable {
         imageByteCount: Int,
         createdAt: Date,
         updatedAt: Date,
-        revision: Int64
+        revision: Int64,
+        sortOrder: Int? = nil
     ) {
         self.id = id
         self.programName = programName
@@ -77,6 +79,7 @@ public struct CardSyncDTO: Codable, Equatable, Sendable, Identifiable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.revision = revision
+        self.sortOrder = sortOrder
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -94,6 +97,7 @@ public struct CardSyncDTO: Codable, Equatable, Sendable, Identifiable {
         case createdAt
         case updatedAt
         case revision
+        case sortOrder
     }
 
     public init(from decoder: Decoder) throws {
@@ -112,6 +116,7 @@ public struct CardSyncDTO: Codable, Equatable, Sendable, Identifiable {
         createdAt = try container.decode(Date.self, forKey: .createdAt)
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
         revision = try container.decode(Int64.self, forKey: .revision)
+        sortOrder = try container.decodeIfPresent(Int.self, forKey: .sortOrder)
     }
 
     public var displayNumber: String {

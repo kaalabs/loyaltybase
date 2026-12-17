@@ -118,19 +118,17 @@ final class CardPrintView: NSView {
         let imageable = info.imageablePageBounds
         let minX = imageable.minX
         let maxY = imageable.maxY
-        var cardIndex = pages.prefix(pageIndex).reduce(0) { $0 + $1.cards.count }
 
         for placed in page.cards {
-            guard faces.indices.contains(cardIndex) else { return }
+            guard faces.indices.contains(placed.cardIndex) else { continue }
             let rect = paperRect(placed.rect, imageableMinX: minX, imageableMaxY: maxY)
             drawCard(
-                faces[cardIndex],
+                faces[placed.cardIndex],
                 in: CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height),
                 template: template,
                 rotation: placed.rotation,
                 context: context
             )
-            cardIndex += 1
             strokeMarks(placed.cropMarks, gray: 0, imageableMinX: minX, imageableMaxY: maxY, context: context)
         }
 

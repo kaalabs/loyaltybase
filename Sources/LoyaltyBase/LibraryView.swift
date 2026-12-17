@@ -63,6 +63,20 @@ final class LibrarySession: ObservableObject {
         }
     }
 
+    func moveCards(fromOffsets source: IndexSet, toOffset destination: Int) {
+        guard let store else { return }
+        var reordered = cards
+        reordered.move(fromOffsets: source, toOffset: destination)
+        let orderedIDs = reordered.map(\.id)
+        guard orderedIDs != cards.map(\.id) else { return }
+        do {
+            try store.reorderCards(orderedIDs: orderedIDs)
+            cards = try store.allCards()
+        } catch {
+            errorMessage = Copy.reorderFailed
+        }
+    }
+
     func triggerNewCard() {
         onNewCard?()
     }
@@ -162,6 +176,7 @@ struct LibraryView: View {
                                     }
                                 }
                         }
+                        .onMove(perform: moveCards)
                     }
                     .onDeleteCommand {
                         requestDelete(selectedCards)
@@ -305,6 +320,10 @@ struct LibraryView: View {
         }
     }
 
+    private func moveCards(fromOffsets source: IndexSet, toOffset destination: Int) {
+        session.moveCards(fromOffsets: source, toOffset: destination)
+    }
+
     private func row(_ card: StoredCard) -> some View {
         HStack(spacing: 8) {
             thumbnail(for: card, width: 85.60)
@@ -313,7 +332,14 @@ struct LibraryView: View {
                 Text(card.memberName)
                     .foregroundStyle(.secondary)
             }
+            Spacer(minLength: 4)
+            Image(systemName: "line.3.horizontal")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .opacity(hoveredCardID == card.id ? 1 : 0.35)
+                .accessibilityHidden(true)
         }
+        .help("Drag to reorder cards for printing")
     }
 
     private func detail(for card: StoredCard, selectedCount: Int, candidates: [PrintCandidate]) -> some View {

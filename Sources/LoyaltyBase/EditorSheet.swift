@@ -73,7 +73,6 @@ struct EditorSheet: View {
     @State private var hasGeminiKey = false
     @State private var useAISearch = false
     @State private var aiModelName = GeminiPreferences.selectedVisionModel.name
-    @State private var aiProviderName = "Gemini"
     @State private var geminiImageModelName = GeminiPreferences.selectedImageModel.name
     @State private var decodedImages: [URL: CGImage] = [:]
     @State private var chosenImage: CGImage?
@@ -157,10 +156,10 @@ struct EditorSheet: View {
                         .controlSize(.small)
                         .disabled(!hasAIKey)
                         .help(hasAIKey
-                            ? "Use \(aiProviderName) to refine web queries and visually rank card graphics"
+                            ? "Use Gemini to refine web queries and visually rank card graphics"
                             : Copy.aiKeyMissingHelp)
                     if !hasAIKey {
-                        Text("— add Gemini or OpenCode Zen key in Settings")
+                        Text("— add Gemini API key in Settings")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -512,10 +511,8 @@ struct EditorSheet: View {
         hasAIKey = available
         if let backend {
             aiModelName = backend.modelDisplayName
-            aiProviderName = backend.providerDisplayName
         } else {
             aiModelName = GeminiPreferences.selectedVisionModel.name
-            aiProviderName = "Gemini"
         }
     }
 
@@ -1394,7 +1391,7 @@ struct EditorSheet: View {
             }
 
             let previewTemplate = editor.draft.template
-            let visionInputs: [ZenImageInput] = await Task.detached(priority: .userInitiated) {
+            let visionInputs: [VisionImageInput] = await Task.detached(priority: .userInitiated) {
                 rawCandidates.compactMap { item in
                     guard let jpeg = makeCardPreviewThumbnailJPEG(
                         item.image,
@@ -1403,7 +1400,7 @@ struct EditorSheet: View {
                         expiryDisplay: previewExpiry,
                         cardTemplate: previewTemplate
                     ) else { return nil }
-                    return ZenImageInput(
+                    return VisionImageInput(
                         index: item.index,
                         title: item.title,
                         pixelWidth: item.image.width,

@@ -88,10 +88,10 @@ public struct EditorModel: Equatable, Sendable {
         chosen = prepared
     }
 
-    /// Reorders slots by OpenCode Zen's visual ranking over the downloaded slots, marks the best
+    /// Reorders slots by AI visual ranking over the downloaded slots, marks the best
     /// graphic as the AI pick, auto-selects it as `chosen`, and returns the selected slot's URL.
     @discardableResult
-    public mutating func applyAIRanking(_ ranking: [ZenRankedCandidate], downloadedIndices: [Int]) -> URL? {
+    public mutating func applyAIRanking(_ ranking: [RankedCandidate], downloadedIndices: [Int]) -> URL? {
         var scoreBySlotIndex: [Int: (score: Int, reason: String)] = [:]
         var rankOrder: [Int] = []
         for entry in ranking {

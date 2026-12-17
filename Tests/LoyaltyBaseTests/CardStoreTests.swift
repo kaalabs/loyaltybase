@@ -168,4 +168,45 @@ final class CardStoreTests: XCTestCase {
         XCTAssertEqual(updated.template, .barcode)
         XCTAssertEqual(updated.payload, "453922180041")
     }
+
+    func testReorderCardsPersistsAcrossReopenAndPreservesOrderOnEditAddDelete() throws {
+        let (store, directory) = try temporaryStore()
+        let harborID = try store.save(draft: draft("Harbor", "Alex"), image: pngImage(), replacing: nil)
+        let alphaID = try store.save(draft: draft("Alpha", "Mia"), image: pngImage(), replacing: nil)
+        let northwindID = try store.save(draft: draft("Northwind", "Zoe"), image: pngImage(), replacing: nil)
+
+        // Default alphabetical order before any custom reorder.
+        XCTAssertEqual(try store.allCards().map(\.id), [alphaID, harborID, northwindID])
+
+        // Reorder to [Northwind, Alpha, Harbor] and verify persistence across reopening the store.
+        try store.reorderCards(orderedIDs: [northwindID, alphaID, harborID])
+        XCTAssertEqual(try store.allCards().map(\.id), [northwindID, alphaID, harborID])
+        XCTAssertEqual(try store.allCards().map(\.sortOrder), [0, 1, 2])
+
+        let reopened = try CardStore(directory: directory)
+        XCTAssertEqual(try reopened.allCards().map(\.id), [northwindID, alphaID, harborID])
+        XCTAssertEqual(try reopened.allCards().map(\.sortOrder), [0, 1, 2])
+
+        // Editing a card keeps its custom position regardless of its new alphabetical name.
+        _ = try reopened.save(draft: draft("Zeta", "Mia", number: "9999"), keepingExistingImageFor: alphaID)
+        XCTAssertEqual(try reopened.allCards().map(\.id), [northwindID, alphaID, harborID])
+
+        _ = try reopened.save(draft: draft("Aardvark", "Zoe"), image: jpegImage(), replacing: northwindID)
+        XCTAssertEqual(try reopened.allCards().map(\.id), [northwindID, alphaID, harborID])
+
+        // Adding a new card after custom ordering appends it to the end.
+        let addedID = try reopened.save(draft: draft("AAA First Alphabetically", "Sam"), image: pngImage(), replacing: nil)
+        XCTAssertEqual(try reopened.allCards().map(\.id), [northwindID, alphaID, harborID, addedID])
+        XCTAssertEqual(try reopened.allCards().map(\.sortOrder), [0, 1, 2, 3])
+
+        // Deleting a card preserves the relative order of remaining cards.
+        try reopened.delete(ids: [alphaID])
+        XCTAssertEqual(try reopened.allCards().map(\.id), [northwindID, harborID, addedID])
+
+        // Reordering with a partial ID list places specified cards first and appends remaining cards.
+        try reopened.reorderCards(orderedIDs: [addedID])
+        let finalStore = try CardStore(directory: directory)
+        XCTAssertEqual(try finalStore.allCards().map(\.id), [addedID, northwindID, harborID])
+        XCTAssertEqual(try finalStore.allCards().map(\.sortOrder), [0, 1, 2])
+    }
 }

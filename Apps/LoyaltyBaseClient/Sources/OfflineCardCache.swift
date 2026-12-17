@@ -133,6 +133,16 @@ final class OfflineCardCache {
 
     private static func sortedCards(_ cards: [CardSyncDTO]) -> [CardSyncDTO] {
         cards.sorted { lhs, rhs in
+            switch (lhs.sortOrder, rhs.sortOrder) {
+            case let (left?, right?) where left != right:
+                return left < right
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                break
+            }
             let program = lhs.programName.localizedStandardCompare(rhs.programName)
             if program != .orderedSame {
                 return program == .orderedAscending

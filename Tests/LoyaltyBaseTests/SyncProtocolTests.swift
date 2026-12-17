@@ -82,8 +82,9 @@ final class SyncProtocolTests: XCTestCase {
         let decodedLegacy = try SyncJSONCoding.makeDecoder().decode(CardSyncDTO.self, from: legacyCardJSON)
         XCTAssertEqual(decodedLegacy.template, .barcode)
         XCTAssertEqual(decodedLegacy.payload, "453922180041")
+        XCTAssertNil(decodedLegacy.sortOrder)
 
-        // QR CardSyncDTO round-trips template and preserves exact whitespace in payload
+        // QR CardSyncDTO round-trips template, sortOrder, and preserves exact whitespace in payload
         let qrCard = CardSyncDTO(
             id: UUID(),
             programName: "QR Cafe",
@@ -98,12 +99,14 @@ final class SyncProtocolTests: XCTestCase {
             imageByteCount: 256,
             createdAt: created,
             updatedAt: updated,
-            revision: 10
+            revision: 10,
+            sortOrder: 3
         )
         let qrData = try SyncJSONCoding.makeEncoder().encode(qrCard)
         let decodedQR = try SyncJSONCoding.makeDecoder().decode(CardSyncDTO.self, from: qrData)
         XCTAssertEqual(decodedQR, qrCard)
         XCTAssertEqual(decodedQR.payload, "MEMBER 1234 5678")
+        XCTAssertEqual(decodedQR.sortOrder, 3)
     }
 
     func testServerInfoAndPairClaimRoundTrip() throws {

@@ -71,7 +71,7 @@ final class PrintTemplateAccessoryController: NSViewController, NSPrintPanelAcce
         bookletCheckbox.target = self
         bookletCheckbox.action = #selector(bookletSelectionChanged(_:))
         bookletCheckbox.state = .off
-        bookletCheckbox.toolTip = "Arrange 4 pocket pages on one A4 sheet so folding it twice in half forms an upright booklet."
+        bookletCheckbox.toolTip = "Arrange 4 pocket pages per A4 sheet so folding each sheet twice in half and nesting them in order forms a single upright booklet."
 
         summaryLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         summaryLabel.textColor = .secondaryLabelColor
@@ -213,7 +213,10 @@ final class PrintTemplateAccessoryController: NSViewController, NSPrintPanelAcce
             let pageWord = pagesPerSheet == 1 ? "page" : "pages"
             let cardWord = cardsPerPage == 1 ? "card" : "cards"
             if summary.isBooklet {
-                return "Booklet: \(pagesPerSheet) \(pageWord)/sheet (2 × 2) • \(cardsPerPage) \(cardWord)/page • \(summary.sheetCount) \(sheetWord)\nFold horizontally (blank sides together), then vertically, and trim right & bottom edges."
+                let instructions = summary.sheetCount > 1
+                    ? "Fold each sheet horizontally (blank sides together), then vertically, nest in order (sheet 1 outside), and trim right & bottom edges."
+                    : "Fold horizontally (blank sides together), then vertically, and trim right & bottom edges."
+                return "Booklet: \(pagesPerSheet) \(pageWord)/sheet (2 × 2) • \(cardsPerPage) \(cardWord)/page • \(summary.sheetCount) \(sheetWord)\n\(instructions)"
             }
             return "\(pagesPerSheet) template \(pageWord)/sheet (\(summary.sheetColumns) × \(summary.sheetRows)) • \(cardsPerPage) \(cardWord)/page • \(summary.sheetCount) \(sheetWord)"
         }
