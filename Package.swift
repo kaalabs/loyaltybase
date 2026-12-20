@@ -30,8 +30,7 @@ let package = Package(
         ),
         .testTarget(
             name: "LoyaltyBaseTests",
-            dependencies: ["LoyaltyBaseCore", "LoyaltyBaseServer"],
-            resources: [.process("Fixtures")]
+            dependencies: ["LoyaltyBaseCore", "LoyaltyBaseServer"]
         ),
     ]
 )

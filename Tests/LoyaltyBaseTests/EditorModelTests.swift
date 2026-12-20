@@ -8,19 +8,19 @@ final class EditorModelTests: XCTestCase {
         return model
     }
 
-    func testBlankTokenDoesNotClearTheGrid() {
+    func testBlankAPIKeyDoesNotClearTheGrid() {
         var model = model()
         model.slots = [DownloadSlot(result: ImageSearchResult(title: "Card", imageURL: URL(string: "https://example.com/a.jpg")!), prepared: nil, failed: false)]
-        XCTAssertNil(model.beginSearch(token: "  "))
-        XCTAssertEqual(model.searchMessage, "Add a Brave Search API token in Settings to search for card images.")
+        XCTAssertNil(model.beginSearch(apiKey: "  "))
+        XCTAssertEqual(model.searchMessage, "Add a Gemini API key in Settings to search for card images.")
         XCTAssertEqual(model.slots.count, 1)
     }
 
     func testBeginSearchClearsPreviousSearchMessage() {
         var model = model()
         model.searchMessage = Copy.tokenMissing
-        let request = model.beginSearch(token: "valid-token")
-        XCTAssertNotNil(request)
+        let program = model.beginSearch(apiKey: "AIzaValidKey")
+        XCTAssertEqual(program, "Northwind")
         XCTAssertNil(model.searchMessage)
     }
 

@@ -36,7 +36,7 @@ final class TokenStoreTests: XCTestCase {
 
     func testKeychainRoundTrip() throws {
         let service = "app.loyaltybase.LoyaltyBase.tests.\(UUID().uuidString)"
-        let store = KeychainTokenStore(service: service, account: "brave-search-token")
+        let store = KeychainTokenStore(service: service, account: "gemini-api-key")
         defer { try? store.deleteToken() }
         try store.writeToken("abc")
         XCTAssertEqual(try store.readToken(), "abc")

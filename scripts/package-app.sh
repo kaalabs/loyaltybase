@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 bump_mode="build"
 explicit_version=""
 remote_access=0
+create_dmg=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -37,6 +38,10 @@ while [ $# -gt 0 ]; do
             remote_access=0
             shift
             ;;
+        --dmg)
+            create_dmg=1
+            shift
+            ;;
         -h|--help)
             cat <<'EOF'
 Usage: scripts/package-app.sh [options]
@@ -47,6 +52,7 @@ Options:
   --no-bump                         Package without changing scripts/Info.plist
   --remote-access                   Include built-in Tailscale remote access server and helper
   --no-remote-access                Exclude remote access functionality (default)
+  --dmg                             Also package a compressed LoyaltyBase-<version>.dmg disk image
 EOF
             exit 0
             ;;
@@ -145,4 +151,25 @@ if [ "$remote_access" -eq 1 ]; then
     echo "Packaged LoyaltyBase.app $(./scripts/bump-version.sh show) (RemoteAccess enabled)"
 else
     echo "Packaged LoyaltyBase.app $(./scripts/bump-version.sh show) (RemoteAccess disabled)"
+fi
+
+if [ "$create_dmg" -eq 1 ]; then
+    marketing_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' scripts/Info.plist)"
+    dmg_path="LoyaltyBase-${marketing_version}.dmg"
+    dmg_staging="$tmp_dir/dmg-root"
+    mkdir -p "$dmg_staging"
+    cp -R LoyaltyBase.app "$dmg_staging/LoyaltyBase.app"
+    ln -s /Applications "$dmg_staging/Applications"
+    rm -f "$dmg_path"
+    hdiutil create \
+        -volname "LoyaltyBase ${marketing_version}" \
+        -srcfolder "$dmg_staging" \
+        -ov \
+        -format UDZO \
+        -imagekey zlib-level=9 \
+        "$dmg_path" >/dev/null
+    if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+        codesign --force --sign "$CODESIGN_IDENTITY" "$dmg_path"
+    fi
+    echo "Packaged $dmg_path"
 fi

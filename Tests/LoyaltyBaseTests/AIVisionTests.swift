@@ -22,37 +22,6 @@ final class AIVisionTests: XCTestCase {
         XCTAssertEqual(salvaged.map(\.index), [2, 0])
     }
 
-    func testParseQueryPlanDeduplicatesCapsAndFallsBack() {
-        let fenced = """
-        Here are the best queries:
-        ```json
-        {"queries":["  IKEA Family card ","ikea family card","IKEA Family lidmaatschapskaart","IKEA card graphic","Extra fourth"]}
-        ```
-        """
-        XCTAssertEqual(
-            parseQueryPlan(from: fenced, fallbackProgramName: "IKEA Family"),
-            ["IKEA Family card", "IKEA Family lidmaatschapskaart", "IKEA card graphic"]
-        )
-        XCTAssertEqual(
-            parseQueryPlan(from: "not json at all", fallbackProgramName: "IKEA Family"),
-            ["IKEA Family loyalty card"]
-        )
-
-        // Translated/autocorrected single-word queries ("beaver" for "bever") are dropped,
-        // and stray quotes are stripped so Brave Image Search stays accurate.
-        let translated = #"{"queries":["beaver loyalty card","\"Bever\" klantenkaart","beaver rewards card","\"Bever\" logo"]}"#
-        XCTAssertEqual(
-            parseQueryPlan(from: translated, fallbackProgramName: "bever"),
-            ["Bever klantenkaart", "Bever logo"]
-        )
-
-        let allTranslated = #"{"queries":["beaver loyalty card","beaver card"]}"#
-        XCTAssertEqual(
-            parseQueryPlan(from: allTranslated, fallbackProgramName: "bever"),
-            ["bever loyalty card"]
-        )
-    }
-
     func testParseVisualRankingValidatesClampsAndSorts() throws {
         let text = """
         ```json

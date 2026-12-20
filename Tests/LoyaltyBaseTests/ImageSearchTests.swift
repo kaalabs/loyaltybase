@@ -5,50 +5,108 @@ import XCTest
 @testable import LoyaltyBaseCore
 
 final class ImageSearchTests: XCTestCase {
-    func testRequestShape() {
-        let request = makeImageSearchRequest(programName: "Northwind Market", token: "secret")
-        XCTAssertEqual(request.token, "secret")
-        XCTAssertEqual(request.timeout, 20)
-        XCTAssertEqual(request.url.host, "api.search.brave.com")
-        XCTAssertEqual(request.url.path, "/res/v1/images/search")
-        let items = URLComponents(url: request.url, resolvingAgainstBaseURL: false)!.queryItems!
-        XCTAssertEqual(items.first { $0.name == "q" }?.value, "Northwind Market loyalty card")
-        XCTAssertEqual(items.first { $0.name == "count" }?.value, "12")
-        XCTAssertEqual(items.first { $0.name == "country" }?.value, "ALL")
-        XCTAssertEqual(items.first { $0.name == "safesearch" }?.value, "strict")
-        XCTAssertEqual(items.first { $0.name == "spellcheck" }?.value, "false")
-        XCTAssertNil(items.first { $0.name == "search_lang" })
-        XCTAssertEqual(braveUserAgent, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15")
+    func testUserAgentAndURLFiltering() {
+        XCTAssertTrue(webImageUserAgent.contains("Safari/"))
+        XCTAssertTrue(isLikelyDownloadableRasterImageURL(URL(string: "https://cdn.example.com/card.png")!))
+        XCTAssertTrue(isLikelyDownloadableRasterImageURL(URL(string: "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Logo.svg/800px-Logo.svg.png")!))
+        XCTAssertTrue(isLikelyDownloadableRasterImageURL(URL(string: "http://example.com/media/loyalty-card")!))
+
+        // Rejects non-HTTP, SVGs, favicons, and tracking pixels
+        XCTAssertFalse(isLikelyDownloadableRasterImageURL(URL(string: "file:///etc/passwd")!))
+        XCTAssertFalse(isLikelyDownloadableRasterImageURL(URL(string: "data:image/png;base64,iVBORw0KGgo=")!))
+        XCTAssertFalse(isLikelyDownloadableRasterImageURL(URL(string: "ftp://example.com/card.jpg")!))
+        XCTAssertFalse(isLikelyDownloadableRasterImageURL(URL(string: "https://example.com/logo.svg")!))
+        XCTAssertFalse(isLikelyDownloadableRasterImageURL(URL(string: "https://example.com/favicon.ico")!))
+        XCTAssertFalse(isLikelyDownloadableRasterImageURL(URL(string: "https://www.facebook.com/tr?id=123")!))
+        XCTAssertFalse(isLikelyDownloadableRasterImageURL(URL(string: "https://stats.doubleclick.net/pixel.png")!))
+        XCTAssertFalse(isLikelyDownloadableRasterImageURL(URL(string: "https://example.com/1x1/spacer.gif")!))
     }
 
-    func testFixtureOmitsResultsWithoutAURL() throws {
-        let body = try Data(contentsOf: fixture("brave-success.json"))
-        guard case let .success(results, message) = interpretImageSearch(status: 200, body: body) else {
-            return XCTFail("expected success")
-        }
-        XCTAssertEqual(results.map(\.imageURL.absoluteString), ["https://example.com/card.jpg"])
-        XCTAssertNil(message)
+    func testExtractImageCandidatesFromHTMLExtractsOGJSONLDAndBrandImages() throws {
+        let pageURL = URL(string: "https://www.bever.nl/bever-card.html")!
+        let html = """
+        <!doctype html>
+        <html>
+        <head>
+          <meta property="og:image" content="/media/bever-card-hero.jpg?w=1200&amp;q=80">
+          <meta name="twitter:image" content="https://cdn.bever.nl/social/bever-card.png">
+          <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">
+          <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "Organization",
+            "name": "Bever",
+            "logo": { "@type": "ImageObject", "url": "https://cdn.bever.nl/brand/bever-logo.png" }
+          }
+          </script>
+        </head>
+        <body>
+          <img src="/assets/bever-logo.svg" alt="Bever SVG logo">
+          <img src="/assets/pixel.gif" width="1" height="1" alt="tracker">
+          <img
+            src="/media/small-card.png"
+            srcset="/media/card-400.png 400w, //cdn.bever.nl/media/bever-klantenkaart-1200.png 1200w"
+            alt="Bever klantenkaart"
+          >
+          <img src="/photos/random-mountain.jpg" alt="Mountain hike">
+        </body>
+        </html>
+        """
+
+        let results = extractImageCandidatesFromHTML(
+            html,
+            pageURL: pageURL,
+            pageTitle: "Bever Card",
+            programName: "Bever",
+            cardTemplate: .barcode,
+            limit: 8
+        )
+        let urls = results.map(\.imageURL.absoluteString)
+        XCTAssertTrue(urls.contains("https://cdn.bever.nl/brand/bever-logo.png"), "Should extract JSON-LD logo")
+        XCTAssertTrue(urls.contains("https://www.bever.nl/media/bever-card-hero.jpg?w=1200&q=80"), "Should resolve relative og:image and unescape &amp;")
+        XCTAssertTrue(urls.contains("https://cdn.bever.nl/social/bever-card.png"), "Should extract twitter:image")
+        XCTAssertTrue(urls.contains("https://cdn.bever.nl/media/bever-klantenkaart-1200.png"), "Should pick highest-res raster srcset candidate and resolve protocol-relative URL")
+        XCTAssertTrue(urls.contains("https://www.bever.nl/icons/apple-touch-icon.png"), "Should extract apple-touch-icon")
+        XCTAssertFalse(urls.contains(where: { $0.hasSuffix(".svg") }), "Should exclude raw SVG URLs")
+        XCTAssertFalse(urls.contains(where: { $0.contains("pixel.gif") }), "Should exclude 1x1 tracking pixels")
+        XCTAssertFalse(urls.contains(where: { $0.contains("random-mountain") }), "Should exclude unrelated non-brand images")
+        XCTAssertTrue(results.allSatisfy { $0.sourcePageURL == pageURL })
+
+        // QR template boosts apple-touch-icon relative to barcode template
+        let qrResults = extractImageCandidatesFromHTML(
+            html,
+            pageURL: pageURL,
+            pageTitle: "Bever Card",
+            programName: "Bever",
+            cardTemplate: .qrCode,
+            limit: 8
+        )
+        XCTAssertTrue(qrResults.map(\.imageURL.absoluteString).contains("https://www.bever.nl/icons/apple-touch-icon.png"))
     }
 
-    func testStrictWarningFixture() throws {
-        let body = try Data(contentsOf: fixture("brave-strict.json"))
-        guard case let .success(results, message) = interpretImageSearch(status: 200, body: body) else {
-            return XCTFail("expected success")
-        }
-        XCTAssertTrue(results.isEmpty)
-        XCTAssertEqual(message, "No card images found. Strict safe search hid results for this search.")
-    }
-
-    func testEmptyWithoutWarningAndHTTPFailure() {
-        let empty = #"{"query":{"show_strict_warning":false},"results":[]}"#.data(using: .utf8)!
-        guard case let .success(_, message) = interpretImageSearch(status: 200, body: empty) else {
-            return XCTFail("expected success")
-        }
-        XCTAssertEqual(message, "No card images found. Change the program name and search again.")
-        guard case let .failure(failed) = interpretImageSearch(status: 500, body: Data()) else {
-            return XCTFail("expected failure")
-        }
-        XCTAssertEqual(failed, "The image search failed. Check the connection and try again.")
+    func testExtractImageCandidatesFromHTMLHandlesWikimediaPNGThumbnails() {
+        let pageURL = URL(string: "https://commons.wikimedia.org/wiki/File:Albert_Heijn_Logo.svg")!
+        let html = """
+        <html>
+        <head>
+          <meta property="og:image" content="https://upload.wikimedia.org/wikipedia/commons/thumb/e/eb/Albert_Heijn_Logo.svg/1200px-Albert_Heijn_Logo.svg.png">
+        </head>
+        <body>
+          <img src="https://upload.wikimedia.org/wikipedia/commons/e/eb/Albert_Heijn_Logo.svg" alt="SVG original">
+          <img src="https://upload.wikimedia.org/wikipedia/commons/thumb/e/eb/Albert_Heijn_Logo.svg/640px-Albert_Heijn_Logo.svg.png" alt="Albert Heijn Logo">
+        </body>
+        </html>
+        """
+        let results = extractImageCandidatesFromHTML(
+            html,
+            pageURL: pageURL,
+            pageTitle: "Albert Heijn Logo",
+            programName: "Albert Heijn"
+        )
+        XCTAssertEqual(results.map(\.imageURL.absoluteString), [
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/e/eb/Albert_Heijn_Logo.svg/1200px-Albert_Heijn_Logo.svg.png",
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/e/eb/Albert_Heijn_Logo.svg/640px-Albert_Heijn_Logo.svg.png",
+        ])
     }
 
     func testMergeImageSearchResultsInterleavesAndDeduplicates() {
@@ -79,11 +137,17 @@ final class ImageSearchTests: XCTestCase {
         let beveragesTitle = ImageSearchResult(title: "Beverages Club Card", imageURL: URL(string: "https://example.com/beverages.jpg")!)
         let beverTitle = ImageSearchResult(title: "Bever Klantenkaart", imageURL: URL(string: "https://cdn.example.com/card.jpg")!)
         let beverDomain = ImageSearchResult(title: "Outdoor Club Card", imageURL: URL(string: "https://www.bever.nl/media/card.png")!)
+        let beverSourcePage = ImageSearchResult(
+            title: "Club Card",
+            imageURL: URL(string: "https://cdn.shopify.com/assets/12345.png")!,
+            sourcePageURL: URL(string: "https://www.bever.nl/card")!
+        )
 
         XCTAssertFalse(matchesExactProgramName("bever", in: beaverTitle))
         XCTAssertFalse(matchesExactProgramName("bever", in: beveragesTitle))
         XCTAssertTrue(matchesExactProgramName("bever", in: beverTitle))
         XCTAssertTrue(matchesExactProgramName("bever", in: beverDomain))
+        XCTAssertTrue(matchesExactProgramName("bever", in: beverSourcePage))
 
         let merged = mergeImageSearchResults(
             [[beaverTitle, beveragesTitle, beverTitle, beverDomain]],
@@ -101,75 +165,25 @@ final class ImageSearchTests: XCTestCase {
         XCTAssertTrue(matchesExactProgramName("Stena Line", in: stenaSlug))
     }
 
-    func testLogoSearchRequestAndEnsureCleanLogoQuery() {
-        let logoReq = makeLogoSearchRequest(programName: "Bever", token: "secret")
-        let items = URLComponents(url: logoReq.url, resolvingAgainstBaseURL: false)!.queryItems!
-        XCTAssertEqual(items.first { $0.name == "q" }?.value, "Bever logo")
-        XCTAssertEqual(items.first { $0.name == "spellcheck" }?.value, "false")
-        XCTAssertEqual(items.first { $0.name == "count" }?.value, "12")
-
-        // Stray double quotes are stripped so Brave Image Search receives clean queries
-        let quotedReq = makeImageSearchRequest(rawQuery: "\"Bever\" klantenkaart", count: 12, token: "secret")
-        let quotedItems = URLComponents(url: quotedReq.url, resolvingAgainstBaseURL: false)!.queryItems!
-        XCTAssertEqual(quotedItems.first { $0.name == "q" }?.value, "Bever klantenkaart")
-
-        let appended = ensureCleanLogoQuery(in: ["Bever klantenkaart", "Bever card design"], programName: "Bever")
-        XCTAssertEqual(appended, ["Bever klantenkaart", "Bever card design", "Bever logo"])
-
-        let kept = ensureCleanLogoQuery(in: ["Bever klantenkaart", "Bever logo clean"], programName: "Bever")
-        XCTAssertEqual(kept, ["Bever klantenkaart", "Bever logo clean"])
-    }
-
     func testPreparePNGAndRejectGarbage() throws {
         let prepared = try XCTUnwrap(prepareImage(pngBytes()))
         XCTAssertEqual(prepared.fileExtension, "png")
         XCTAssertNil(prepareImage(Data("nope".utf8)))
     }
 
-    func testUsableResultsRejectsNonHTTPURLsAndHandlesOmittedResults() {
-        let mixed = #"""
-        {
-          "results": [
-            { "title": "Local", "properties": { "url": "file:///etc/passwd" } },
-            { "title": "Data", "properties": { "url": "data:image/png;base64,iVBORw0KGgo=" } },
-            { "title": "FTP", "properties": { "url": "ftp://example.com/card.jpg" } },
-            { "title": "Relative", "properties": { "url": "/images/card.jpg" } },
-            { "title": "HTTP", "properties": { "url": "http://example.com/one.jpg" } },
-            { "title": "HTTPS", "properties": { "url": "https://example.com/two.png" } }
-          ]
-        }
-        """#.data(using: .utf8)!
-        guard case let .success(results, message) = interpretImageSearch(status: 200, body: mixed) else {
-            return XCTFail("expected success")
-        }
-        XCTAssertNil(message)
-        XCTAssertEqual(results.map(\.imageURL.absoluteString), [
-            "http://example.com/one.jpg",
-            "https://example.com/two.png",
-        ])
-
-        let omittedStrict = #"{"query":{"show_strict_warning":true}}"#.data(using: .utf8)!
-        guard case let .success(strictResults, strictMessage) = interpretImageSearch(status: 200, body: omittedStrict) else {
-            return XCTFail("expected success when results key is omitted")
-        }
-        XCTAssertTrue(strictResults.isEmpty)
-        XCTAssertEqual(strictMessage, Copy.safeSearchHid)
-
-        let nullResults = #"{"query":{"show_strict_warning":false},"results":null}"#.data(using: .utf8)!
-        guard case let .success(emptyResults, emptyMessage) = interpretImageSearch(status: 200, body: nullResults) else {
-            return XCTFail("expected success when results is null")
-        }
-        XCTAssertTrue(emptyResults.isEmpty)
-        XCTAssertEqual(emptyMessage, Copy.noImages)
-    }
-
-    func testImageDownloadResponseValidation() {
+    func testImageDownloadAndHTMLResponseValidation() {
         XCTAssertTrue(isAcceptableImageDownload(status: 200, contentLength: -1))
         XCTAssertTrue(isAcceptableImageDownload(status: 206, contentLength: Int64(maxDownloadedImageBytes)))
         XCTAssertFalse(isAcceptableImageDownload(status: 200, contentLength: Int64(maxDownloadedImageBytes) + 1))
         XCTAssertFalse(isAcceptableImageDownload(status: 403, contentLength: 1024))
         XCTAssertFalse(isAcceptableImageDownload(status: 404, contentLength: 1024))
         XCTAssertFalse(isAcceptableImageDownload(status: 500, contentLength: -1))
+
+        XCTAssertTrue(isAcceptableHTMLResponse(status: 200, contentLength: -1, mimeType: "text/html"))
+        XCTAssertTrue(isAcceptableHTMLResponse(status: 200, contentLength: 120_000, mimeType: "application/xhtml+xml"))
+        XCTAssertFalse(isAcceptableHTMLResponse(status: 200, contentLength: 120_000, mimeType: "application/pdf"))
+        XCTAssertFalse(isAcceptableHTMLResponse(status: 200, contentLength: Int64(maxFetchedPageBytes * 5), mimeType: "text/html"))
+        XCTAssertFalse(isAcceptableHTMLResponse(status: 403, contentLength: 1024, mimeType: "text/html"))
     }
 
     func testDecodeImageAppliesAllEightEXIFOrientations() throws {
@@ -196,7 +210,6 @@ final class ImageSearchTests: XCTestCase {
     }
 
     private func asymmetricFourColorImage() -> CGImage {
-        // 4x2 image with distinct solid color in each 2x1 quadrant (non-square so axis swaps are caught)
         let width = 4
         let height = 2
         let context = CGContext(
@@ -208,16 +221,12 @@ final class ImageSearchTests: XCTestCase {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         )!
-        // Bottom-left: Red
         context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: 2, height: 1))
-        // Bottom-right: Green
         context.setFillColor(CGColor(red: 0, green: 1, blue: 0, alpha: 1))
         context.fill(CGRect(x: 2, y: 0, width: 2, height: 1))
-        // Top-left: Blue
         context.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
         context.fill(CGRect(x: 0, y: 1, width: 2, height: 1))
-        // Top-right: Yellow
         context.setFillColor(CGColor(red: 1, green: 1, blue: 0, alpha: 1))
         context.fill(CGRect(x: 2, y: 1, width: 2, height: 1))
         return context.makeImage()!
@@ -248,16 +257,6 @@ final class ImageSearchTests: XCTestCase {
         )!
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         return bytes
-    }
-
-    private func fixture(_ name: String) throws -> URL {
-        let file = URL(fileURLWithPath: name)
-        // `.process("Fixtures")` copies these JSON files to the test bundle root.
-        let url = Bundle.module.url(
-            forResource: file.deletingPathExtension().lastPathComponent,
-            withExtension: file.pathExtension
-        )
-        return try XCTUnwrap(url, "Missing test fixture \(name)")
     }
 
     private func pngBytes() -> Data {

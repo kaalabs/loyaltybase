@@ -7,7 +7,8 @@ final class GeminiTests: XCTestCase {
     func testCatalogDefaultsAndResolution() {
         XCTAssertEqual(GeminiCatalog.defaultVisionModelID, "gemini-4-hydrogen")
         XCTAssertEqual(GeminiCatalog.defaultImageModelID, "gemini-nano-banana-3")
-        XCTAssertEqual(GeminiCatalog.decisionModelID, "gemini-decision-1")
+        XCTAssertEqual(GeminiCatalog.decisionModelID, "gemini-decision-2")
+        XCTAssertEqual(GeminiCatalog.interactionsAPIRevision, "2026-05-20")
         XCTAssertEqual(
             GeminiCatalog.interactionsURL.absoluteString,
             "https://generativelanguage.googleapis.com/v1beta/interactions"
@@ -19,12 +20,19 @@ final class GeminiTests: XCTestCase {
 
         XCTAssertEqual(GeminiCatalog.resolveVisionModel(id: "").id, "gemini-4-hydrogen")
         XCTAssertEqual(GeminiCatalog.resolveVisionModel(id: "gemini-3.5-flash-lite").name, "Gemini 3.5 Flash-Lite")
+        XCTAssertEqual(GeminiCatalog.resolveVisionModel(id: "gemini-4-carbon").name, "Gemini 4 Carbon")
+        // Deprecated models automatically migrate to current replacements
+        XCTAssertEqual(GeminiCatalog.resolveVisionModel(id: "gemini-4-argon").id, "gemini-4-carbon")
+        XCTAssertEqual(GeminiCatalog.resolveVisionModel(id: "gemini-2.5-flash").id, "gemini-4-hydrogen")
+        XCTAssertEqual(GeminiCatalog.resolveVisionModel(id: "gemini-2.5-flash-lite").id, "gemini-3.5-flash-lite")
         XCTAssertEqual(GeminiCatalog.resolveVisionModel(id: "gemini-custom-test").name, "gemini-custom-test")
 
         XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "").id, "gemini-nano-banana-3")
         XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "").name, "Nano Banana 3")
-        XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "gemini-nano-banana-2.1").id, "gemini-nano-banana-3")
+        XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "gemini-nano-banana-2.1").id, "gemini-nano-banana-2.1")
+        XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "gemini-nano-banana-2.1").name, "Nano Banana 2.1")
         XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "gemini-3.1-flash-image").id, "gemini-nano-banana-3")
+        XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "imagen-4.0-generate-001").id, "gemini-nano-banana-3")
         XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "gemini-3-pro-image").name, "Nano Banana Pro")
         XCTAssertEqual(GeminiCatalog.resolveImageModel(id: "gemini-custom-image").name, "gemini-custom-image")
     }
@@ -63,20 +71,18 @@ final class GeminiTests: XCTestCase {
             "GEMINI_AI_API_KEY or GEMINI_API_KEY must be set when LOYALTYBASE_RUN_LIVE_GEMINI_TESTS=1"
         )
 
-        // 1. Query planning with gemini-4-hydrogen + structured JSON schema
-        let queryReq = try makeGeminiQueryPlanRequest(
+        // 1. Google-Search-grounded image discovery with gemini-4-hydrogen
+        let searchReq = try makeGeminiWebImageSearchRequest(
             programName: "Bever",
             modelID: GeminiCatalog.defaultVisionModelID,
             apiKey: resolved.key
         )
-        let (qStatus, qData) = try await performLive(queryReq)
-        let qTextResult = extractGeminiInteractionText(status: qStatus, body: qData)
-        guard case let .success(qText) = qTextResult else {
-            return XCTFail("Query plan failed HTTP \(qStatus): \(qTextResult) body=\(String(data: qData.prefix(500), encoding: .utf8) ?? "")")
+        let (qStatus, qData) = try await performLive(searchReq)
+        let searchResult = extractGeminiWebImageSearch(status: qStatus, body: qData, programName: "Bever")
+        guard case let .success(found) = searchResult else {
+            return XCTFail("Web image search failed HTTP \(qStatus): \(searchResult) body=\(String(data: qData.prefix(500), encoding: .utf8) ?? "")")
         }
-        let queries = parseQueryPlan(from: qText, fallbackProgramName: "Bever")
-        XCTAssertFalse(queries.isEmpty, "Expected planned queries, got: \(qText)")
-        XCTAssertTrue(queries.contains { $0.lowercased().contains("bever") }, "Expected exact brand spelling in \(queries)")
+        XCTAssertFalse(found.imageCandidates.isEmpty && found.sourcePages.isEmpty, "Expected grounded images or pages for Bever")
 
         // 2. Card extraction with gemini-4-hydrogen on a rendered ID-1 card
         let syntheticCard = renderCard(
@@ -151,8 +157,10 @@ final class GeminiTests: XCTestCase {
         return (status, data)
     }
 
-    func testQueryPlanRequestUsesInteractionsV1WithStructuredSchema() throws {
-        let request = try makeGeminiQueryPlanRequest(
+    func testWebImageSearchRequestUsesGoogleSearchToolAndStructuredSchema() throws {
+        XCTAssertThrowsError(try makeGeminiWebImageSearchRequest(programName: "   ", apiKey: "AIzaTestKey123"))
+
+        let request = try makeGeminiWebImageSearchRequest(
             programName: "Albert Heijn",
             modelID: "gemini-4-hydrogen",
             apiKey: "  AIzaTestKey123  "
@@ -160,12 +168,13 @@ final class GeminiTests: XCTestCase {
         XCTAssertEqual(request.url.absoluteString, "https://generativelanguage.googleapis.com/v1beta/interactions")
         XCTAssertEqual(request.headers["x-goog-api-key"], "AIzaTestKey123")
         XCTAssertEqual(request.headers["Content-Type"], "application/json")
+        XCTAssertEqual(request.headers["Api-Revision"], "2026-05-20")
 
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
         XCTAssertEqual(json["model"] as? String, "gemini-4-hydrogen")
         XCTAssertEqual(json["store"] as? Bool, false)
         let systemInstruction = try XCTUnwrap(json["system_instruction"] as? String)
-        let otherReq = try makeGeminiQueryPlanRequest(
+        let otherReq = try makeGeminiWebImageSearchRequest(
             programName: "Stena Line",
             modelID: "gemini-4-hydrogen",
             apiKey: "AIzaTestKey123"
@@ -176,6 +185,9 @@ final class GeminiTests: XCTestCase {
         let inputText = try XCTUnwrap(json["input"] as? String)
         XCTAssertTrue(inputText.contains("<program_name>Albert Heijn</program_name>"))
 
+        let tools = try XCTUnwrap(json["tools"] as? [[String: Any]])
+        XCTAssertEqual(tools.first?["type"] as? String, "google_search")
+
         let genConfig = try XCTUnwrap(json["generation_config"] as? [String: Any])
         XCTAssertEqual(genConfig["thinking_level"] as? String, "low")
         XCTAssertNil(genConfig["max_output_tokens"], "Gemini 4 should not set low hardcoded max_output_tokens")
@@ -184,14 +196,11 @@ final class GeminiTests: XCTestCase {
         XCTAssertEqual(format["type"] as? String, "text")
         XCTAssertEqual(format["mime_type"] as? String, "application/json")
         let schema = try XCTUnwrap(format["schema"] as? [String: Any])
-        XCTAssertEqual(schema["required"] as? [String], ["queries"])
+        XCTAssertEqual(schema["required"] as? [String], ["images", "pages"])
         XCTAssertEqual(schema["additionalProperties"] as? Bool, false)
-        let properties = try XCTUnwrap(schema["properties"] as? [String: [String: Any]])
-        XCTAssertEqual(properties["queries"]?["minItems"] as? Int, 2)
-        XCTAssertEqual(properties["queries"]?["maxItems"] as? Int, 2)
 
-        // Flash-Lite uses "minimal" thinking for lightweight query planning
-        let liteReq = try makeGeminiQueryPlanRequest(
+        // Flash-Lite uses "minimal" thinking for low-latency Google-grounded image search
+        let liteReq = try makeGeminiWebImageSearchRequest(
             programName: "Albert Heijn",
             modelID: "gemini-3.5-flash-lite",
             apiKey: "AIzaTestKey123"
@@ -199,6 +208,71 @@ final class GeminiTests: XCTestCase {
         let liteJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: liteReq.body) as? [String: Any])
         let liteConfig = try XCTUnwrap(liteJSON["generation_config"] as? [String: Any])
         XCTAssertEqual(liteConfig["thinking_level"] as? String, "minimal")
+
+        // QR template request guides discovery toward square marks/badges
+        let qrReq = try makeGeminiWebImageSearchRequest(
+            programName: "Albert Heijn",
+            cardTemplate: .qrCode,
+            modelID: "gemini-4-hydrogen",
+            apiKey: "AIzaTestKey123"
+        )
+        let qrJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: qrReq.body) as? [String: Any])
+        let qrSys = try XCTUnwrap(qrJSON["system_instruction"] as? String)
+        XCTAssertTrue(qrSys.contains("square left artwork panel"))
+    }
+
+    func testExtractGeminiWebImageSearchFiltersURLsMergesCitationsAndCapturesSuggestions() throws {
+        let body = #"""
+        {
+          "id": "v1_search_1",
+          "status": "completed",
+          "steps": [
+            {
+              "type": "google_search_call",
+              "id": "gs_1",
+              "arguments": {"queries": ["Bever klantenkaart", "Bever logo"]}
+            },
+            {
+              "type": "google_search_result",
+              "call_id": "gs_1",
+              "result": [
+                {
+                  "search_suggestions": "<div class=\"container\"><a href=\"https://www.google.com/search?q=Bever\">Bever</a></div>"
+                }
+              ]
+            },
+            {
+              "type": "model_output",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "{\"images\":[{\"title\":\"Beaver photo\",\"imageUrl\":\"https://example.com/beaver.jpg\",\"sourceUrl\":null},{\"title\":\"Bever SVG\",\"imageUrl\":\"https://www.bever.nl/logo.svg\",\"sourceUrl\":\"https://www.bever.nl\"},{\"title\":\"Bever Card\",\"imageUrl\":\"https://cdn.bever.nl/media/bever-card.png\",\"sourceUrl\":\"https://www.bever.nl/bever-card.html\"}],\"pages\":[{\"title\":\"Bever Card\",\"url\":\"https://www.bever.nl/bever-card.html\"}]}",
+                  "annotations": [
+                    {"type": "url_citation", "title": "Wikipedia Bever", "url": "https://nl.wikipedia.org/wiki/Bever_(winkel)"}
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+        """#.data(using: .utf8)!
+
+        guard case let .success(output) = extractGeminiWebImageSearch(status: 200, body: body, programName: "Bever") else {
+            return XCTFail("Expected web image search extraction success")
+        }
+        // SVG is excluded and exact brand ("Bever") is prioritized ahead of "Beaver"
+        XCTAssertEqual(output.imageCandidates.map(\.imageURL.absoluteString), [
+            "https://cdn.bever.nl/media/bever-card.png",
+            "https://example.com/beaver.jpg",
+        ])
+        XCTAssertEqual(output.imageCandidates[0].sourcePageURL?.absoluteString, "https://www.bever.nl/bever-card.html")
+        // Source pages merge structured pages + verified url_citation pages without duplicates
+        XCTAssertEqual(output.sourcePages.map(\.url.absoluteString), [
+            "https://www.bever.nl/bever-card.html",
+            "https://nl.wikipedia.org/wiki/Bever_(winkel)",
+        ])
+        XCTAssertEqual(output.grounding.searchQueries, ["Bever klantenkaart", "Bever logo"])
+        XCTAssertTrue(output.grounding.searchSuggestionsHTML?.contains("google.com/search") == true)
     }
 
     func testVisualRankRequestEmbedsInlineImagesAndSchema() throws {
@@ -257,7 +331,7 @@ final class GeminiTests: XCTestCase {
         XCTAssertEqual(request.headers["x-goog-api-key"], "AIzaDecision")
 
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
-        XCTAssertEqual(json["model"] as? String, "gemini-decision-1")
+        XCTAssertEqual(json["model"] as? String, "gemini-decision-2")
 
         let input = try XCTUnwrap(json["input"] as? [[String: Any]])
         let imageBlocks = input.filter { ($0["type"] as? String) == "image" }
@@ -272,7 +346,7 @@ final class GeminiTests: XCTestCase {
         XCTAssertTrue((q1Brand["instructions"] as? String)?.contains("Candidate 1") == true)
         XCTAssertTrue((q1Brand["instructions"] as? String)?.contains("Bever") == true)
 
-        // Parse calibrated Decision 1 answers:
+        // Parse calibrated Decision 2 answers:
         // Candidate 0 is very clean/well-framed but off-brand (brand score 0.3/3 -> 4/40 -> capped at 4)
         // Candidate 1 is an official card (2.9/3 brand, 2.8/3 clean, 2.7/3 fit -> ~94)
         // Candidate 2 is a clean logo (2.6/3 brand, 2.5/3 clean, 2.4/3 fit -> ~84)
@@ -300,6 +374,24 @@ final class GeminiTests: XCTestCase {
         XCTAssertLessThan(ranked[2].score, 10, "Off-brand card should be capped by the brand < 20 gate")
         XCTAssertEqual(ranked[2].reason, "Off-brand or unrelated graphic")
         XCTAssertEqual(ranked[0].reason, "Crisp on-brand card design")
+
+        // Decision 2 clustering confidence breaks ties when expected scores match identically
+        let tieBody = #"""
+        {
+          "answers": {
+            "c0_brand": {"type": "score", "score": 2.5, "confidence": 0.60},
+            "c0_clean": {"type": "score", "score": 2.5, "confidence": 0.60},
+            "c0_fit":   {"type": "score", "score": 2.5, "confidence": 0.60},
+            "c1_brand": {"type": "score", "score": 2.5, "confidence": 0.92},
+            "c1_clean": {"type": "score", "score": 2.5, "confidence": 0.90},
+            "c1_fit":   {"type": "score", "score": 2.5, "confidence": 0.88}
+          }
+        }
+        """#.data(using: .utf8)!
+        guard case let .success(tieRanked) = extractGeminiDecisionVisualRanking(status: 200, body: tieBody, candidateCount: 2) else {
+            return XCTFail("Expected tie ranking success")
+        }
+        XCTAssertEqual(tieRanked.map(\.index), [1, 0])
 
         XCTAssertEqual(
             extractGeminiDecisionVisualRanking(status: 401, body: Data(), candidateCount: 3),
@@ -368,6 +460,7 @@ final class GeminiTests: XCTestCase {
         XCTAssertEqual(format["aspect_ratio"] as? String, "3:2")
         XCTAssertEqual(format["image_size"] as? String, "1K")
         XCTAssertEqual(format["background"] as? String, "opaque")
+        XCTAssertEqual(format["mime_type"] as? String, "image/png")
 
         // Empty modelID falls back to defaultImageModelID (Nano Banana 3), not vision default
         let defaultModelReq = try makeGeminiCardArtworkRequest(
@@ -379,6 +472,21 @@ final class GeminiTests: XCTestCase {
         XCTAssertEqual(defaultModelJSON["model"] as? String, "gemini-nano-banana-3")
         let defaultModelFormat = try XCTUnwrap(defaultModelJSON["response_format"] as? [String: Any])
         XCTAssertEqual(defaultModelFormat["background"] as? String, "opaque")
+        XCTAssertEqual(defaultModelFormat["mime_type"] as? String, "image/png")
+
+        // Nano Banana 2.1 supports web + image search grounding and omits NB3-only v1beta fields
+        let nb21Req = try makeGeminiCardArtworkRequest(
+            programName: "Bever",
+            modelID: "gemini-nano-banana-2.1",
+            apiKey: "AIzaArt"
+        )
+        let nb21JSON = try XCTUnwrap(JSONSerialization.jsonObject(with: nb21Req.body) as? [String: Any])
+        let nb21Tools = try XCTUnwrap(nb21JSON["tools"] as? [[String: Any]])
+        XCTAssertEqual(nb21Tools.first?["type"] as? String, "google_search")
+        XCTAssertEqual(nb21Tools.first?["search_types"] as? [String], ["web_search", "image_search"])
+        let nb21Format = try XCTUnwrap(nb21JSON["response_format"] as? [String: Any])
+        XCTAssertNil(nb21Format["background"])
+        XCTAssertNil(nb21Format["mime_type"])
 
         // Nano Banana Pro uses standard google_search without image_search and omits Nano Banana 3 background field
         let proRequest = try makeGeminiCardArtworkRequest(
@@ -716,13 +824,13 @@ final class GeminiTests: XCTestCase {
           "steps": [
             {
               "type": "thought",
-              "summary": [{"type": "text", "text": "Considering queries..."}],
+              "summary": [{"type": "text", "text": "Considering candidates..."}],
               "signature": "sig_1"
             },
             {
               "type": "model_output",
               "content": [
-                {"type": "text", "text": "{\"queries\":[\"Bever klantenkaart\",\"Bever logo\"]}"}
+                {"type": "text", "text": "{\"ranked\":[{\"index\":0,\"brand\":38,\"clean\":32,\"fit\":22,\"reason\":\"Official Bever card\"}]}"}
               ]
             }
           ]
@@ -732,9 +840,9 @@ final class GeminiTests: XCTestCase {
         guard case let .success(text) = extractGeminiInteractionText(status: 200, body: responseBody) else {
             return XCTFail("Expected text extraction success")
         }
-        XCTAssertFalse(text.contains("Considering queries"))
-        let queries = parseQueryPlan(from: text, fallbackProgramName: "Bever")
-        XCTAssertEqual(queries, ["Bever klantenkaart", "Bever logo"])
+        XCTAssertFalse(text.contains("Considering candidates"))
+        let ranked = try XCTUnwrap(parseVisualRanking(from: text, candidateCount: 1))
+        XCTAssertEqual(ranked, [RankedCandidate(index: 0, score: 92, reason: "Official Bever card")])
     }
 
     func testExtractInteractionTextHandlesErrorsAndFailedStatus() {

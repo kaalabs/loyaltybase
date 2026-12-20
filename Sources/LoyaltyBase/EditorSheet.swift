@@ -1,6 +1,5 @@
 import AppKit
 import LoyaltyBaseCore
-import OSLog
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
@@ -69,11 +68,10 @@ struct EditorSheet: View {
     @State private var showCameraScan = false
     @State private var isDropTargeted = false
     @State private var aiNotice: String?
-    @State private var hasAIKey = false
     @State private var hasGeminiKey = false
-    @State private var useAISearch = false
-    @State private var aiModelName = GeminiPreferences.selectedVisionModel.name
+    @State private var geminiVisionModelName = GeminiPreferences.selectedVisionModel.name
     @State private var geminiImageModelName = GeminiPreferences.selectedImageModel.name
+    @State private var searchGrounding: GeminiGroundingMetadata?
     @State private var decodedImages: [URL: CGImage] = [:]
     @State private var chosenImage: CGImage?
     @State private var chosenSlotURL: URL?
@@ -133,13 +131,12 @@ struct EditorSheet: View {
                             }
                         }
                     Button(action: startSearch) {
-                        if useAISearch && hasAIKey {
-                            Label("AI Search", systemImage: "sparkles")
-                        } else {
-                            Text("Search")
-                        }
+                        Label("Search", systemImage: "sparkles")
                     }
-                    .disabled(isProgramNameEmpty)
+                    .disabled(isProgramNameEmpty || searchStatus != nil)
+                    .help(hasGeminiKey
+                        ? "Search Google for card graphics with \(geminiVisionModelName)"
+                        : Copy.tokenMissing)
                     Button(action: startArtworkGeneration) {
                         Label("Generate", systemImage: "wand.and.stars")
                     }
@@ -150,19 +147,10 @@ struct EditorSheet: View {
                             : "Generate custom ID-1 card artwork with \(geminiImageModelName)")
                         : Copy.geminiKeyMissingArtwork)
                 }
-                HStack(spacing: 6) {
-                    Toggle("AI-assisted search (\(aiModelName))", isOn: $useAISearch)
-                        .toggleStyle(.checkbox)
-                        .controlSize(.small)
-                        .disabled(!hasAIKey)
-                        .help(hasAIKey
-                            ? "Use Gemini to refine web queries and visually rank card graphics"
-                            : Copy.aiKeyMissingHelp)
-                    if !hasAIKey {
-                        Text("— add Gemini API key in Settings")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                if !hasGeminiKey {
+                    Text(Copy.aiKeyMissingHelp)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 if hasGeminiKey {
                     HStack(spacing: 6) {
@@ -180,13 +168,19 @@ struct EditorSheet: View {
                     }
                 }
             }
-            if let searchStatus {
+            if let status = searchStatus {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.small)
-                    Text(searchStatus)
+                    Text(status)
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Cancel") {
+                        searchGate.cancel()
+                        searchStatus = nil
+                    }
+                    .controlSize(.small)
                 }
             }
             if let status = artworkStatus {
@@ -332,6 +326,10 @@ struct EditorSheet: View {
                         }
                     }
                 }
+            }
+            if let html = searchGrounding?.searchSuggestionsHTML, !html.isEmpty, !editor.slots.isEmpty {
+                SearchSuggestionsWebView(html: html)
+                    .frame(height: 36)
             }
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 12)], spacing: 12) {
@@ -499,21 +497,8 @@ struct EditorSheet: View {
 
     private func refreshAIAvailability() {
         hasGeminiKey = !GeminiKeychain.effectiveKey().isEmpty
+        geminiVisionModelName = GeminiPreferences.selectedVisionModel.name
         geminiImageModelName = GeminiPreferences.selectedImageModel.name
-
-        let backend = ActiveAIVisionBackend.resolve()
-        let available = backend != nil
-        if available && !hasAIKey {
-            useAISearch = true
-        } else if !available {
-            useAISearch = false
-        }
-        hasAIKey = available
-        if let backend {
-            aiModelName = backend.modelDisplayName
-        } else {
-            aiModelName = GeminiPreferences.selectedVisionModel.name
-        }
     }
 
     private func importCardPhoto() {
@@ -782,69 +767,15 @@ struct EditorSheet: View {
             }
         }
 
-        let braveToken = (try? KeychainTokenStore(
-            service: BraveTokenKeychain.service,
-            account: BraveTokenKeychain.account
-        ).readToken())?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
         let modelSupportsNativeSearch = geminiImageModelSupportsGoogleSearch(imageModel.id)
-        artworkStatus = preloadedReferences.isEmpty && !braveToken.isEmpty
-            ? "Researching \(programName) brand visuals…"
-            : "Generating on-brand artwork with \(imageModel.name)…"
+        artworkStatus = modelSupportsNativeSearch
+            ? "Generating on-brand artwork with \(imageModel.name)…"
+            : "Researching \(programName) colors, fonts & logo…"
 
+        let refsSnapshot = preloadedReferences
         artworkGate.task = Task { @MainActor in
-            var rawRefs = preloadedReferences
-
-            // If no references are already loaded and Brave Search is configured, fetch exact-name
-            // logo & card visual references so the generator sees real brand colors, fonts, and marks.
-            if rawRefs.isEmpty && !braveToken.isEmpty {
-                let brandRequests = [
-                    makeLogoSearchRequest(programName: programName, count: 8, token: braveToken),
-                    makeImageSearchRequest(rawQuery: "\(programName) loyalty card", count: 8, token: braveToken),
-                ]
-                if let interpretation = await fetchMergedInterpretation(brandRequests, programName: programName),
-                   case let .success(results, _) = interpretation {
-                    guard !Task.isCancelled, artworkGate.generation == generation else { return }
-                    let exactMatches = results.filter { matchesExactProgramName(programName, in: $0) }
-                    let candidates = Array((exactMatches.isEmpty ? results : exactMatches).prefix(5))
-                    if !candidates.isEmpty {
-                        let downloadSession = ImageDownloadSession(timeout: 15)
-                        defer { downloadSession.invalidate() }
-                        var downloadedByURL: [URL: CGImage] = [:]
-                        await withTaskGroup(of: (URL, CGImage?).self) { group in
-                            for candidate in candidates {
-                                group.addTask {
-                                    guard let data = await downloadSession.download(url: candidate.imageURL),
-                                          !Task.isCancelled,
-                                          let prepared = prepareImage(data),
-                                          let image = decodeImage(prepared.data),
-                                          image.width >= 120, image.height >= 80 else {
-                                        return (candidate.imageURL, nil)
-                                    }
-                                    return (candidate.imageURL, image)
-                                }
-                            }
-                            for await (url, image) in group {
-                                if let image {
-                                    downloadedByURL[url] = image
-                                }
-                            }
-                        }
-                        guard !Task.isCancelled, artworkGate.generation == generation else { return }
-                        for candidate in candidates {
-                            guard rawRefs.count < 3 else { break }
-                            if let image = downloadedByURL[candidate.imageURL] {
-                                rawRefs.append((candidate.title, image))
-                            }
-                        }
-                    }
-                }
-            }
-
-            guard !Task.isCancelled, artworkGate.generation == generation else { return }
-
             let encodedRefs: [GeminiArtworkReference] = await Task.detached(priority: .userInitiated) {
-                rawRefs.compactMap { makeGeminiArtworkReference(title: $0.title, image: $0.image) }
+                refsSnapshot.compactMap { makeGeminiArtworkReference(title: $0.title, image: $0.image) }
             }.value
             guard !Task.isCancelled, artworkGate.generation == generation else { return }
 
@@ -1018,7 +949,7 @@ struct EditorSheet: View {
         let fromCamera = !extractionImages.isEmpty
 
         refreshAIAvailability()
-        let activeBackend = ActiveAIVisionBackend.resolve()
+        let activeSession = GeminiSession.resolve()
 
         scanStatus = fromCamera ? "Decoding card code…" : "Inspecting card photo…"
 
@@ -1070,7 +1001,7 @@ struct EditorSheet: View {
             scannedBarcodeVerified = !barcodes.isEmpty
             scannedVerifiedTemplate = barcodes.isEmpty ? nil : resolvedTemplate
 
-            guard let activeBackend else {
+            guard let activeSession else {
                 scanStatus = nil
                 if let primary = barcodes.first {
                     applyExtracted(ExtractedCardFields(
@@ -1085,8 +1016,8 @@ struct EditorSheet: View {
                 return
             }
 
-            scanStatus = "Reading card with \(activeBackend.modelDisplayName)…"
-            let result = await activeBackend.extractCardFields(
+            scanStatus = "Reading card with \(activeSession.modelDisplayName)…"
+            let result = await activeSession.extractCardFields(
                 from: ocrImages,
                 detectedBarcodes: barcodes,
                 detectedTemplate: resolvedTemplate
@@ -1231,105 +1162,119 @@ struct EditorSheet: View {
         let generation = searchGate.advance()
         searchStatus = nil
         aiNotice = nil
+        searchGrounding = nil
 
-        let braveToken: String
-        do {
-            braveToken = try KeychainTokenStore(
-                service: BraveTokenKeychain.service,
-                account: BraveTokenKeychain.account
-            ).readToken()
-        } catch {
-            mutate { $0.searchMessage = Copy.keychainReadFailed }
-            return
-        }
+        refreshAIAvailability()
+        let apiKey = GeminiKeychain.effectiveKey()
 
         var model = editor
-        guard let standardRequest = model.beginSearch(token: braveToken) else {
+        guard let programName = model.beginSearch(apiKey: apiKey) else {
             editor = model
             return
         }
         editor = model
 
-        refreshAIAvailability()
-        let activeBackend = ActiveAIVisionBackend.resolve()
-        let runAI = useAISearch && activeBackend != nil
-        let programName = editor.draft.programName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let session = GeminiSession.resolve() else {
+            mutate { $0.searchMessage = Copy.tokenMissing }
+            return
+        }
+
+        let cardTemplate = editor.draft.template
         lastSearchedProgramName = programName
+        searchStatus = "Searching Google with \(session.modelDisplayName)…"
 
         searchGate.task = Task { @MainActor in
-            var aiAuthFailed = false
-            let searchRequests: [ImageSearchRequest]
+            guard let discoveryResult = await session.searchWebImages(
+                programName: programName,
+                cardTemplate: cardTemplate
+            ) else {
+                searchStatus = nil
+                return
+            }
+            guard !Task.isCancelled, searchGate.generation == generation else { return }
 
-            let logoRequest = makeLogoSearchRequest(programName: programName, count: 12, token: standardRequest.token)
-
-            if runAI, let activeBackend {
-                searchStatus = "Planning search with \(activeBackend.modelDisplayName)…"
-                if let planResult = await activeBackend.planQueries(programName: programName) {
-                    guard !Task.isCancelled, searchGate.generation == generation else { return }
-                    switch planResult {
-                    case let .success(queries):
-                        let withLogo = ensureCleanLogoQuery(in: queries, programName: programName)
-                        // Keep at most 2 queries (1 card query + 1 logo query) to stay fast and
-                        // respect Brave's 1 QPS rate limit.
-                        let cardQuery = withLogo.first { !$0.lowercased().contains("logo") }
-                        let logoQuery = withLogo.first { $0.lowercased().contains("logo") }
-                        var planned: [ImageSearchRequest] = []
-                        if let cardQuery {
-                            planned.append(makeImageSearchRequest(rawQuery: cardQuery, count: 20, token: standardRequest.token))
-                        } else {
-                            planned.append(makeImageSearchRequest(rawQuery: "\(programName) loyalty card", count: 20, token: standardRequest.token))
-                        }
-                        if let logoQuery {
-                            planned.append(makeImageSearchRequest(rawQuery: logoQuery, count: 12, token: standardRequest.token))
-                        } else {
-                            planned.append(logoRequest)
-                        }
-                        searchRequests = planned
-                    case let .failure(error):
-                        if error.isAuthError {
-                            aiAuthFailed = true
-                            aiNotice = activeBackend.authFailureNotice
-                        }
-                        searchRequests = [
-                            makeImageSearchRequest(rawQuery: "\(programName) loyalty card", count: 20, token: standardRequest.token),
-                            logoRequest,
-                        ]
-                    }
-                } else {
-                    return
-                }
-            } else {
-                searchRequests = [
-                    makeImageSearchRequest(rawQuery: "\(programName) loyalty card", count: 20, token: standardRequest.token),
-                    logoRequest,
-                ]
+            let output: GeminiWebImageSearchOutput
+            switch discoveryResult {
+            case let .success(found):
+                output = found
+            case let .failure(error):
+                searchStatus = nil
+                var failed = editor
+                failed.apply(.failure(message: error.userSummary ?? Copy.searchFailed))
+                editor = failed
+                return
             }
 
-            guard !Task.isCancelled, searchGate.generation == generation else { return }
-            searchStatus = "Searching web…"
+            searchGrounding = output.grounding.isEmpty ? nil : output.grounding
 
-            let interpretation = await fetchMergedInterpretation(searchRequests, programName: programName)
-            guard !Task.isCancelled, searchGate.generation == generation else { return }
-            guard let interpretation else {
+            var batches: [[ImageSearchResult]] = []
+            if !output.imageCandidates.isEmpty {
+                batches.append(output.imageCandidates)
+            }
+
+            let pagesToInspect = Array(output.sourcePages.prefix(6))
+            if !pagesToInspect.isEmpty {
+                searchStatus = "Inspecting \(pagesToInspect.count) Google Search source\(pagesToInspect.count == 1 ? "" : "s")…"
+                let pageSession = HTMLPageFetchSession(timeout: 10)
+                defer { pageSession.invalidate() }
+                var pageResultsByURL: [URL: [ImageSearchResult]] = [:]
+                await withTaskGroup(of: (URL, [ImageSearchResult]).self) { group in
+                    for page in pagesToInspect {
+                        group.addTask {
+                            guard let html = await pageSession.fetchHTML(url: page.url),
+                                  !Task.isCancelled else {
+                                return (page.url, [])
+                            }
+                            let extracted = extractImageCandidatesFromHTML(
+                                html,
+                                pageURL: page.url,
+                                pageTitle: page.title,
+                                programName: programName,
+                                cardTemplate: cardTemplate,
+                                limit: 6
+                            )
+                            return (page.url, extracted)
+                        }
+                    }
+                    for await (url, extracted) in group {
+                        if !extracted.isEmpty {
+                            pageResultsByURL[url] = extracted
+                        }
+                    }
+                }
+                guard !Task.isCancelled, searchGate.generation == generation else { return }
+                for page in pagesToInspect {
+                    if let extracted = pageResultsByURL[page.url], !extracted.isEmpty {
+                        batches.append(extracted)
+                    }
+                }
+            }
+
+            let merged = mergeImageSearchResults(
+                batches,
+                limit: 12,
+                prioritizingExactProgramName: programName
+            )
+
+            guard !merged.isEmpty else {
+                var empty = editor
+                empty.apply(.success(results: [], message: Copy.noImages))
+                editor = empty
                 searchStatus = nil
                 return
             }
 
             var applied = editor
-            applied.apply(interpretation)
+            applied.apply(.success(results: merged, message: nil))
             editor = applied
-            guard case let .success(results, _) = interpretation, !results.isEmpty else {
-                searchStatus = nil
-                return
-            }
 
             decodedImages = [:]
             chosenSlotURL = nil
             var seen = Set<URL>()
-            let urls = results.map(\.imageURL).filter { seen.insert($0).inserted }
+            let urls = merged.map(\.imageURL).filter { seen.insert($0).inserted }
 
             searchStatus = "Downloading \(urls.count) images…"
-            let downloadSession = ImageDownloadSession(timeout: 30)
+            let downloadSession = ImageDownloadSession(timeout: 25)
             defer { downloadSession.invalidate() }
             await withTaskGroup(of: (URL, PreparedImage?, CGImage?).self) { group in
                 for url in urls {
@@ -1359,11 +1304,6 @@ struct EditorSheet: View {
 
             guard !Task.isCancelled, searchGate.generation == generation else { return }
 
-            guard runAI && !aiAuthFailed, let activeBackend else {
-                searchStatus = nil
-                return
-            }
-
             var downloadedSlotIndices: [Int] = []
             var rawCandidates: [(index: Int, title: String, image: CGImage)] = []
             for (slotIndex, slot) in editor.slots.enumerated() {
@@ -1375,10 +1315,11 @@ struct EditorSheet: View {
 
             guard !rawCandidates.isEmpty else {
                 searchStatus = nil
+                mutate { $0.searchMessage = Copy.noImages }
                 return
             }
 
-            searchStatus = "Ranking \(rawCandidates.count) graphics with \(activeBackend.rankingModelDisplayName)…"
+            searchStatus = "Ranking \(rawCandidates.count) graphics with \(session.rankingModelDisplayName)…"
 
             let previewMember = editor.draft.memberName.trimmingCharacters(in: .whitespacesAndNewlines)
             let previewNumber = editor.draft.cardNumber.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1416,7 +1357,7 @@ struct EditorSheet: View {
                 return
             }
 
-            let rankResult = await activeBackend.rankCandidates(
+            let rankResult = await session.rankCandidates(
                 programName: programName,
                 candidates: visionInputs,
                 cardTemplate: previewTemplate
@@ -1546,92 +1487,140 @@ private func clipboardImageData() -> Data? {
     return nil
 }
 
-private let imageSearchLogger = Logger(subsystem: "app.loyaltybase.LoyaltyBase", category: "ImageSearch")
-
-private func fetchMergedInterpretation(_ requests: [ImageSearchRequest], programName: String) async -> ImageSearchInterpretation? {
-    guard !requests.isEmpty else { return nil }
-
-    var batches: [[ImageSearchResult]] = []
-    var sawSuccess = false
-    var emptyMessage: String?
-
-    // Execute sequentially with pacing (~1.1s between requests) so Brave's 1 QPS rate limit
-    // does not drop the logo query with HTTP 429.
-    let minInterval: Duration = .milliseconds(1100)
-    var lastRequestStart: ContinuousClock.Instant?
-
-    for request in requests {
-        if Task.isCancelled { return nil }
-        if let previousStart = lastRequestStart {
-            let elapsed = previousStart.duration(to: .now)
-            if elapsed < minInterval {
-                try? await Task.sleep(for: minInterval - elapsed)
-            }
-            if Task.isCancelled { return nil }
-        }
-        lastRequestStart = .now
-        guard let result = await fetchInterpretation(request) else {
-            return nil
-        }
-        switch result {
-        case let .success(results, message):
-            sawSuccess = true
-            if !results.isEmpty {
-                batches.append(results)
-            } else if emptyMessage == nil || message == Copy.safeSearchHid {
-                emptyMessage = message
-            }
-        case .failure:
-            break
-        }
+private final class HTMLPageFetchSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private final class Entry {
+        var data = Data()
+        var continuation: CheckedContinuation<String?, Never>?
+        var finished = false
     }
 
-    if Task.isCancelled { return nil }
-    let merged = mergeImageSearchResults(batches, limit: 12, prioritizingExactProgramName: programName)
-    if !merged.isEmpty {
-        return .success(results: merged, message: nil)
-    }
-    if sawSuccess {
-        return .success(results: [], message: emptyMessage ?? Copy.noImages)
-    }
-    return .failure(message: Copy.searchFailed)
-}
+    private let maxBytes: Int
+    private let timeout: TimeInterval
+    private let lock = NSLock()
+    private var entries: [Int: Entry] = [:]
+    private var session: URLSession!
 
-private func fetchInterpretation(_ request: ImageSearchRequest) async -> ImageSearchInterpretation? {
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.timeoutIntervalForRequest = request.timeout
-    configuration.timeoutIntervalForResource = request.timeout
-    let session = URLSession(configuration: configuration)
-    defer { session.finishTasksAndInvalidate() }
-    var urlRequest = URLRequest(url: request.url, timeoutInterval: request.timeout)
-    urlRequest.setValue(request.token, forHTTPHeaderField: "X-Subscription-Token")
-    urlRequest.setValue(braveUserAgent, forHTTPHeaderField: "User-Agent")
-    urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+    init(timeout: TimeInterval, maxBytes: Int = maxFetchedPageBytes) {
+        self.timeout = timeout
+        self.maxBytes = maxBytes
+        super.init()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = timeout
+        self.session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+    }
 
-    for attempt in 0..<2 {
-        do {
-            let (data, response) = try await session.data(for: urlRequest)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if status == 429 && attempt == 0 {
-                imageSearchLogger.warning("Brave image search hit 429; retrying after 1.1s")
-                try await Task.sleep(for: .milliseconds(1100))
-                continue
+    func invalidate() {
+        session.invalidateAndCancel()
+    }
+
+    func fetchHTML(url: URL) async -> String? {
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.setValue(webImageUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html,application/xhtml+xml;q=0.9,*/*;q=0.5", forHTTPHeaderField: "Accept")
+        let task = session.dataTask(with: request)
+        let id = task.taskIdentifier
+        let entry = Entry()
+        lock.withLock {
+            entries[id] = entry
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+                let alreadyFinished = lock.withLock {
+                    if !entry.finished {
+                        entry.continuation = continuation
+                    }
+                    return entry.finished
+                }
+                if alreadyFinished {
+                    continuation.resume(returning: nil)
+                } else {
+                    task.resume()
+                }
             }
-            if status != 200 {
-                let preview = String(data: data.prefix(200), encoding: .utf8) ?? ""
-                imageSearchLogger.error("Brave image search HTTP \(status): \(preview, privacy: .public)")
-            }
-            return interpretImageSearch(status: status, body: data)
-        } catch is CancellationError {
-            return nil
-        } catch let error as URLError where error.code == .cancelled {
-            return nil
-        } catch {
-            imageSearchLogger.error("Brave image search error: \(error.localizedDescription, privacy: .public)")
-            return .failure(message: Copy.searchFailed)
+        } onCancel: {
+            task.cancel()
+            finish(taskID: id, with: nil)
         }
     }
-    return .failure(message: Copy.searchFailed)
+
+    private func finish(taskID: Int, with result: String?) {
+        lock.lock()
+        guard let entry = entries[taskID], !entry.finished else {
+            lock.unlock()
+            return
+        }
+        entry.finished = true
+        let pending = entry.continuation
+        entry.continuation = nil
+        entry.data = Data()
+        entries.removeValue(forKey: taskID)
+        lock.unlock()
+        pending?.resume(returning: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse,
+              isAcceptableHTMLResponse(
+                  status: http.statusCode,
+                  contentLength: http.expectedContentLength,
+                  mimeType: http.mimeType
+              ) else {
+            finish(taskID: dataTask.taskIdentifier, with: nil)
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        let id = dataTask.taskIdentifier
+        lock.lock()
+        guard let entry = entries[id], !entry.finished else {
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        let remaining = maxBytes - entry.data.count
+        if remaining <= 0 {
+            let captured = entry.data
+            lock.unlock()
+            dataTask.cancel()
+            let html = String(data: captured, encoding: .utf8) ?? String(data: captured, encoding: .isoLatin1)
+            finish(taskID: id, with: html)
+            return
+        }
+        if chunk.count >= remaining {
+            entry.data.append(chunk.prefix(remaining))
+            let captured = entry.data
+            lock.unlock()
+            dataTask.cancel()
+            let html = String(data: captured, encoding: .utf8) ?? String(data: captured, encoding: .isoLatin1)
+            finish(taskID: id, with: html)
+            return
+        }
+        entry.data.append(chunk)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        let id = task.taskIdentifier
+        if error != nil {
+            finish(taskID: id, with: nil)
+            return
+        }
+        lock.lock()
+        let payload = entries[id].flatMap { $0.finished ? nil : $0.data }
+        lock.unlock()
+        let html = payload.flatMap { String(data: $0, encoding: .utf8) ?? String(data: $0, encoding: .isoLatin1) }
+        finish(taskID: id, with: html)
+    }
 }
 
 private final class ImageDownloadSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
@@ -1663,7 +1652,7 @@ private final class ImageDownloadSession: NSObject, URLSessionDataDelegate, @unc
 
     func download(url: URL) async -> Data? {
         var request = URLRequest(url: url, timeoutInterval: timeout)
-        request.setValue(braveUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(webImageUserAgent, forHTTPHeaderField: "User-Agent")
         let task = session.dataTask(with: request)
         let id = task.taskIdentifier
         let entry = Entry()

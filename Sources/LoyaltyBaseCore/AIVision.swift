@@ -169,51 +169,6 @@ public func combineVisualAndLocalScores(
     }
 }
 
-public func parseQueryPlan(from text: String, fallbackProgramName: String) -> [String] {
-    let trimmedProgram = fallbackProgramName.trimmingCharacters(in: .whitespacesAndNewlines)
-    let fallback = trimmedProgram + " loyalty card"
-    let programTokens = queryTokens(in: trimmedProgram)
-
-    for candidateData in extractJSONCandidateDatas(from: text) {
-        guard let object = try? JSONSerialization.jsonObject(with: candidateData) else { continue }
-        let rawList: [String]?
-        if let dict = object as? [String: Any], let arr = dict["queries"] as? [Any] {
-            rawList = arr.compactMap { $0 as? String }
-        } else if let arr = object as? [Any] {
-            rawList = arr.compactMap { $0 as? String }
-        } else {
-            rawList = nil
-        }
-        guard let rawList else { continue }
-
-        var seen = Set<String>()
-        var exactMatches: [String] = []
-        var partialMatches: [String] = []
-        for raw in rawList {
-            let cleaned = raw
-                .replacingOccurrences(of: "\"", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty, cleaned.count <= 120 else { continue }
-            let key = cleaned.lowercased()
-            guard seen.insert(key).inserted else { continue }
-
-            let qTokens = queryTokens(in: cleaned)
-            if queryContainsExactSequence(programTokens, in: qTokens) {
-                exactMatches.append(cleaned)
-            } else if programTokens.count > 1, programTokens.contains(where: { qTokens.contains($0) }) {
-                // Multi-word program: keep partial brand match only after exact full-name queries.
-                partialMatches.append(cleaned)
-            }
-            // Single-word translations/respellings (e.g. "beaver" for "bever") are dropped.
-        }
-        let ordered = Array((exactMatches + partialMatches).prefix(3))
-        if !ordered.isEmpty {
-            return ordered
-        }
-    }
-    return [fallback]
-}
-
 public func parseVisualRanking(from text: String, candidateCount: Int) -> [RankedCandidate]? {
     guard candidateCount > 0 else { return nil }
 
@@ -241,25 +196,6 @@ public func parseVisualRanking(from text: String, candidateCount: Int) -> [Ranke
 }
 
 // MARK: - Internal JSON & Parsing Helpers
-
-private func queryTokens(in text: String) -> [String] {
-    text.lowercased()
-        .components(separatedBy: CharacterSet.alphanumerics.inverted)
-        .filter { !$0.isEmpty }
-}
-
-private func queryContainsExactSequence(_ needle: [String], in haystack: [String]) -> Bool {
-    guard !needle.isEmpty, haystack.count >= needle.count else { return false }
-    if needle.count == 1 {
-        return haystack.contains(needle[0])
-    }
-    for start in 0...(haystack.count - needle.count) {
-        if (0..<needle.count).allSatisfy({ haystack[start + $0] == needle[$0] }) {
-            return true
-        }
-    }
-    return false
-}
 
 private func parseRankedItems(_ items: [[String: Any]], candidateCount: Int) -> [RankedCandidate]? {
     var seen = Set<Int>()

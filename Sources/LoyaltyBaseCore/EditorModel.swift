@@ -46,17 +46,20 @@ public struct EditorModel: Equatable, Sendable {
         searchMessage = nil
     }
 
-    public mutating func beginSearch(token: String) -> ImageSearchRequest? {
-        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedToken.isEmpty {
+    /// Validates that a Gemini API key and non-empty program name are available to start a
+    /// Google-grounded image search, returning the trimmed program name if ready.
+    public mutating func beginSearch(apiKey: String) -> String? {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedKey.isEmpty {
             searchMessage = Copy.tokenMissing
             return nil
         }
-        if draft.programName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let trimmedProgram = draft.programName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedProgram.isEmpty {
             return nil
         }
         searchMessage = nil
-        return makeImageSearchRequest(programName: draft.programName, token: trimmedToken)
+        return trimmedProgram
     }
 
     public mutating func apply(_ interpretation: ImageSearchInterpretation) {

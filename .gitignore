@@ -4,5 +4,6 @@
 .swiftpm/
 .DS_Store
 LoyaltyBase.app/
+*.dmg
 Apps/LoyaltyBaseClient/Frameworks/TailscaleKit.xcframework/
 Apps/LoyaltyBaseClient/LoyaltyBaseClient.xcodeproj/

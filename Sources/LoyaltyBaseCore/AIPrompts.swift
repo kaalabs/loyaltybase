@@ -6,7 +6,7 @@ public enum AIImageDetail: String, Equatable, Sendable {
     case high
 }
 
-/// Provider-agnostic JSON Schema descriptor for structured LLM outputs.
+/// JSON Schema descriptor for structured Gemini outputs.
 public struct AIStructuredSchema {
     public let name: String
     public let schema: [String: Any]
@@ -17,51 +17,89 @@ public struct AIStructuredSchema {
     }
 }
 
-/// Shared, static system prompts and structured schemas used by Gemini vision and search flows
+/// Shared, static system prompts and structured schemas used by Gemini vision and Google Search flows
 /// so prompt behavior stays consistent and prefix-cacheable.
 public enum AIPrompts {
-    // MARK: - Query Planning
+    // MARK: - Google-Grounded Web Image Discovery
 
-    public static let queryPlanSystemPrompt = """
-    You generate web image search queries for a macOS loyalty card app that prints clean ID-1 wallet cards.
+    public static func webImageSearchSystemPrompt(for cardTemplate: CardTemplate = .barcode) -> String {
+        let layoutGuidance: String
+        switch cardTemplate {
+        case .barcode:
+            layoutGuidance = "Prefer official landscape loyalty/membership card fronts, clean horizontal brand logos, and crisp brand graphics suited to an ID-1 landscape wallet card."
+        case .qrCode:
+            layoutGuidance = "Prefer clean square brand emblems, app icons, square loyalty card artwork, and centered brand logos suited to the square left artwork panel of a QR loyalty card."
+        }
 
-    Given a loyalty program name in <program_name>, produce 2 complementary plain-text image search queries:
-    1. Official card front query: combine the exact program name with the brand's real local/native loyalty card term when known (otherwise "loyalty card" or "membership card").
-    2. Clean graphic query: combine the exact program name with a landscape/wordmark logo term (such as "logo" or "logo horizontal") to retrieve an uncluttered brand graphic when no official card front exists.
+        return """
+        You find authentic, publicly accessible web images and official brand web pages for a macOS loyalty card printer using Google Search.
 
-    Rules:
-    - Keep the exact spelling of the program name verbatim in every query; foreign or brand-specific names must not be translated, anglicized, or autocorrected (for example, "Bever" stays "Bever", not "Beaver").
-    - Output plain unquoted keywords only—omit double quotes and search operators like site:, because Brave Image Search returns sparse results with them.
+        Given a loyalty program name in <program_name>:
+        1. Run Google Search for the exact program name combined with its official local/native loyalty card term when known (e.g. "Bonuskaart", "klantenkaart", "Plus card", "Family card", or "loyalty card"), AND a second search for the exact brand's official logo or Wikipedia/Wikimedia brand page.
+        2. Preserve the exact spelling of the program name verbatim in every search and result—never translate, anglicize, or autocorrect foreign or brand-specific names (for example, "Bever" stays "Bever", never "Beaver").
+        3. \(layoutGuidance)
 
-    Examples:
-    - Input: Bever -> ["Bever klantenkaart", "Bever logo horizontal"]
-    - Input: Albert Heijn -> ["Albert Heijn Bonuskaart", "Albert Heijn logo"]
-    - Input: Kroger -> ["Kroger Plus card", "Kroger logo horizontal"]
-    """
-
-    public static func queryPlanUserPrompt(programName: String) -> String {
-        let trimmed = programName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return "<program_name>\(trimmed)</program_name>"
+        Return JSON matching the schema with:
+        - images: Up to 8 direct raster image URLs (`.png`, `.jpg`, `.jpeg`, `.webp`—avoid `.svg` or data URIs) that actually appeared in your Google Search results (such as Wikimedia Commons rendered PNGs, official brand CDN assets, or press-kit graphics). Never invent or guess an image URL that you did not observe in search results.
+        - pages: Up to 6 verified web page URLs from your Google Search results that prominently display the brand's official loyalty card graphic or logo (such as the official loyalty program landing page, official brand homepage, Wikipedia brand article, Wikimedia Commons logo file page, or official press/media kit page).
+        """
     }
 
-    public static func queryPlanSchema(includeArrayBounds: Bool) -> AIStructuredSchema {
-        var queriesProperty: [String: Any] = [
-            "type": "array",
-            "items": ["type": "string"],
-            "description": "Two complementary plain-text web image search queries preserving the exact program name spelling.",
-        ]
-        if includeArrayBounds {
-            queriesProperty["minItems"] = 2
-            queriesProperty["maxItems"] = 2
-        }
-        return AIStructuredSchema(
-            name: "loyalty_query_plan",
+    public static func webImageSearchUserPrompt(programName: String) -> String {
+        let trimmed = programName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "<program_name>\(trimmed)</program_name>\nFind authentic loyalty card graphics, brand logos, and official brand pages for this program."
+    }
+
+    public static func webImageSearchSchema() -> AIStructuredSchema {
+        AIStructuredSchema(
+            name: "loyalty_google_image_search",
             schema: [
                 "type": "object",
                 "properties": [
-                    "queries": queriesProperty,
+                    "images": [
+                        "type": "array",
+                        "description": "Direct raster image URLs observed in Google Search results (no invented URLs).",
+                        "items": [
+                            "type": "object",
+                            "properties": [
+                                "title": [
+                                    "type": "string",
+                                    "description": "Short descriptive title of the card graphic or logo.",
+                                ],
+                                "imageUrl": [
+                                    "type": "string",
+                                    "description": "Direct http(s) URL to a raster image file observed in search results.",
+                                ],
+                                "sourceUrl": [
+                                    "type": ["string", "null"],
+                                    "description": "Optional http(s) URL of the page hosting the image.",
+                                ],
+                            ],
+                            "required": ["title", "imageUrl", "sourceUrl"],
+                            "additionalProperties": false,
+                        ],
+                    ],
+                    "pages": [
+                        "type": "array",
+                        "description": "Verified official loyalty program, brand, or Wikimedia/Wikipedia web page URLs displaying the brand logo or card.",
+                        "items": [
+                            "type": "object",
+                            "properties": [
+                                "title": [
+                                    "type": "string",
+                                    "description": "Page title or short brand description.",
+                                ],
+                                "url": [
+                                    "type": "string",
+                                    "description": "Verified http(s) web page URL from Google Search results.",
+                                ],
+                            ],
+                            "required": ["title", "url"],
+                            "additionalProperties": false,
+                        ],
+                    ],
                 ],
-                "required": ["queries"],
+                "required": ["images", "pages"],
                 "additionalProperties": false,
             ]
         )
@@ -157,7 +195,7 @@ public enum AIPrompts {
                                 ],
                                 "clean": [
                                     "type": "integer",
-                                    "description": "Cleanliness and visual polish score from 0 to 35 alongside the barcode strip.",
+                                    "description": "Cleanliness and visual polish score from 0 to 35 alongside the code region.",
                                 ],
                                 "fit": [
                                     "type": "integer",
@@ -217,18 +255,9 @@ public enum AIPrompts {
         """
     }
 
-    public static func cardExtractionSchema(useAnyOfNullability: Bool) -> AIStructuredSchema {
+    public static func cardExtractionSchema() -> AIStructuredSchema {
         func nullable(_ baseType: String, description: String) -> [String: Any] {
-            if useAnyOfNullability {
-                return [
-                    "anyOf": [
-                        ["type": baseType],
-                        ["type": "null"],
-                    ],
-                    "description": description,
-                ]
-            }
-            return [
+            [
                 "type": [baseType, "null"],
                 "description": description,
             ]
@@ -250,5 +279,4 @@ public enum AIPrompts {
             ]
         )
     }
-
 }

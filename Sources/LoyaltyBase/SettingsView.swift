@@ -1,19 +1,10 @@
 import LoyaltyBaseCore
 import SwiftUI
 
-enum BraveTokenKeychain {
-    static let service = "app.loyaltybase.LoyaltyBase"
-    static let account = "brave-search-token"
-}
-
 struct SettingsView: View {
     #if RemoteAccess
     @ObservedObject var serverController: ServerController
     #endif
-
-    @State private var braveEditor = SettingsEditor(token: "", message: nil)
-    @State private var revealBraveToken = false
-    @State private var braveStatus: String?
 
     @State private var geminiEditor = SettingsEditor(token: "", message: nil)
     @State private var revealGeminiKey = false
@@ -30,21 +21,21 @@ struct SettingsView: View {
                     Label("Remote Access", systemImage: "network")
                 }
 
-            aiAndSearchForm
+            googleAIForm
                 .tabItem {
-                    Label("AI & Search", systemImage: "sparkles")
+                    Label("Google AI", systemImage: "sparkles")
                 }
         }
-        .frame(minWidth: 580, idealWidth: 580, minHeight: 500)
+        .frame(minWidth: 580, idealWidth: 580, minHeight: 460)
         #else
-        aiAndSearchForm
-            .frame(minWidth: 540, idealWidth: 540, minHeight: 380)
+        googleAIForm
+            .frame(minWidth: 540, idealWidth: 540, minHeight: 300)
         #endif
     }
 
-    private var aiAndSearchForm: some View {
+    private var googleAIForm: some View {
         Form {
-            Section("Gemini API (Artwork Studio, Scanning & Search)") {
+            Section("Google Gemini (Search, Scanning & Artwork Studio)") {
                 HStack {
                     if revealGeminiKey {
                         TextField("Gemini API key", text: $geminiEditor.token)
@@ -90,45 +81,10 @@ struct SettingsView: View {
                     }
                 }
 
-                Toggle("Use Gemini Decision 1 for visual ranking", isOn: $geminiUseDecisionRanking)
+                Toggle("Use Gemini Decision 2 for visual ranking", isOn: $geminiUseDecisionRanking)
                 Text("Evaluates card search candidates in one calibrated 0-output-token pass (automatically falls back to the vision model if unavailable).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            }
-
-            Section("Brave Search (Web Image Search)") {
-                HStack {
-                    if revealBraveToken {
-                        TextField("Brave Search API token", text: $braveEditor.token)
-                            .autocorrectionDisabled()
-                            .onSubmit(saveBraveToken)
-                    } else {
-                        SecureField("Brave Search API token", text: $braveEditor.token)
-                            .textContentType(.password)
-                            .onSubmit(saveBraveToken)
-                    }
-                    Button {
-                        revealBraveToken.toggle()
-                    } label: {
-                        Image(systemName: revealBraveToken ? "eye.slash" : "eye")
-                    }
-                    .buttonStyle(.borderless)
-                    .help(revealBraveToken ? "Hide token" : "Show token")
-                    .accessibilityLabel(revealBraveToken ? "Hide Brave token" : "Show Brave token")
-                }
-                HStack {
-                    if let message = braveEditor.message {
-                        Text(message)
-                            .foregroundStyle(.red)
-                            .font(.callout)
-                    } else if let braveStatus {
-                        Text(braveStatus)
-                            .foregroundStyle(.secondary)
-                            .font(.callout)
-                    }
-                    Spacer()
-                    Button("Save", action: saveBraveToken)
-                }
             }
         }
         .formStyle(.grouped)
@@ -147,9 +103,6 @@ struct SettingsView: View {
             GeminiPreferences.useDecisionRanking = newValue
             NotificationCenter.default.post(name: .loyaltyBaseSettingsChanged, object: nil)
         }
-        .onChange(of: braveEditor.token) { _, _ in
-            braveStatus = nil
-        }
         .onAppear {
             var geminiCopy = geminiEditor
             geminiCopy.load(from: GeminiKeychain.store)
@@ -164,11 +117,6 @@ struct SettingsView: View {
             geminiVisionModelID = GeminiPreferences.visionModelID
             geminiImageModelID = GeminiPreferences.imageModelID
             geminiUseDecisionRanking = GeminiPreferences.useDecisionRanking
-
-            var braveCopy = braveEditor
-            braveCopy.load(from: braveTokenStore)
-            braveEditor = braveCopy
-            braveStatus = nil
         }
     }
 
@@ -182,20 +130,5 @@ struct SettingsView: View {
         } else {
             geminiStatus = nil
         }
-    }
-
-    private func saveBraveToken() {
-        var copy = braveEditor
-        copy.save(to: braveTokenStore)
-        braveEditor = copy
-        if copy.message == nil {
-            braveStatus = copy.token.isEmpty ? "Token removed." : "Saved."
-        } else {
-            braveStatus = nil
-        }
-    }
-
-    private var braveTokenStore: KeychainTokenStore {
-        KeychainTokenStore(service: BraveTokenKeychain.service, account: BraveTokenKeychain.account)
     }
 }

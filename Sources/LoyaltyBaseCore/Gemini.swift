@@ -47,32 +47,60 @@ public func resolveGeminiAPIKey(
 public enum GeminiCatalog {
     public static let interactionsURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/interactions")!
     public static let decisionsURL = URL(string: "https://generativelanguage.googleapis.com/v1beta/decisions")!
+    public static let interactionsAPIRevision = "2026-05-20"
 
     public static let defaultVisionModelID = "gemini-4-hydrogen"
     public static let defaultImageModelID = "gemini-nano-banana-3"
-    public static let decisionModelID = "gemini-decision-1"
+    public static let decisionModelID = "gemini-decision-2"
+
+    public static let deprecatedVisionModelMigrations: [String: String] = [
+        "gemini-4-argon": "gemini-4-carbon",
+        "gemini-3.7-flash": "gemini-4-hydrogen",
+        "gemini-3.5-flash": "gemini-4-hydrogen",
+        "gemini-3-pro-preview": "gemini-4-neon",
+        "gemini-2.5-pro": "gemini-4-neon",
+        "gemini-2.5-flash": "gemini-4-hydrogen",
+        "gemini-2.5-flash-lite": "gemini-3.5-flash-lite",
+        "gemini-2.0-flash": "gemini-4-hydrogen",
+        "gemini-2.0-flash-lite": "gemini-3.5-flash-lite",
+        "gemini-1.5-pro": "gemini-4-hydrogen",
+        "gemini-1.5-flash": "gemini-4-hydrogen",
+    ]
 
     public static let legacyImageModelIDs: Set<String> = [
-        "gemini-nano-banana-2.1",
         "gemini-3.1-flash-image",
+        "gemini-3.1-flash-image-preview",
+        "gemini-2.5-flash-image",
+        "gemini-2.5-flash-image-preview",
     ]
 
     public static let visionModels: [GeminiModel] = [
         GeminiModel(id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", subtitle: "Fast, balanced"),
         GeminiModel(id: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash-Lite", subtitle: "Fastest, lowest cost"),
-        GeminiModel(id: "gemini-4-argon", name: "Gemini 4 Argon", subtitle: "Efficient reasoning"),
         GeminiModel(id: "gemini-4-neon", name: "Gemini 4 Neon", subtitle: "Frontier intelligence"),
+        GeminiModel(id: "gemini-4-carbon", name: "Gemini 4 Carbon", subtitle: "Strongest reasoning"),
     ]
 
     public static let imageModels: [GeminiModel] = [
         GeminiModel(id: "gemini-nano-banana-3", name: "Nano Banana 3", subtitle: "Default, precision editing"),
+        GeminiModel(id: "gemini-nano-banana-2.1", name: "Nano Banana 2.1", subtitle: "High efficiency, web & image search"),
         GeminiModel(id: "gemini-3-pro-image", name: "Nano Banana Pro", subtitle: "High quality"),
         GeminiModel(id: "gemini-3.1-flash-lite-image", name: "Nano Banana 2 Lite", subtitle: "Ultra-fast"),
     ]
 
     public static func resolveVisionModel(id: String) -> GeminiModel {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveID = trimmed.isEmpty ? defaultVisionModelID : trimmed
+        let lower = trimmed.lowercased()
+        let effectiveID: String
+        if trimmed.isEmpty {
+            effectiveID = defaultVisionModelID
+        } else if let migrated = deprecatedVisionModelMigrations[lower] {
+            effectiveID = migrated
+        } else if lower.hasPrefix("gemini-2.5-") || lower.hasPrefix("gemini-2.0-") || lower.hasPrefix("gemini-1.5-") {
+            effectiveID = defaultVisionModelID
+        } else {
+            effectiveID = trimmed
+        }
         if let match = visionModels.first(where: { $0.id == effectiveID }) {
             return match
         }
@@ -81,7 +109,10 @@ public enum GeminiCatalog {
 
     public static func resolveImageModel(id: String) -> GeminiModel {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveID = (trimmed.isEmpty || legacyImageModelIDs.contains(trimmed.lowercased()))
+        let lower = trimmed.lowercased()
+        let effectiveID = (trimmed.isEmpty
+            || legacyImageModelIDs.contains(lower)
+            || lower.hasPrefix("imagen-"))
             ? defaultImageModelID
             : trimmed
         if let match = imageModels.first(where: { $0.id == effectiveID }) {
@@ -248,6 +279,7 @@ func geminiImageResponseFormat(
     let effective = lower.isEmpty ? GeminiCatalog.defaultImageModelID : lower
     if effective.contains("nano-banana-3") {
         format["background"] = "opaque"
+        format["mime_type"] = "image/png"
     }
     return format
 }
@@ -284,8 +316,24 @@ public enum GeminiError: Error, Equatable, Sendable {
 
 // MARK: - Interactions API Request Builders
 
+public struct GeminiWebImageSearchOutput: Equatable, Sendable {
+    public var imageCandidates: [ImageSearchResult]
+    public var sourcePages: [GeminiGroundingSource]
+    public var grounding: GeminiGroundingMetadata
+
+    public init(
+        imageCandidates: [ImageSearchResult] = [],
+        sourcePages: [GeminiGroundingSource] = [],
+        grounding: GeminiGroundingMetadata = GeminiGroundingMetadata()
+    ) {
+        self.imageCandidates = imageCandidates
+        self.sourcePages = sourcePages
+        self.grounding = grounding
+    }
+}
+
 enum GeminiThinkingTask {
-    case queryPlan
+    case webImageSearch
     case visualRank(candidateCount: Int)
     case cardExtraction
     case brandStyleBrief
@@ -298,7 +346,7 @@ func geminiThinkingLevel(forModelID modelID: String, task: GeminiThinkingTask) -
     // Flash-Lite / 3.0 Flash models support "minimal" thinking for low-latency structured tasks.
     if effective.contains("flash-lite") || effective.hasPrefix("gemini-3-flash") || effective.hasPrefix("gemini-3.6-flash") {
         switch task {
-        case .queryPlan, .cardExtraction, .brandStyleBrief:
+        case .webImageSearch, .cardExtraction, .brandStyleBrief:
             return "minimal"
         case .visualRank:
             return "low"
@@ -308,7 +356,7 @@ func geminiThinkingLevel(forModelID modelID: String, task: GeminiThinkingTask) -
     // Gemini 4 models and Gemini 3.8 Flash support low / medium / high (not minimal).
     if effective.hasPrefix("gemini-4") || effective.hasPrefix("gemini-3.8") {
         switch task {
-        case .queryPlan, .cardExtraction, .brandStyleBrief:
+        case .webImageSearch, .cardExtraction, .brandStyleBrief:
             return "low"
         case let .visualRank(candidateCount):
             return candidateCount > 12 ? "medium" : "low"
@@ -318,26 +366,126 @@ func geminiThinkingLevel(forModelID modelID: String, task: GeminiThinkingTask) -
     return nil
 }
 
-public func makeGeminiQueryPlanRequest(
+/// Builds a Google-Search-grounded Gemini Interactions request that discovers authentic loyalty
+/// card graphics, brand logos, and official brand/Wikimedia web pages for `programName`.
+public func makeGeminiWebImageSearchRequest(
     programName: String,
+    cardTemplate: CardTemplate = .barcode,
     modelID: String = GeminiCatalog.defaultVisionModelID,
     apiKey: String
 ) throws -> GeminiHTTPRequest {
-    let structured = AIPrompts.queryPlanSchema(includeArrayBounds: true)
+    let trimmed = programName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { throw GeminiError.invalidResponse }
+
+    let structured = AIPrompts.webImageSearchSchema()
     return try makeGeminiInteractionRequest(
         modelID: modelID,
         apiKey: apiKey,
-        systemInstruction: AIPrompts.queryPlanSystemPrompt,
-        input: AIPrompts.queryPlanUserPrompt(programName: programName),
+        systemInstruction: AIPrompts.webImageSearchSystemPrompt(for: cardTemplate),
+        input: AIPrompts.webImageSearchUserPrompt(programName: trimmed),
+        tools: [["type": "google_search"]],
         responseFormat: [
             "type": "text",
             "mime_type": "application/json",
             "schema": structured.schema,
         ],
-        thinkingLevel: geminiThinkingLevel(forModelID: modelID, task: .queryPlan),
+        thinkingLevel: geminiThinkingLevel(forModelID: modelID, task: .webImageSearch),
         maxOutputTokens: nil,
-        timeout: 25
+        timeout: 35
     )
+}
+
+/// Parses a Google-Search-grounded Gemini image discovery response into direct raster image
+/// candidates, verified source pages for HTML image extraction, and grounding metadata.
+public func extractGeminiWebImageSearch(
+    status: Int,
+    body: Data,
+    programName: String
+) -> Result<GeminiWebImageSearchOutput, GeminiError> {
+    switch extractGeminiInteractionTextWithGrounding(status: status, body: body) {
+    case let .failure(error):
+        return .failure(error)
+    case let .success((text, grounding)):
+        var directImages: [ImageSearchResult] = []
+        var seenImageURLs = Set<URL>()
+        var pages: [GeminiGroundingSource] = []
+        var seenPageURLs = Set<URL>()
+
+        func appendPage(title: String, rawURL: String) {
+            let cleanedURL = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let url = URL(string: cleanedURL),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = url.host,
+                  !host.isEmpty else { return }
+            let ext = url.pathExtension.lowercased()
+            let directRasterExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif", "heic", "avif"]
+            if directRasterExts.contains(ext), isLikelyDownloadableRasterImageURL(url) {
+                if seenImageURLs.insert(url).inserted {
+                    let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    directImages.append(ImageSearchResult(
+                        title: cleanTitle.isEmpty ? programName : cleanTitle,
+                        imageURL: url
+                    ))
+                }
+                return
+            }
+            if seenPageURLs.insert(url).inserted {
+                let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                pages.append(GeminiGroundingSource(
+                    title: cleanTitle.isEmpty ? host : cleanTitle,
+                    url: url
+                ))
+            }
+        }
+
+        if let jsonData = extractJSONObjectData(from: text),
+           let decoded = try? JSONDecoder().decode(GeminiWebImageSearchPayload.self, from: jsonData) {
+            for item in decoded.images ?? [] {
+                let rawImageURL = item.imageUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard let imageURL = URL(string: rawImageURL),
+                      isLikelyDownloadableRasterImageURL(imageURL),
+                      seenImageURLs.insert(imageURL).inserted else { continue }
+                let sourceURL = item.sourceUrl
+                    .flatMap { URL(string: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                    .flatMap { url -> URL? in
+                        guard let s = url.scheme?.lowercased(), s == "http" || s == "https", url.host != nil else { return nil }
+                        return url
+                    }
+                let cleanTitle = item.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                directImages.append(ImageSearchResult(
+                    title: cleanTitle.isEmpty ? programName : cleanTitle,
+                    imageURL: imageURL,
+                    sourcePageURL: sourceURL
+                ))
+                if let sourceURL {
+                    appendPage(title: cleanTitle, rawURL: sourceURL.absoluteString)
+                }
+            }
+            for page in decoded.pages ?? [] {
+                if let urlString = page.url {
+                    appendPage(title: page.title ?? "", rawURL: urlString)
+                }
+            }
+        }
+
+        // Always incorporate verified Google Search url_citation sources as fallback/enrichment pages.
+        for citation in grounding.citations {
+            appendPage(title: citation.title, rawURL: citation.url.absoluteString)
+        }
+
+        let prioritizedImages = mergeImageSearchResults(
+            [directImages],
+            limit: 12,
+            prioritizingExactProgramName: programName
+        )
+
+        return .success(GeminiWebImageSearchOutput(
+            imageCandidates: prioritizedImages,
+            sourcePages: Array(pages.prefix(8)),
+            grounding: grounding
+        ))
+    }
 }
 
 public func makeGeminiVisualRankRequest(
@@ -385,9 +533,9 @@ public func makeGeminiVisualRankRequest(
     )
 }
 
-// MARK: - Decisions API (Gemini Decision 1) Visual Ranking
+// MARK: - Decisions API (Gemini Decision 2) Visual Ranking
 
-/// Builds a `POST /v1beta/decisions` request for `gemini-decision-1` that evaluates every rendered
+/// Builds a `POST /v1beta/decisions` request for `gemini-decision-2` that evaluates every rendered
 /// card preview across 3 calibrated linear rubrics (`brand`, `clean`, `fit`) in a single pass with
 /// zero output tokens.
 public func makeGeminiDecisionVisualRankRequest(
@@ -503,6 +651,7 @@ public func makeGeminiDecisionVisualRankRequest(
         "x-goog-api-key": trimmedKey,
         "Content-Type": "application/json",
         "Accept": "application/json",
+        "Api-Revision": GeminiCatalog.interactionsAPIRevision,
     ]
     return GeminiHTTPRequest(
         url: GeminiCatalog.decisionsURL,
@@ -526,7 +675,7 @@ public func extractGeminiDecisionVisualRanking(
         return .failure(.invalidResponse)
     }
 
-    var scored: [(candidate: RankedCandidate, rawTotal: Double)] = []
+    var scored: [(candidate: RankedCandidate, rawTotal: Double, confidence: Double)] = []
     scored.reserveCapacity(candidateCount)
 
     for index in 0..<candidateCount {
@@ -548,9 +697,15 @@ public func extractGeminiDecisionVisualRanking(
             total = min(total, brand)
         }
 
+        let avgConfidence = (
+            (parseDecisionConfidence(answers["c\(index)_brand"]) ?? 0.5)
+                + (parseDecisionConfidence(answers["c\(index)_clean"]) ?? 0.5)
+                + (parseDecisionConfidence(answers["c\(index)_fit"]) ?? 0.5)
+        ) / 3.0
+
         let intScore = min(100, max(0, Int(total.rounded())))
         let reason = decisionVisualReason(brand: brand, clean: clean, fit: fit)
-        scored.append((RankedCandidate(index: index, score: intScore, reason: reason), total))
+        scored.append((RankedCandidate(index: index, score: intScore, reason: reason), total, avgConfidence))
     }
 
     guard !scored.isEmpty else {
@@ -564,6 +719,9 @@ public func extractGeminiDecisionVisualRanking(
         if abs(lhs.rawTotal - rhs.rawTotal) > 0.0001 {
             return lhs.rawTotal > rhs.rawTotal
         }
+        if abs(lhs.confidence - rhs.confidence) > 0.0001 {
+            return lhs.confidence > rhs.confidence
+        }
         return lhs.candidate.index < rhs.candidate.index
     }
     return .success(sorted.map(\.candidate))
@@ -575,6 +733,18 @@ private func parseDecisionScore(_ answer: [String: Any]?) -> Double? {
         return val
     }
     if let num = answer["score"] as? NSNumber {
+        let d = num.doubleValue
+        return d.isFinite ? d : nil
+    }
+    return nil
+}
+
+private func parseDecisionConfidence(_ answer: [String: Any]?) -> Double? {
+    guard let answer else { return nil }
+    if let val = answer["confidence"] as? Double, val.isFinite {
+        return val
+    }
+    if let num = answer["confidence"] as? NSNumber {
         let d = num.doubleValue
         return d.isFinite ? d : nil
     }
@@ -636,7 +806,7 @@ public func makeGeminiCardExtractionRequest(
         "text": AIPrompts.cardExtractionClosingPrompt(sideCount: encodedImages.count, detectedBarcodes: detectedBarcodes),
     ])
 
-    let structured = AIPrompts.cardExtractionSchema(useAnyOfNullability: false)
+    let structured = AIPrompts.cardExtractionSchema()
 
     return try makeGeminiInteractionRequest(
         modelID: modelID,
@@ -864,7 +1034,7 @@ public func makeGeminiCardArtworkRequest(
         ),
         thinkingLevel: nil,
         maxOutputTokens: nil,
-        timeout: 90
+        timeout: 120
     )
 }
 
@@ -948,7 +1118,7 @@ public func makeGeminiRestoreArtworkRequest(
         ),
         thinkingLevel: nil,
         maxOutputTokens: nil,
-        timeout: 90
+        timeout: 120
     )
 }
 
@@ -1030,7 +1200,7 @@ public func makeGeminiReworkArtworkRequest(
         ),
         thinkingLevel: nil,
         maxOutputTokens: nil,
-        timeout: 90
+        timeout: 120
     )
 }
 
@@ -1129,6 +1299,22 @@ private struct GeminiBrandStyleBriefPayload: Decodable {
     var designCues: String?
 }
 
+private struct GeminiWebImageSearchPayload: Decodable {
+    struct ImageItem: Decodable {
+        var title: String?
+        var imageUrl: String?
+        var sourceUrl: String?
+    }
+
+    struct PageItem: Decodable {
+        var title: String?
+        var url: String?
+    }
+
+    var images: [ImageItem]?
+    var pages: [PageItem]?
+}
+
 private func extractGeminiGroundingMetadata(from steps: [[String: Any]]) -> GeminiGroundingMetadata {
     var queries: [String] = []
     var seenQueries = Set<String>()
@@ -1211,6 +1397,7 @@ private func makeGeminiInteractionRequest(
         "x-goog-api-key": trimmedKey,
         "Content-Type": "application/json",
         "Accept": "application/json",
+        "Api-Revision": GeminiCatalog.interactionsAPIRevision,
     ]
 
     var payload: [String: Any] = [

@@ -34,7 +34,7 @@ enum GeminiPreferences {
         get {
             let stored = UserDefaults.standard.string(forKey: visionModelIDKey)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return stored.isEmpty ? GeminiCatalog.defaultVisionModelID : stored
+            return GeminiCatalog.resolveVisionModel(id: stored).id
         }
         set {
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -83,17 +83,7 @@ enum GeminiPreferences {
     }
 }
 
-struct AIBackendError: Error, Equatable, Sendable {
-    var isAuthError: Bool
-    var userSummary: String?
-
-    init(gemini error: GeminiError) {
-        self.isAuthError = (error == .unauthorized || error == .forbidden)
-        self.userSummary = error.userSummary
-    }
-}
-
-struct ActiveAIVisionBackend: Sendable {
+struct GeminiSession: Sendable {
     let model: GeminiModel
     let apiKey: String
     let useDecisionRanking: Bool
@@ -103,37 +93,37 @@ struct ActiveAIVisionBackend: Sendable {
     }
 
     var rankingModelDisplayName: String {
-        useDecisionRanking ? "Gemini Decision 1" : model.name
-    }
-
-    var authFailureNotice: String {
-        Copy.geminiUnauthorized
+        useDecisionRanking ? "Gemini Decision 2" : model.name
     }
 
     @MainActor
-    static func resolve() -> ActiveAIVisionBackend? {
+    static func resolve() -> GeminiSession? {
         let geminiKey = GeminiKeychain.effectiveKey()
         guard !geminiKey.isEmpty else { return nil }
-        return ActiveAIVisionBackend(
+        return GeminiSession(
             model: GeminiPreferences.selectedVisionModel,
             apiKey: geminiKey,
             useDecisionRanking: GeminiPreferences.useDecisionRanking
         )
     }
 
-    func planQueries(programName: String) async -> Result<[String], AIBackendError>? {
-        await GeminiClient.planQueries(
+    func searchWebImages(
+        programName: String,
+        cardTemplate: CardTemplate = .barcode
+    ) async -> Result<GeminiWebImageSearchOutput, GeminiError>? {
+        await GeminiClient.searchWebImages(
             programName: programName,
+            cardTemplate: cardTemplate,
             modelID: model.id,
             apiKey: apiKey
-        )?.mapError(AIBackendError.init(gemini:))
+        )
     }
 
     func rankCandidates(
         programName: String,
         candidates: [VisionImageInput],
         cardTemplate: CardTemplate = .barcode
-    ) async -> Result<[RankedCandidate], AIBackendError>? {
+    ) async -> Result<[RankedCandidate], GeminiError>? {
         await GeminiClient.rankCandidates(
             programName: programName,
             candidates: candidates,
@@ -141,44 +131,54 @@ struct ActiveAIVisionBackend: Sendable {
             modelID: model.id,
             apiKey: apiKey,
             useDecisionModel: useDecisionRanking
-        )?.mapError(AIBackendError.init(gemini:))
+        )
     }
 
     func extractCardFields(
         from images: [CGImage],
         detectedBarcodes: [String],
         detectedTemplate: CardTemplate? = nil
-    ) async -> Result<ExtractedCardFields, AIBackendError>? {
+    ) async -> Result<ExtractedCardFields, GeminiError>? {
         await GeminiClient.extractCardFields(
             from: images,
             detectedBarcodes: detectedBarcodes,
             detectedTemplate: detectedTemplate,
             modelID: model.id,
             apiKey: apiKey
-        )?.mapError(AIBackendError.init(gemini:))
+        )
     }
 }
 
 enum GeminiClient {
     private static let logger = Logger(subsystem: "app.loyaltybase.LoyaltyBase", category: "Gemini")
 
-    static func planQueries(
+    static func searchWebImages(
         programName: String,
+        cardTemplate: CardTemplate = .barcode,
         modelID: String,
         apiKey: String
-    ) async -> Result<[String], GeminiError>? {
-        guard let httpRequest = try? makeGeminiQueryPlanRequest(
+    ) async -> Result<GeminiWebImageSearchOutput, GeminiError>? {
+        guard let httpRequest = try? makeGeminiWebImageSearchRequest(
             programName: programName,
+            cardTemplate: cardTemplate,
             modelID: modelID,
             apiKey: apiKey
         ) else {
             return .failure(.invalidResponse)
         }
-        guard let textResult = await sendForText(httpRequest, modelID: modelID, operation: "planQueries") else {
+        guard let raw = await perform(httpRequest, modelID: modelID, operation: "searchWebImages") else {
             return nil
         }
-        return textResult.map { text in
-            parseQueryPlan(from: text, fallbackProgramName: programName)
+        switch raw {
+        case let .success((status, data)):
+            let result = extractGeminiWebImageSearch(status: status, body: data, programName: programName)
+            if case let .failure(err) = result {
+                let preview = String(data: data.prefix(240), encoding: .utf8) ?? ""
+                logger.error("searchWebImages failed for \(modelID, privacy: .public) HTTP \(status): \(String(describing: err), privacy: .public) body=\(preview, privacy: .public)")
+            }
+            return result
+        case let .failure(error):
+            return .failure(error)
         }
     }
 
@@ -216,10 +216,10 @@ enum GeminiClient {
                     return decisionResult
                 case let .failure(error):
                     let preview = String(data: data.prefix(240), encoding: .utf8) ?? ""
-                    logger.notice("gemini-decision-1 unavailable (\(String(describing: error), privacy: .public), HTTP \(status)); falling back to \(modelID, privacy: .public). body=\(preview, privacy: .public)")
+                    logger.notice("\(GeminiCatalog.decisionModelID, privacy: .public) unavailable (\(String(describing: error), privacy: .public), HTTP \(status)); falling back to \(modelID, privacy: .public). body=\(preview, privacy: .public)")
                 }
             case let .failure(error):
-                logger.notice("gemini-decision-1 network error (\(String(describing: error), privacy: .public)); falling back to \(modelID, privacy: .public)")
+                logger.notice("\(GeminiCatalog.decisionModelID, privacy: .public) network error (\(String(describing: error), privacy: .public)); falling back to \(modelID, privacy: .public)")
             }
         }
 
