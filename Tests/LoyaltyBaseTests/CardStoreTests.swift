@@ -209,4 +209,116 @@ final class CardStoreTests: XCTestCase {
         XCTAssertEqual(try finalStore.allCards().map(\.id), [addedID, northwindID, harborID])
         XCTAssertEqual(try finalStore.allCards().map(\.sortOrder), [0, 1, 2])
     }
+
+    func testNewStoreStampsCurrentSchemaVersionWithoutCreatingBackup() throws {
+        let directory = makeTemporaryDirectory()
+        let store = try CardStore(directory: directory)
+        _ = try store.save(draft: draft("Harbor", "Alex"), image: pngImage(), replacing: nil)
+
+        let storeURL = directory.appending(path: "store.sqlite")
+        XCTAssertEqual(try readSQLiteUserVersion(at: storeURL), CardStore.currentSchemaVersion)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.backupsDirectory.path))
+
+        // Reopening at the same schema version does not create redundant backups.
+        _ = try CardStore(directory: directory)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.backupsDirectory.path))
+    }
+
+    func testUpgradingOlderOrUnversionedStoreCreatesReadableBackupAndPreservesCustomFields() throws {
+        let directory = makeTemporaryDirectory()
+        let storeURL = directory.appending(path: "store.sqlite")
+
+        let initial = try CardStore(directory: directory)
+        var qrDraft = draft("The Butchery Club", "Alex")
+        qrDraft.template = .qrCode
+        let firstID = try initial.save(draft: qrDraft, image: pngImage(), replacing: nil)
+        let secondID = try initial.save(draft: draft("Alpha", "Alex"), image: pngImage(), replacing: nil)
+        try initial.reorderCards(orderedIDs: [firstID, secondID])
+
+        // Simulate a pre-safeguard store (PRAGMA user_version = 0).
+        try writeSQLiteUserVersion(0, at: storeURL)
+        XCTAssertEqual(try readSQLiteUserVersion(at: storeURL), 0)
+
+        // Opening at currentSchemaVersion takes a standalone backup and stamps currentSchemaVersion.
+        let upgraded = try CardStore(directory: directory)
+        XCTAssertEqual(try readSQLiteUserVersion(at: storeURL), CardStore.currentSchemaVersion)
+
+        let cards = try upgraded.allCards()
+        XCTAssertEqual(cards.map(\.id), [firstID, secondID])
+        XCTAssertEqual(cards.map(\.sortOrder), [0, 1])
+        XCTAssertEqual(cards[0].template, .qrCode)
+
+        let backups = try FileManager.default.contentsOfDirectory(
+            at: upgraded.backupsDirectory,
+            includingPropertiesForKeys: nil
+        ).filter { $0.pathExtension == "sqlite" }
+        XCTAssertEqual(backups.count, 1)
+        XCTAssertTrue(backups[0].lastPathComponent.hasPrefix("store-v0-"))
+
+        // Verify the standalone backup itself is a valid SQLite copy containing all cards.
+        let restoreDir = makeTemporaryDirectory()
+        try FileManager.default.createDirectory(at: restoreDir, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: backups[0], to: restoreDir.appending(path: "store.sqlite"))
+        let restored = try CardStore(directory: restoreDir)
+        let restoredCards = try restored.allCards()
+        XCTAssertEqual(restoredCards.map(\.programName), ["The Butchery Club", "Alpha"])
+        XCTAssertEqual(restoredCards[0].template, .qrCode)
+        XCTAssertEqual(restoredCards.map(\.sortOrder), [0, 1])
+    }
+
+    func testOpeningNewerSchemaRefusesDowngradeAndLeavesStoreUntouched() throws {
+        let directory = makeTemporaryDirectory()
+        let storeURL = directory.appending(path: "store.sqlite")
+
+        let modern = try CardStore(directory: directory, schemaVersion: CardStore.currentSchemaVersion + 1)
+        var qrDraft = draft("The Butchery Club", "Alex")
+        qrDraft.template = .qrCode
+        let id = try modern.save(draft: qrDraft, image: pngImage(), replacing: nil)
+        try modern.reorderCards(orderedIDs: [id])
+        XCTAssertEqual(try readSQLiteUserVersion(at: storeURL), CardStore.currentSchemaVersion + 1)
+
+        // An older build (supporting only currentSchemaVersion) must refuse to open it.
+        XCTAssertThrowsError(try CardStore(directory: directory, schemaVersion: CardStore.currentSchemaVersion)) { error in
+            XCTAssertEqual(
+                error as? CardStoreError,
+                .newerDatabaseSchema(
+                    found: CardStore.currentSchemaVersion + 1,
+                    supported: CardStore.currentSchemaVersion
+                )
+            )
+        }
+
+        // Database remains untouched and opens cleanly with the newer build.
+        let reopened = try CardStore(directory: directory, schemaVersion: CardStore.currentSchemaVersion + 1)
+        let cards = try reopened.allCards()
+        XCTAssertEqual(cards.count, 1)
+        XCTAssertEqual(cards[0].template, .qrCode)
+        XCTAssertEqual(cards[0].sortOrder, 0)
+    }
+
+    func testPreMigrationBackupsArePrunedToRetentionLimit() throws {
+        let directory = makeTemporaryDirectory()
+        let storeURL = directory.appending(path: "store.sqlite")
+        let initial = try CardStore(directory: directory, schemaVersion: 1)
+        _ = try initial.save(draft: draft("Harbor", "Alex"), image: pngImage(), replacing: nil)
+
+        for version in Int32(2)...Int32(8) {
+            _ = try CardStore(directory: directory, schemaVersion: version)
+            XCTAssertEqual(try readSQLiteUserVersion(at: storeURL), version)
+        }
+
+        let backups = try FileManager.default.contentsOfDirectory(
+            at: initial.backupsDirectory,
+            includingPropertiesForKeys: nil
+        ).filter { $0.pathExtension == "sqlite" }
+        XCTAssertEqual(backups.count, CardStore.maxRetainedBackups)
+    }
+
+    private func makeTemporaryDirectory() -> URL {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        return directory
+    }
 }

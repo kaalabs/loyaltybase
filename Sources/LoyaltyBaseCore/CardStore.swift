@@ -1,5 +1,6 @@
 import Foundation
 import ImageIO
+import SQLite3
 import SwiftData
 
 public struct StoredCard: Codable, Equatable, Sendable {
@@ -138,6 +139,7 @@ public enum CardStoreError: Error, Equatable, Sendable {
     case missingCard
     case missingDevice
     case invalidPairingData(String)
+    case newerDatabaseSchema(found: Int32, supported: Int32)
 }
 
 @Model
@@ -263,12 +265,22 @@ final class ServerStateEntity {
 
 @MainActor
 public final class CardStore {
+    /// Monotonic SQLite `PRAGMA user_version` stamped on `store.sqlite`.
+    /// Increment this whenever `@Model` entities add/change stored properties or tables so
+    /// older builds refuse destructive downgrade migrations and newer builds take a pre-migration backup.
+    public static let currentSchemaVersion: Int32 = 3
+    public static let maxRetainedBackups = 5
+
     private let directory: URL
     private let container: ModelContainer
 
     public var onRevisionChange: ((Int64) -> Void)?
 
-    public init(directory: URL) throws {
+    public convenience init(directory: URL) throws {
+        try self.init(directory: directory, schemaVersion: Self.currentSchemaVersion)
+    }
+
+    init(directory: URL, schemaVersion: Int32) throws {
         self.directory = directory
         let fileManager = FileManager.default
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -286,10 +298,19 @@ public final class CardStore {
                 try? fileManager.removeItem(at: item)
             }
         }
+
+        let storeURL = directory.appending(path: "store.sqlite")
+        let preOpenState = try inspectAndGuardStoreSchema(
+            storeURL: storeURL,
+            backupsDirectory: directory.appending(path: "backups", directoryHint: .isDirectory),
+            supportedVersion: schemaVersion,
+            maxBackups: Self.maxRetainedBackups
+        )
+
         let container = try ModelContainer(
             for: CardEntity.self, DeletedCardEntity.self, PairedDeviceEntity.self, ServerStateEntity.self,
             configurations: ModelConfiguration(
-                url: directory.appending(path: "store.sqlite"),
+                url: storeURL,
                 cloudKitDatabase: .none
             )
         )
@@ -297,6 +318,14 @@ public final class CardStore {
         container.mainContext.autosaveEnabled = false
         self.container = container
         try ensureSyncStateAndBackfill()
+
+        if preOpenState.needsVersionStamp {
+            try writeSQLiteUserVersion(schemaVersion, at: storeURL)
+        }
+    }
+
+    public var backupsDirectory: URL {
+        directory.appending(path: "backups", directoryHint: .isDirectory)
     }
 
     public func allCards() throws -> [StoredCard] {
@@ -982,4 +1011,200 @@ private func sortBefore(_ lhs: StoredCard, _ rhs: StoredCard) -> Bool {
         return member == .orderedAscending
     }
     return lhs.id.uuidString < rhs.id.uuidString
+}
+
+// MARK: - SQLite Schema Version Guard & Pre-Migration Backup
+
+private struct StorePreOpenState {
+    var needsVersionStamp: Bool
+}
+
+private enum SQLiteGuardError: Error {
+    case openFailed(Int32)
+    case statementFailed(Int32)
+    case backupFailed(Int32)
+}
+
+private func inspectAndGuardStoreSchema(
+    storeURL: URL,
+    backupsDirectory: URL,
+    supportedVersion: Int32,
+    maxBackups: Int
+) throws -> StorePreOpenState {
+    let fileManager = FileManager.default
+    guard fileManager.fileExists(atPath: storeURL.path) else {
+        return StorePreOpenState(needsVersionStamp: true)
+    }
+    let attrs = try? fileManager.attributesOfItem(atPath: storeURL.path)
+    let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+    guard fileSize > 0 else {
+        return StorePreOpenState(needsVersionStamp: true)
+    }
+
+    let storedVersion = try readSQLiteUserVersion(at: storeURL)
+    if storedVersion > supportedVersion {
+        throw CardStoreError.newerDatabaseSchema(found: storedVersion, supported: supportedVersion)
+    }
+    if storedVersion < supportedVersion {
+        try fileManager.createDirectory(at: backupsDirectory, withIntermediateDirectories: true)
+        let timestamp = backupTimestampString(Date())
+        let shortID = String(UUID().uuidString.prefix(8)).lowercased()
+        let backupURL = backupsDirectory.appending(path: "store-v\(storedVersion)-\(timestamp)-\(shortID).sqlite")
+        try backupSQLiteDatabase(from: storeURL, to: backupURL)
+        pruneOldBackups(in: backupsDirectory, maxBackups: maxBackups)
+        return StorePreOpenState(needsVersionStamp: true)
+    }
+    return StorePreOpenState(needsVersionStamp: false)
+}
+
+func readSQLiteUserVersion(at storeURL: URL) throws -> Int32 {
+    var db: OpaquePointer?
+    // WAL-mode databases without an existing -shm file require READWRITE so SQLite can map -shm.
+    var openRC = sqlite3_open_v2(storeURL.path, &db, SQLITE_OPEN_READWRITE, nil)
+    if openRC != SQLITE_OK {
+        if let db {
+            sqlite3_close_v2(db)
+        }
+        db = nil
+        openRC = sqlite3_open_v2(storeURL.path, &db, SQLITE_OPEN_READONLY, nil)
+    }
+    defer {
+        if let db {
+            sqlite3_close_v2(db)
+        }
+    }
+    guard openRC == SQLITE_OK, let db else {
+        throw SQLiteGuardError.openFailed(openRC)
+    }
+    sqlite3_busy_timeout(db, 3000)
+
+    var statement: OpaquePointer?
+    let prepareRC = sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &statement, nil)
+    defer {
+        if let statement {
+            sqlite3_finalize(statement)
+        }
+    }
+    guard prepareRC == SQLITE_OK, let statement else {
+        throw SQLiteGuardError.statementFailed(prepareRC)
+    }
+    let stepRC = sqlite3_step(statement)
+    guard stepRC == SQLITE_ROW else {
+        throw SQLiteGuardError.statementFailed(stepRC)
+    }
+    return sqlite3_column_int(statement, 0)
+}
+
+func writeSQLiteUserVersion(_ version: Int32, at storeURL: URL) throws {
+    var db: OpaquePointer?
+    let openRC = sqlite3_open_v2(storeURL.path, &db, SQLITE_OPEN_READWRITE, nil)
+    defer {
+        if let db {
+            sqlite3_close_v2(db)
+        }
+    }
+    guard openRC == SQLITE_OK, let db else {
+        throw SQLiteGuardError.openFailed(openRC)
+    }
+    sqlite3_busy_timeout(db, 3000)
+
+    let sql = "PRAGMA user_version = \(version);"
+    let execRC = sqlite3_exec(db, sql, nil, nil, nil)
+    guard execRC == SQLITE_OK else {
+        throw SQLiteGuardError.statementFailed(execRC)
+    }
+}
+
+private func backupSQLiteDatabase(from sourceURL: URL, to destinationURL: URL) throws {
+    let fileManager = FileManager.default
+    let stagingURL = destinationURL
+        .deletingLastPathComponent()
+        .appending(path: ".\(UUID().uuidString).sqlite.tmp")
+    defer {
+        if fileManager.fileExists(atPath: stagingURL.path) {
+            try? fileManager.removeItem(at: stagingURL)
+        }
+    }
+
+    do {
+        var sourceDB: OpaquePointer?
+        var srcRC = sqlite3_open_v2(sourceURL.path, &sourceDB, SQLITE_OPEN_READWRITE, nil)
+        if srcRC != SQLITE_OK {
+            if let sourceDB {
+                sqlite3_close_v2(sourceDB)
+            }
+            sourceDB = nil
+            srcRC = sqlite3_open_v2(sourceURL.path, &sourceDB, SQLITE_OPEN_READONLY, nil)
+        }
+        defer {
+            if let sourceDB {
+                sqlite3_close_v2(sourceDB)
+            }
+        }
+        guard srcRC == SQLITE_OK, let sourceDB else {
+            throw SQLiteGuardError.openFailed(srcRC)
+        }
+        sqlite3_busy_timeout(sourceDB, 3000)
+
+        var destDB: OpaquePointer?
+        let dstRC = sqlite3_open_v2(stagingURL.path, &destDB, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
+        defer {
+            if let destDB {
+                sqlite3_close_v2(destDB)
+            }
+        }
+        guard dstRC == SQLITE_OK, let destDB else {
+            throw SQLiteGuardError.openFailed(dstRC)
+        }
+
+        guard let backup = sqlite3_backup_init(destDB, "main", sourceDB, "main") else {
+            throw SQLiteGuardError.backupFailed(sqlite3_errcode(destDB))
+        }
+        let stepRC = sqlite3_backup_step(backup, -1)
+        let finishRC = sqlite3_backup_finish(backup)
+        guard stepRC == SQLITE_DONE else {
+            throw SQLiteGuardError.backupFailed(stepRC)
+        }
+        guard finishRC == SQLITE_OK else {
+            throw SQLiteGuardError.backupFailed(finishRC)
+        }
+        // Convert the backup to rollback journal mode so it is a self-contained single file without -wal/-shm.
+        _ = sqlite3_exec(destDB, "PRAGMA journal_mode = DELETE;", nil, nil, nil)
+    }
+
+    try fileManager.moveItem(at: stagingURL, to: destinationURL)
+}
+
+private func pruneOldBackups(in backupsDirectory: URL, maxBackups: Int) {
+    guard maxBackups > 0 else { return }
+    let fileManager = FileManager.default
+    guard let items = try? fileManager.contentsOfDirectory(
+        at: backupsDirectory,
+        includingPropertiesForKeys: [.contentModificationDateKey],
+        options: [.skipsHiddenFiles]
+    ) else {
+        return
+    }
+    let backups = items
+        .filter { $0.pathExtension.lowercased() == "sqlite" }
+        .sorted { lhs, rhs in
+            let lhsDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rhsDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if lhsDate != rhsDate {
+                return lhsDate > rhsDate
+            }
+            return lhs.lastPathComponent > rhs.lastPathComponent
+        }
+    guard backups.count > maxBackups else { return }
+    for obsolete in backups.dropFirst(maxBackups) {
+        try? fileManager.removeItem(at: obsolete)
+    }
+}
+
+private func backupTimestampString(_ date: Date) -> String {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(secondsFromGMT: 0)
+    formatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
+    return formatter.string(from: date)
 }

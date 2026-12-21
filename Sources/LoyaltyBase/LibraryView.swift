@@ -1,6 +1,9 @@
 import AppKit
 import LoyaltyBaseCore
+import OSLog
 import SwiftUI
+
+private let libraryLogger = Logger(subsystem: "app.loyaltybase.LoyaltyBase", category: "CardStore")
 
 private struct RenderCacheKey: Hashable {
     var id: UUID
@@ -18,6 +21,7 @@ final class LibrarySession: ObservableObject {
     @Published var canPrint = false
     let store: CardStore?
     let storeFailed: Bool
+    let storeFailureMessage: String?
 
     var onNewCard: (() -> Void)?
     var onPrint: (() -> Void)?
@@ -30,24 +34,36 @@ final class LibrarySession: ObservableObject {
         guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             store = nil
             storeFailed = true
+            storeFailureMessage = Copy.storeLoadFailed
             return
         }
         let directory = base.appending(path: "LoyaltyBase", directoryHint: .isDirectory)
         let opened: CardStore
         do {
             opened = try CardStore(directory: directory)
-        } catch {
+        } catch CardStoreError.newerDatabaseSchema(let found, let supported) {
+            libraryLogger.error("Refusing to open store with newer schema version \(found) (supported: \(supported))")
             store = nil
             storeFailed = true
+            storeFailureMessage = Copy.storeNewerSchema
+            return
+        } catch {
+            libraryLogger.error("Failed to open CardStore: \(error.localizedDescription, privacy: .public)")
+            store = nil
+            storeFailed = true
+            storeFailureMessage = Copy.storeLoadFailed
             return
         }
         store = opened
         do {
             cards = try opened.allCards()
             storeFailed = false
+            storeFailureMessage = nil
         } catch {
+            libraryLogger.error("Failed to read cards from CardStore: \(error.localizedDescription, privacy: .public)")
             cards = []
             storeFailed = true
+            storeFailureMessage = Copy.storeLoadFailed
         }
     }
 
@@ -152,7 +168,9 @@ struct LibraryView: View {
         let eligible = isPrintActionAvailable(candidates)
         Group {
             if session.storeFailed {
-                Text(Copy.storeLoadFailed)
+                Text(session.storeFailureMessage ?? Copy.storeLoadFailed)
+                    .multilineTextAlignment(.center)
+                    .padding()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if session.cards.isEmpty {
                 VStack(spacing: 12) {

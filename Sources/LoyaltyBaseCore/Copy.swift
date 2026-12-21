@@ -20,6 +20,7 @@ public enum Copy {
     public static let saveFailed = "LoyaltyBase could not save the card on this Mac."
     public static let reorderFailed = "LoyaltyBase could not save the card order on this Mac."
     public static let storeLoadFailed = "LoyaltyBase could not open the card library on this Mac."
+    public static let storeNewerSchema = "This card library was created or updated by a newer version of LoyaltyBase. Update LoyaltyBase to open it safely without losing data."
     public static let deleteFailed = "LoyaltyBase could not delete the selected cards on this Mac."
     public static let emptyLibrary = "No cards yet"
     public static let privateNote = "Private note"
