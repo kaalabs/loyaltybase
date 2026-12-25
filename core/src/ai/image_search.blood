@@ -1,0 +1,837 @@
+namespace loyaltybase_core
+
+pub const WEB_IMAGE_USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+pub const MAX_DOWNLOADED_IMAGE_BYTES: u64 = 25 * 1024 * 1024
+pub const MAX_FETCHED_PAGE_BYTES: u64 = 512 * 1024
+
+pub fn is_acceptable_image_download(status: u16, content_length: i64) -> bool {
+    if status < 200 || status > 299 {
+        return false
+    }
+    if content_length > MAX_DOWNLOADED_IMAGE_BYTES.to_i64() {
+        return false
+    }
+    true
+}
+
+pub fn is_acceptable_html_response(status: u16, content_length: i64, mime_type: Option<str>) -> bool {
+    if status < 200 || status > 299 {
+        return false
+    }
+    if content_length > (MAX_FETCHED_PAGE_BYTES * 4).to_i64() {
+        return false
+    }
+    if mime_type is .Some(raw) {
+        let m = std.text.ascii_lower_str(raw.trim())
+        if !m.is_empty() {
+            return m.contains("html") || m.contains("xhtml") || m == "text/plain"
+        }
+    }
+    true
+}
+
+@derive(Eq)
+pub struct ImageSearchResult {
+    pub title: str
+    pub image_url: str
+    pub source_page_url: Option<str> = .None
+}
+
+@derive(Eq)
+pub enum ImageSearchInterpretation {
+    Success { pub results: Vec<ImageSearchResult>, pub message: Option<str> }
+    Failure { pub message: str }
+}
+
+@derive(Eq)
+pub struct PreparedImage {
+    pub data: Vec<u8>
+    pub file_extension: str
+}
+
+@derive(Eq)
+pub struct GroundingChipLink {
+    pub label: str
+    pub url: str
+}
+
+// --- Lightweight URL parsing helpers ---
+
+pub fn url_scheme_lower(url: str) -> Option<str> {
+    let sep: Option<u64> = try { .Some(url.find("://")?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = sep else { return .None }
+    let v: view str = url[0..pos]
+    .Some(std.text.ascii_lower_str(v.to_owned()))
+}
+
+pub fn url_host_lower(url: str) -> Option<str> {
+    let sep: Option<u64> = try { .Some(url.find("://")?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = sep else { return .None }
+    let start = pos + 3
+    if start >= url.len() { return .None }
+    let end = url.len()
+    for i in start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' || b == ':' {
+            end = i
+            break
+        }
+        if b <= 32 || b == 127 {
+            return .None
+        }
+    }
+    if end <= start { return .None }
+    let v: view str = url[start..end]
+    .Some(std.text.ascii_lower_str(v.to_owned()))
+}
+
+pub fn url_path_only(url: str) -> str {
+    let sep: Option<u64> = try { .Some(url.find("://")?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = sep else { return "" }
+    let start = pos + 3
+    let path_start = url.len()
+    for i in start..url.len() {
+        let b = url.byte(i)
+        if b == '/' {
+            path_start = i
+            break
+        }
+        if b == '?' || b == '#' {
+            return ""
+        }
+    }
+    let path_end = url.len()
+    for i in path_start..url.len() {
+        let b = url.byte(i)
+        if b == '?' || b == '#' {
+            path_end = i
+            break
+        }
+    }
+    if path_start >= path_end { return "" }
+    let v: view str = url[path_start..path_end]
+    v.to_owned()
+}
+
+pub fn url_path_extension_lower(url: str) -> str {
+    let path = url_path_only(url)
+    if path.is_empty() { return "" }
+    // Find last '/' and last '.' after it
+    let last_slash: u64 = 0
+    let has_slash = false
+    let last_dot: u64 = 0
+    let has_dot = false
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' {
+            last_slash = i
+            has_slash = true
+        } else if b == '.' {
+            last_dot = i
+            has_dot = true
+        }
+    }
+    if !has_dot || (has_slash && last_dot <= last_slash + 1) || last_dot + 1 >= path.len() {
+        return ""
+    }
+    let v: view str = path[(last_dot + 1)..path.len()]
+    std.text.ascii_lower_str(v.to_owned())
+}
+
+pub fn is_likely_downloadable_raster_image_url(url: str) -> bool {
+    let .Some(scheme) = url_scheme_lower(url) else { return false }
+    if scheme != "http" && scheme != "https" {
+        return false
+    }
+    let .Some(host) = url_host_lower(url) else { return false }
+    if host.is_empty() {
+        return false
+    }
+    let blocked_hosts: [str; 11] = [
+        "doubleclick.net",
+        "google-analytics.com",
+        "googletagmanager.com",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "adservice.google.com",
+        "scorecardresearch.com",
+        "quantserve.com",
+        "bat.bing.com",
+        "pixel.wp.com",
+        "gravatar.com",
+    ]
+    for bh in blocked_hosts {
+        if host == bh || host.ends_with(".$bh") {
+            return false
+        }
+    }
+    let path_lower = std.text.ascii_lower_str(url_path_only(url))
+    if host.contains("facebook.com") && path_lower.starts_with("/tr") {
+        return false
+    }
+    let ext = url_path_extension_lower(url)
+    let rejected_exts: [str; 17] = [
+        "svg", "svgz", "ico", "cur", "pdf", "js", "mjs", "css",
+        "html", "htm", "xhtml", "xml", "json", "txt", "mp4", "webm", "mov",
+    ]
+    for rx in rejected_exts {
+        if ext == rx {
+            return false
+        }
+    }
+    let full_lower = std.text.ascii_lower_str(url)
+    let blocked_markers: [str; 12] = [
+        "1x1", "spacer.", "blank.gif", "pixel.gif", "pixel.png",
+        "tracking", "beacon", "/favicon", "favicon.", "sprite",
+        "spinner", "loading.",
+    ]
+    for bm in blocked_markers {
+        if full_lower.contains(bm) {
+            return false
+        }
+    }
+    if full_lower.contains("placeholder") {
+        return false
+    }
+    true
+}
+
+pub fn decode_html_entities(text: str) -> str {
+    if !text.contains("&") {
+        return text.clone()
+    }
+    text
+        .replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&#x26;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+priv fn url_origin(page_url: str) -> Option<str> {
+    let sep: Option<u64> = try { .Some(page_url.find("://")?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = sep else { return .None }
+    let start = pos + 3
+    let end = page_url.len()
+    for i in start..page_url.len() {
+        let b = page_url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    if end <= start { return .None }
+    let v: view str = page_url[0..end]
+    .Some(v.to_owned())
+}
+
+pub fn resolve_web_image_url(raw: str, page_url: str) -> Option<str> {
+    let decoded = decode_html_entities(raw).trim()
+    if decoded.is_empty() {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(decoded)
+    if lower.starts_with("data:") || lower.starts_with("javascript:") || lower.starts_with("#") {
+        return .None
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return .Some(move decoded)
+    }
+    if decoded.starts_with("//") {
+        let scheme = url_scheme_lower(page_url) ?? "https"
+        return .Some("$scheme:$decoded")
+    }
+    let .Some(origin) = url_origin(page_url) else { return .None }
+    if decoded.starts_with("/") {
+        return .Some("$origin$decoded")
+    }
+    let path = url_path_only(page_url)
+    let dir_end: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            dir_end = i + 1
+        }
+    }
+    let dir = if dir_end > 0 {
+        let v: view str = path[0..dir_end]
+        v.to_owned()
+    } else {
+        "/"
+    }
+    .Some("$origin$dir$decoded")
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+pub fn alphanumeric_tokens(text: str) -> Vec<str> {
+    let lower = std.text.lower(text)
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(lower) {
+        if is_ascii_alnum(b) || b >= 128 {
+            cur.push_byte(b)
+        } else if !cur.is_empty() {
+            let tok_opt: Option<str> = try { .Some(cur.to_str()?) } catch { std.Malformed { .. } => .None }
+            if tok_opt is .Some(tok) {
+                out.push(move tok)
+            }
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        let tok_opt: Option<str> = try { .Some(cur.to_str()?) } catch { std.Malformed { .. } => .None }
+        if tok_opt is .Some(tok) {
+            out.push(move tok)
+        }
+    }
+    out
+}
+
+priv fn contains_exact_token_seq(needle: [str], haystack: [str]) -> bool {
+    if needle.len == 0 || haystack.len < needle.len {
+        return false
+    }
+    let last = haystack.len - needle.len
+    for start in 0..=last {
+        let ok = true
+        for off in 0..needle.len {
+            if haystack[start + off] != needle[off] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+pub fn matches_exact_program_name(program_name: str, result: ImageSearchResult) -> bool {
+    let tokens = alphanumeric_tokens(program_name)
+    if tokens.is_empty() {
+        return false
+    }
+    let title_toks = alphanumeric_tokens(result.title)
+    if contains_exact_token_seq(tokens, title_toks) {
+        return true
+    }
+    let decoded_url = percent_decode_query_value(result.image_url) ?? result.image_url.clone()
+    let url_toks = alphanumeric_tokens(decoded_url)
+    if contains_exact_token_seq(tokens, url_toks) {
+        return true
+    }
+    let joined = if tokens.len() > 1 { std.text.join(tokens.clone(), "") } else { "" }
+    if result.source_page_url is .Some(src) {
+        let dec_src = percent_decode_query_value(src) ?? src.clone()
+        let src_toks = alphanumeric_tokens(dec_src)
+        if contains_exact_token_seq(tokens, src_toks) {
+            return true
+        }
+        if tokens.len() > 1 && src_toks.contains(joined) {
+            return true
+        }
+    }
+    if tokens.len() > 1 && url_toks.contains(joined) {
+        return true
+    }
+    false
+}
+
+pub fn merge_image_search_results(
+    batches: [Vec<ImageSearchResult>],
+    limit: u64 = 12,
+    prioritizing_exact_program_name: Option<str> = .None
+) -> Vec<ImageSearchResult> {
+    if limit == 0 {
+        return []
+    }
+    let max_len: u64 = 0
+    for b in batches {
+        if b.len() > max_len { max_len = b.len() }
+    }
+    let has_prog = prioritizing_exact_program_name is .Some(p) && !p.trim().is_empty()
+    let cap = if has_prog { limit * 3 } else { limit }
+    let interleaved: Vec<ImageSearchResult> = []
+    let seen: Set<str> = Set.new()
+    for idx in 0..max_len {
+        for batch in batches {
+            if idx >= batch.len() { continue }
+            let item = batch[idx]
+            if seen.insert(item.image_url.clone()) {
+                interleaved.push(item.clone())
+                if interleaved.len() >= cap {
+                    break
+                }
+            }
+        }
+        if interleaved.len() >= cap {
+            break
+        }
+    }
+    if prioritizing_exact_program_name is .Some(prog) && !prog.trim().is_empty() {
+        let exact: Vec<ImageSearchResult> = []
+        let other: Vec<ImageSearchResult> = []
+        for item in move interleaved {
+            if matches_exact_program_name(prog, item) {
+                exact.push(move item)
+            } else {
+                other.push(move item)
+            }
+        }
+        let combined: Vec<ImageSearchResult> = []
+        for item in move exact {
+            if combined.len() >= limit { break }
+            combined.push(move item)
+        }
+        for item in move other {
+            if combined.len() >= limit { break }
+            combined.push(move item)
+        }
+        return combined
+    }
+    let out: Vec<ImageSearchResult> = []
+    for item in move interleaved {
+        if out.len() >= limit { break }
+        out.push(move item)
+    }
+    out
+}
+
+// --- Pure-Blood HTML scanner (meta, link, img, JSON-LD, and grounding <a> chips) ---
+
+priv fn is_tag_name_delim(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/' || b == '>'
+}
+
+priv fn find_html_tags(tag_name_lower: str, html: str) -> Vec<str> {
+    let lower = std.text.ascii_lower_str(html)
+    let needle = "<$tag_name_lower"
+    let nlen = needle.len()
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < lower.len() {
+        let found: Option<u64> = try { .Some(lower.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(start) = found else { break }
+        let after = start + nlen
+        if after < lower.len() && is_tag_name_delim(lower.byte(after)) {
+            // Find closing '>' outside quotes
+            let i = after
+            let quote: u8 = 0
+            while i < html.len() {
+                let ch = html.byte(i)
+                if quote != 0 {
+                    if ch == quote { quote = 0 }
+                } else if ch == '"' || ch == '\'' {
+                    quote = ch
+                } else if ch == '>' {
+                    let v: view str = html[start..(i + 1)]
+                    out.push(v.to_owned())
+                    pos = i + 1
+                    break
+                }
+                i += 1
+            }
+            if i >= html.len() { break }
+        } else {
+            pos = start + 1
+        }
+    }
+    out
+}
+
+priv fn parse_html_attributes(tag: str) -> Map<str, str> {
+    let attrs: Map<str, str> = Map.new()
+    let len = tag.len()
+    let i: u64 = 0
+    // Skip '<tagname'
+    while i < len && tag.byte(i) != ' ' && tag.byte(i) != '\t' && tag.byte(i) != '\n' && tag.byte(i) != '\r' && tag.byte(i) != '>' {
+        i += 1
+    }
+    while i < len {
+        while i < len && (tag.byte(i) == ' ' || tag.byte(i) == '\t' || tag.byte(i) == '\n' || tag.byte(i) == '\r' || tag.byte(i) == '/') {
+            i += 1
+        }
+        if i >= len || tag.byte(i) == '>' { break }
+        let name_start = i
+        while i < len {
+            let b = tag.byte(i)
+            if is_ascii_alnum(b) || b == '-' || b == '_' || b == ':' {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i == name_start {
+            i += 1
+            continue
+        }
+        let name_v: view str = tag[name_start..i]
+        let name = std.text.ascii_lower_str(name_v.to_owned())
+        while i < len && (tag.byte(i) == ' ' || tag.byte(i) == '\t' || tag.byte(i) == '\n' || tag.byte(i) == '\r') {
+            i += 1
+        }
+        if i >= len || tag.byte(i) != '=' {
+            continue
+        }
+        i += 1
+        while i < len && (tag.byte(i) == ' ' || tag.byte(i) == '\t' || tag.byte(i) == '\n' || tag.byte(i) == '\r') {
+            i += 1
+        }
+        if i >= len { break }
+        let ch = tag.byte(i)
+        if ch == '"' || ch == '\'' {
+            let q = ch
+            i += 1
+            let val_start = i
+            while i < len && tag.byte(i) != q {
+                i += 1
+            }
+            let vv: view str = tag[val_start..i]
+            attrs.insert(move name, decode_html_entities(vv.to_owned()).trim())
+            if i < len { i += 1 }
+        } else {
+            let val_start = i
+            while i < len && tag.byte(i) != ' ' && tag.byte(i) != '\t' && tag.byte(i) != '\n' && tag.byte(i) != '\r' && tag.byte(i) != '>' {
+                i += 1
+            }
+            let vv: view str = tag[val_start..i]
+            attrs.insert(move name, decode_html_entities(vv.to_owned()).trim())
+        }
+    }
+    attrs
+}
+
+priv fn extract_jsonld_blocks(html: str) -> Vec<str> {
+    let lower = std.text.ascii_lower_str(html)
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < lower.len() {
+        let f: Option<u64> = try { .Some(lower.find_from("<script", pos)?) } catch { NotFound { .. } => .None }
+        let .Some(start) = f else { break }
+        let gt: Option<u64> = try { .Some(lower.find_from(">", start)?) } catch { NotFound { .. } => .None }
+        let .Some(open_end) = gt else { break }
+        let close: Option<u64> = try { .Some(lower.find_from("</script", open_end + 1)?) } catch { NotFound { .. } => .None }
+        let .Some(close_start) = close else { break }
+        let open_tag_v: view str = lower[start..(open_end + 1)]
+        if open_tag_v.contains("application/ld+json") {
+            let body_v: view str = html[(open_end + 1)..close_start]
+            out.push(body_v.to_owned().trim())
+        }
+        pos = close_start + 8
+    }
+    out
+}
+
+priv fn collect_jsonld_url_strings(v: view std.json.Value, mut out: Vec<str>) {
+    if v.as_str() is .Some(s) {
+        out.push(move s)
+    } else if v.is_object() {
+        if v.get_view("url") is .Some(uv) && uv.as_str() is .Some(u) {
+            out.push(move u)
+        } else if v.get_view("contentUrl") is .Some(cv) && cv.as_str() is .Some(u) {
+            out.push(move u)
+        }
+    } else if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(elem) {
+                collect_jsonld_url_strings(elem, mut out)
+            }
+        }
+    }
+}
+
+priv fn collect_jsonld_images(v: view std.json.Value, mut out: Vec<(str, str)>, depth: u64) {
+    if depth > 8 { return }
+    if v.is_object() {
+        let keys: [str; 3] = ["logo", "image", "thumbnailUrl"]
+        for k in keys {
+            if v.get_view(k) is .Some(prop) {
+                let kind = if k == "logo" { "logo" } else { "image" }
+                let urls: Vec<str> = []
+                collect_jsonld_url_strings(prop, mut urls)
+                for u in move urls {
+                    out.push((kind.clone(), move u))
+                }
+            }
+        }
+        // Check @graph / publisher / brand / organization nested objects
+        let nested_keys: [str; 5] = ["@graph", "publisher", "brand", "organization", "mainEntity"]
+        for nk in nested_keys {
+            if v.get_view(nk) is .Some(child) {
+                collect_jsonld_images(child, mut out, depth + 1)
+            }
+        }
+    } else if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(elem) {
+                collect_jsonld_images(elem, mut out, depth + 1)
+            }
+        }
+    }
+}
+
+priv fn best_raster_url_from_srcset(srcset: str) -> Option<str> {
+    if srcset.is_empty() { return .None }
+    let best_url: Option<str> = .None
+    let best_weight: f64 = -1.0
+    for raw_entry in srcset.split(",") {
+        let trimmed = raw_entry.trim()
+        if trimmed.is_empty() { continue }
+        let parts = trimmed.split(" ")
+        let non_empty: Vec<str> = []
+        for p in parts {
+            let pt = p.trim()
+            if !pt.is_empty() { non_empty.push(move pt) }
+        }
+        if non_empty.is_empty() { continue }
+        let cand = non_empty[0].clone()
+        if std.text.ascii_lower_str(cand).ends_with(".svg") { continue }
+        let weight = 1.0
+        if non_empty.len() >= 2 {
+            let desc = std.text.ascii_lower_str(non_empty[1])
+            if desc.ends_with("w") && desc.len() > 1 {
+                let num_v: view str = desc[0..(desc.len() - 1)]
+                let parsed: Option<f64> = try { .Some(std.num.parse_f64(num_v.to_owned())?) } catch { std.Malformed { .. } => .None }
+                if parsed is .Some(w) {
+                    weight = if w <= 1600.0 { w } else { 1600.0 - (w - 1600.0) * 0.05 }
+                }
+            } else if desc.ends_with("x") && desc.len() > 1 {
+                let num_v: view str = desc[0..(desc.len() - 1)]
+                let parsed: Option<f64> = try { .Some(std.num.parse_f64(num_v.to_owned())?) } catch { std.Malformed { .. } => .None }
+                if parsed is .Some(sc) {
+                    weight = sc * 400.0
+                }
+            }
+        }
+        if weight > best_weight {
+            best_weight = weight
+            best_url = .Some(move cand)
+        }
+    }
+    best_url
+}
+
+priv struct ScoredImageCand {
+    result: ImageSearchResult
+    priority: i64
+    order: u64
+}
+
+pub fn extract_image_candidates_from_html(
+    html: str,
+    page_url: str,
+    page_title: str = "",
+    program_name: str = "",
+    card_template: CardTemplate = .Barcode,
+    limit: u64 = 8
+) -> Vec<ImageSearchResult> {
+    if limit == 0 || html.is_empty() {
+        return []
+    }
+    let trimmed_pt = page_title.trim()
+    let fallback_title = if trimmed_pt.is_empty() { url_host_lower(page_url) ?? "" } else { move trimmed_pt }
+    let prog_tokens = alphanumeric_tokens(program_name)
+    let brand_keywords: [str; 13] = [
+        "logo", "card", "kaart", "bonus", "loyalty", "member",
+        "pass", "club", "reward", "brand", "wordmark", "emblem", "badge",
+    ]
+
+    let cands: Vec<ScoredImageCand> = []
+    let seen: Set<str> = Set.new()
+    let order: u64 = 0
+
+    // Helper closure-free push via local array of raw (url, title, prio)
+    let raw_items: Vec<(str, str, i64)> = []
+
+    // 1. Open Graph & Twitter meta tags
+    for tag in find_html_tags("meta", html) {
+        let attrs = parse_html_attributes(tag)
+        let key_opt: Option<str> = if attrs.get_cloned("property") is .Some(v) { .Some(move v) } else { attrs.get_cloned("name") }
+        let key = std.text.ascii_lower_str(key_opt ?? "")
+        let .Some(content) = attrs.get_cloned("content") else { continue }
+        if content.is_empty() { continue }
+        if key == "og:image" || key == "og:image:secure_url" || key == "og:image:url" {
+            raw_items.push((move content, fallback_title.clone(), 85))
+        } else if key == "twitter:image" || key == "twitter:image:src" {
+            raw_items.push((move content, fallback_title.clone(), 80))
+        }
+    }
+
+    // 2. JSON-LD blocks
+    for jb in extract_jsonld_blocks(html) {
+        let parsed_obj: Option<std.json.Value> = try { .Some(std.json.Value.parse(jb)?) } catch { std.json.Bad { .. } => .None }
+        if parsed_obj is .Some(obj) {
+            let pairs: Vec<(str, str)> = []
+            collect_jsonld_images(obj, mut pairs, 0)
+            for p in move pairs {
+                let base: i64 = if p.0 == "logo" { 92 } else { 78 }
+                let t = if p.0 == "logo" { "$fallback_title logo" } else { fallback_title.clone() }
+                raw_items.push((move p.1, move t, base))
+            }
+        }
+    }
+
+    // 3. Apple touch icons
+    for tag in find_html_tags("link", html) {
+        let attrs = parse_html_attributes(tag)
+        let rel = std.text.ascii_lower_str(attrs.get_cloned("rel") ?? "")
+        if !rel.contains("apple-touch-icon") { continue }
+        let .Some(href) = attrs.get_cloned("href") else { continue }
+        if href.is_empty() { continue }
+        let base: i64 = if card_template is .QrCode { 82 } else { 62 }
+        raw_items.push((move href, "$fallback_title icon", base))
+    }
+
+    // 4. Relevant <img> tags
+    for tag in find_html_tags("img", html) {
+        let attrs = parse_html_attributes(tag)
+        if attrs.get_view("width") is .Some(ws) {
+            let wi: Option<i64> = try { .Some(std.num.parse_i64(ws.to_owned())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+            if wi is .Some(w) && w > 0 && w < 48 { continue }
+        }
+        if attrs.get_view("height") is .Some(hs) {
+            let hi: Option<i64> = try { .Some(std.num.parse_i64(hs.to_owned())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+            if hi is .Some(h) && h > 0 && h < 48 { continue }
+        }
+        let srcset_opt: Option<str> = if attrs.get_cloned("srcset") is .Some(v) { .Some(move v) } else { attrs.get_cloned("data-srcset") }
+        let srcset_raw = srcset_opt ?? ""
+        let raw_url_opt: Option<str> = if best_raster_url_from_srcset(srcset_raw) is .Some(u) {
+            .Some(move u)
+        } else if attrs.get_cloned("data-src") is .Some(u) {
+            .Some(move u)
+        } else if attrs.get_cloned("data-original") is .Some(u) {
+            .Some(move u)
+        } else {
+            attrs.get_cloned("src")
+        }
+        let .Some(raw_url) = raw_url_opt else { continue }
+        if raw_url.is_empty() { continue }
+
+        let alt = attrs.get_cloned("alt") ?? ""
+        let img_title = if alt.is_empty() { attrs.get_cloned("title") ?? fallback_title.clone() } else { alt.clone() }
+        let cls = attrs.get_cloned("class") ?? ""
+        let id_attr = attrs.get_cloned("id") ?? ""
+        let meta_text = std.text.ascii_lower_str("$alt $cls $id_attr $raw_url")
+        let has_signal = false
+        for kw in brand_keywords {
+            if meta_text.contains(kw) {
+                has_signal = true
+                break
+            }
+        }
+        if !has_signal && !prog_tokens.is_empty() {
+            has_signal = contains_exact_token_seq(prog_tokens, alphanumeric_tokens(meta_text))
+        }
+        let is_wiki = std.text.ascii_lower_str(raw_url).contains("upload.wikimedia.org")
+        if !has_signal && !is_wiki { continue }
+        let base: i64 = if meta_text.contains("logo") || meta_text.contains("card") || meta_text.contains("kaart") { 84 } else { 68 }
+        raw_items.push((move raw_url, move img_title, base))
+    }
+
+    for entry in move raw_items {
+        let .Some(resolved) = resolve_web_image_url(entry.0, page_url) else { continue }
+        if !is_likely_downloadable_raster_image_url(resolved) { continue }
+        let cleaned_t = decode_html_entities(entry.1).trim()
+        let eff_title = if cleaned_t.is_empty() { fallback_title.clone() } else { move cleaned_t }
+        let cand = ImageSearchResult {
+            title: move eff_title
+            image_url: resolved.clone()
+            source_page_url: .Some(page_url.clone())
+        }
+        let prio = entry.2
+        if !prog_tokens.is_empty() && matches_exact_program_name(program_name, cand) {
+            prio += 20
+        }
+        let comb_lower = std.text.ascii_lower_str("${cand.title} ${cand.image_url}")
+        for kw in brand_keywords {
+            if comb_lower.contains(kw) {
+                prio += 10
+                break
+            }
+        }
+        if (url_host_lower(resolved) ?? "") == "upload.wikimedia.org" {
+            prio += 15
+        }
+        let ext = url_path_extension_lower(resolved)
+        if ext == "png" || ext == "webp" || ext == "jpg" || ext == "jpeg" {
+            prio += 4
+        }
+        if seen.insert(move resolved) {
+            cands.push(ScoredImageCand { result: move cand, priority: prio, order })
+            order += 1
+        }
+    }
+
+    cands.sort_by { a, b =>
+        if a.priority != b.priority {
+            if a.priority > b.priority { Ordering.Less } else { Ordering.Greater }
+        } else if a.order < b.order {
+            Ordering.Less
+        } else if a.order > b.order {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    let out: Vec<ImageSearchResult> = []
+    for c in move cands {
+        if out.len() >= limit { break }
+        out.push(move c.result)
+    }
+    out
+}
+
+/// Extracts clickable `<a href="...">label</a>` links from Gemini Google Search `searchSuggestionsHTML`
+/// so the Blood UI can render native clickable chips without `WKWebView`.
+pub fn extract_grounding_links(html: str) -> Vec<GroundingChipLink> {
+    let lower = std.text.ascii_lower_str(html)
+    let out: Vec<GroundingChipLink> = []
+    let seen: Set<str> = Set.new()
+    let pos: u64 = 0
+    while pos < lower.len() {
+        let f: Option<u64> = try { .Some(lower.find_from("<a", pos)?) } catch { NotFound { .. } => .None }
+        let .Some(start) = f else { break }
+        if start + 2 >= lower.len() || !is_tag_name_delim(lower.byte(start + 2)) {
+            pos = start + 2
+            continue
+        }
+        let gt: Option<u64> = try { .Some(lower.find_from(">", start)?) } catch { NotFound { .. } => .None }
+        let .Some(open_end) = gt else { break }
+        let close: Option<u64> = try { .Some(lower.find_from("</a>", open_end + 1)?) } catch { NotFound { .. } => .None }
+        let .Some(close_start) = close else { break }
+
+        let open_v: view str = html[start..(open_end + 1)]
+        let attrs = parse_html_attributes(open_v.to_owned())
+        if attrs.get_cloned("href") is .Some(href) {
+            let sch = url_scheme_lower(href) ?? ""
+            if (sch == "http" || sch == "https") && seen.insert(href.clone()) {
+                // Strip inner HTML tags from anchor text
+                let raw_inner_v: view str = html[(open_end + 1)..close_start]
+                let inner = raw_inner_v.to_owned()
+                let clean = std.bytes.Bytes.new()
+                let in_tag = false
+                for b in std.bytes.of_str(inner) {
+                    if b == '<' {
+                        in_tag = true
+                    } else if b == '>' {
+                        in_tag = false
+                    } else if !in_tag {
+                        clean.push_byte(b)
+                    }
+                }
+                let label = decode_html_entities(clean.to_str() ?? "").trim()
+                let final_label = if label.is_empty() { url_host_lower(href) ?? href.clone() } else { move label }
+                out.push(GroundingChipLink { label: move final_label, url: move href })
+            }
+        }
+        pos = close_start + 4
+    }
+    out
+}

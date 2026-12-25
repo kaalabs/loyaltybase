@@ -1,0 +1,167 @@
+namespace loyaltybase_core
+
+@derive(Eq)
+pub struct ExtractedCardFields {
+    pub program_name: Option<str> = .None
+    pub member_name: Option<str> = .None
+    pub card_number: Option<str> = .None
+    pub expiry_month: Option<i64> = .None
+    pub expiry_year: Option<i64> = .None
+    pub barcode_detected: bool = false
+    pub detected_template: Option<CardTemplate> = .None
+}
+
+pub fn ExtractedCardFields.is_empty(e: ExtractedCardFields) -> bool {
+    e.program_name is .None
+        && e.member_name is .None
+        && e.card_number is .None
+        && e.expiry_month is .None
+        && e.expiry_year is .None
+}
+
+pub fn ExtractedCardFields.summary(e: ExtractedCardFields) -> str {
+    let parts: Vec<str> = []
+    if e.program_name is .Some(v) { parts.push(v.clone()) }
+    if e.member_name is .Some(v) { parts.push(v.clone()) }
+    if e.card_number is .Some(v) { parts.push(v.clone()) }
+    if e.expiry_month is .Some(m) && e.expiry_year is .Some(y) {
+        parts.push(expiry_display(m, y))
+    }
+    std.text.join(parts, " · ")
+}
+
+@derive(Eq)
+pub struct DetectedCardCode {
+    pub payload: str
+    pub template: CardTemplate = .Barcode
+}
+
+@derive(Eq)
+pub struct LocatedBarcode {
+    pub payload: str
+    pub bounds: Rect2
+    pub corners: CardOutline
+    pub template: CardTemplate = .Barcode
+}
+
+pub fn LocatedBarcode.detected_code(b: LocatedBarcode) -> DetectedCardCode {
+    DetectedCardCode { payload: b.payload.clone(), template: b.template }
+}
+
+@derive(Eq)
+pub struct RecognizedTextObservation {
+    pub text: str
+    pub bounds: Rect2
+}
+
+pub fn merge_barcode_payloads(preferred: [str], decoded: [str], template: CardTemplate = .Barcode) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for raw in preferred {
+        let v = raw.trim()
+        if is_valid_card_number(v, template) && seen.insert(v.clone()) {
+            out.push(move v)
+        }
+    }
+    for raw in decoded {
+        let v = raw.trim()
+        if is_valid_card_number(v, template) && seen.insert(v.clone()) {
+            out.push(move v)
+        }
+    }
+    out
+}
+
+pub fn merge_detected_codes(preferred: [DetectedCardCode], decoded: [DetectedCardCode]) -> Vec<DetectedCardCode> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<DetectedCardCode> = []
+    for entry in preferred {
+        let v = entry.payload.trim()
+        if is_valid_card_number(v, entry.template) && seen.insert(v.clone()) {
+            out.push(DetectedCardCode { payload: move v, template: entry.template })
+        }
+    }
+    for entry in decoded {
+        let v = entry.payload.trim()
+        if is_valid_card_number(v, entry.template) && seen.insert(v.clone()) {
+            out.push(DetectedCardCode { payload: move v, template: entry.template })
+        }
+    }
+    out
+}
+
+priv fn sanitized_name(raw: Option<str>) -> Option<str> {
+    let .Some(s) = raw else { return .None }
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return .None }
+    if char_count(trimmed) <= 80 {
+        return .Some(move trimmed)
+    }
+    let pos: u64 = 0
+    let count: u64 = 0
+    for c in trimmed.chars() {
+        if count >= 80 { break }
+        let step: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        pos += step
+        count += 1
+    }
+    let v: view str = trimmed[0..pos]
+    let cut = v.to_owned().trim()
+    if cut.is_empty() { .None } else { .Some(move cut) }
+}
+
+priv fn resolved_card_number(llm_number: Option<str>, detected_barcodes: [str], detected_template: Option<CardTemplate>) -> Option<str> {
+    let tmpl = detected_template ?? .Barcode
+    let primary: Option<str> = .None
+    for b in detected_barcodes {
+        if is_valid_card_number(b, tmpl) {
+            primary = .Some(b.clone())
+            break
+        }
+    }
+    let valid_llm: Option<str> = if llm_number is .Some(s) {
+        let t = s.trim()
+        if is_valid_card_number(t, tmpl) { .Some(move t) } else { .None }
+    } else {
+        .None
+    }
+    if primary is .Some(pb) {
+        if tmpl is .QrCode {
+            return .Some(move pb)
+        }
+        if valid_llm is .Some(vl) && barcode_payload(vl) == barcode_payload(pb) {
+            return .Some(move vl)
+        }
+        return .Some(move pb)
+    }
+    valid_llm
+}
+
+priv fn resolved_expiry(month: Option<i64>, year: Option<i64>) -> (Option<i64>, Option<i64>) {
+    let .Some(m) = month else { return (.None, .None) }
+    let .Some(y) = year else { return (.None, .None) }
+    if m < 1 || m > 12 { return (.None, .None) }
+    let norm_y = if y >= 0 && y <= 99 { 2000 + y } else { y }
+    if norm_y < 1 || norm_y > 9999 { return (.None, .None) }
+    (.Some(m), .Some(norm_y))
+}
+
+pub fn parse_card_extraction(text: str, detected_barcodes: [str], detected_template: Option<CardTemplate> = .None) -> Option<ExtractedCardFields> {
+    let .Some(obj) = extract_json_object(text) else { return .None }
+    let raw_prog: Option<str> = if obj.get_view("programName") is .Some(v) { v.as_str() } else { .None }
+    let raw_mem: Option<str> = if obj.get_view("memberName") is .Some(v) { v.as_str() } else { .None }
+    let raw_num: Option<str> = if obj.get_view("cardNumber") is .Some(v) { v.as_str() } else { .None }
+    let raw_mo: Option<i64> = if obj.get_view("expiryMonth") is .Some(v) { v.as_i64() } else { .None }
+    let raw_yr: Option<i64> = if obj.get_view("expiryYear") is .Some(v) { v.as_i64() } else { .None }
+
+    let (em, ey) = resolved_expiry(raw_mo, raw_yr)
+    .Some(ExtractedCardFields {
+        program_name: sanitized_name(raw_prog)
+        member_name: sanitized_name(raw_mem)
+        card_number: resolved_card_number(raw_num, detected_barcodes, detected_template)
+        expiry_month: em
+        expiry_year: ey
+        barcode_detected: detected_barcodes.len > 0
+        detected_template
+    })
+}

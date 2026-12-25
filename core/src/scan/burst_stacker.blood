@@ -1,0 +1,205 @@
+namespace loyaltybase_core
+
+pub struct CardBurstSample {
+    pub image: RgbaImage
+    pub outline: CardOutline
+    pub sharpness: f64
+    pub glare_fraction: f64 = 0.0
+    pub barcodes: Vec<LocatedBarcode> = []
+}
+
+pub fn CardBurstSample.quality_score(s: CardBurstSample) -> f64 {
+    s.sharpness * std.f64.max(0.15, 1.0 - 2.0 * s.glare_fraction)
+}
+
+pub struct CardBurstResult {
+    pub stacked_rectified_card: RgbaImage
+    pub consensus_outline: CardOutline
+    pub best_sample: CardBurstSample
+    pub inset_outline: CardOutline
+    pub stacked_frame_count: u64
+}
+
+priv fn median_f64(mut vals: Vec<f64>) -> f64 {
+    vals.sort_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    let mid = vals.len() / 2
+    if vals.len() % 2 == 0 {
+        (vals[mid - 1] + vals[mid]) / 2.0
+    } else {
+        vals[mid]
+    }
+}
+
+pub fn median_card_outline(outlines: [CardOutline]) -> Option<CardOutline> {
+    if outlines.len == 0 { return .None }
+    let tlx: Vec<f64> = []
+    let tly: Vec<f64> = []
+    let trx: Vec<f64> = []
+    let try_: Vec<f64> = []
+    let brx: Vec<f64> = []
+    let bry: Vec<f64> = []
+    let blx: Vec<f64> = []
+    let bly: Vec<f64> = []
+    for o in outlines {
+        let c = o.canonicalized()
+        tlx.push(c.top_left.x)
+        tly.push(c.top_left.y)
+        trx.push(c.top_right.x)
+        try_.push(c.top_right.y)
+        brx.push(c.bottom_right.x)
+        bry.push(c.bottom_right.y)
+        blx.push(c.bottom_left.x)
+        bly.push(c.bottom_left.y)
+    }
+    .Some(CardOutline {
+        top_left: Point2 { x: median_f64(mut tlx), y: median_f64(mut tly) }
+        top_right: Point2 { x: median_f64(mut trx), y: median_f64(mut try_) }
+        bottom_right: Point2 { x: median_f64(mut brx), y: median_f64(mut bry) }
+        bottom_left: Point2 { x: median_f64(mut blx), y: median_f64(mut bly) }
+    })
+}
+
+pub fn outline_max_spread(outlines: [CardOutline]) -> f64 {
+    if outlines.len < 2 { return 0.0 }
+    let .Some(cons) = median_card_outline(outlines) else { return 0.0 }
+    let ref_pts = cons.corners()
+    let max_d = 0.0
+    for o in outlines {
+        let pts = o.canonicalized().corners()
+        for i in 0..4 {
+            let d = std.f64.hypot(pts[i].x - ref_pts[i].x, pts[i].y - ref_pts[i].y)
+            if d > max_d { max_d = d }
+        }
+    }
+    max_d
+}
+
+pub fn stack_rectified_card_frames(frames: [RgbaImage]) -> Option<RgbaImage> {
+    if frames.len == 0 { return .None }
+    if frames.len == 1 { return .Some(frames[0].clone()) }
+    let w = frames[0].width
+    let h = frames[0].height
+    let indices: Vec<u64> = []
+    for i in 0..frames.len {
+        if frames[i].width == w && frames[i].height == h {
+            indices.push(i)
+        }
+    }
+    if indices.len() <= 1 { return .Some(frames[0].clone()) }
+    let count = indices.len()
+    let sym_trim = count >= 4
+    let divisor = if sym_trim { count - 2 } else { count }
+    let pcount = w * h
+    let out = Vec.with_capacity<u8>(pcount * 4)
+
+    for i in 0..pcount {
+        let off = i * 4
+        if sym_trim {
+            let sr: u64 = 0
+            let sg: u64 = 0
+            let sb: u64 = 0
+            let max_luma: i64 = -1
+            let min_luma: i64 = 1_000_000_000
+            let hi_f: u64 = 0
+            let lo_f: u64 = 0
+            for f in 0..count {
+                let fi = indices[f]
+                let r = frames[fi].pixels[off].to_u64()
+                let g = frames[fi].pixels[off + 1].to_u64()
+                let b = frames[fi].pixels[off + 2].to_u64()
+                let luma = (r * 54 + g * 183 + b * 19).to_i64()
+                if luma > max_luma { max_luma = luma; hi_f = f }
+                if luma < min_luma { min_luma = luma; lo_f = f }
+                sr += r
+                sg += g
+                sb += b
+            }
+            if hi_f == lo_f {
+                lo_f = (hi_f + 1) % count
+            }
+            let hi_i = indices[hi_f]
+            let lo_i = indices[lo_f]
+            sr -= frames[hi_i].pixels[off].to_u64() + frames[lo_i].pixels[off].to_u64()
+            sg -= frames[hi_i].pixels[off + 1].to_u64() + frames[lo_i].pixels[off + 1].to_u64()
+            sb -= frames[hi_i].pixels[off + 2].to_u64() + frames[lo_i].pixels[off + 2].to_u64()
+            out.push(((sr + divisor / 2) / divisor).to_u8())
+            out.push(((sg + divisor / 2) / divisor).to_u8())
+            out.push(((sb + divisor / 2) / divisor).to_u8())
+            out.push(255)
+        } else {
+            let sr: u64 = 0
+            let sg: u64 = 0
+            let sb: u64 = 0
+            for f in 0..count {
+                let fi = indices[f]
+                sr += frames[fi].pixels[off].to_u64()
+                sg += frames[fi].pixels[off + 1].to_u64()
+                sb += frames[fi].pixels[off + 2].to_u64()
+            }
+            out.push(((sr + divisor / 2) / divisor).to_u8())
+            out.push(((sg + divisor / 2) / divisor).to_u8())
+            out.push(((sb + divisor / 2) / divisor).to_u8())
+            out.push(255)
+        }
+    }
+    .Some(RgbaImage { width: w, height: h, pixels: move out })
+}
+
+pub fn merge_card_burst(samples: [CardBurstSample], max_frames_to_stack: u64 = 4, max_long_side: u64 = 1400) -> Option<CardBurstResult> {
+    if samples.len == 0 { return .None }
+    let outlines = Vec.with_capacity<CardOutline>(samples.len)
+    for s in samples { outlines.push(s.outline.canonicalized()) }
+    let .Some(cons) = median_card_outline(outlines) else { return .None }
+
+    let order = Vec.with_capacity<u64>(samples.len)
+    for i in 0..samples.len { order.push(i) }
+    order.sort_by { a, b =>
+        let sa = samples[a].quality_score()
+        let sb = samples[b].quality_score()
+        if sa > sb { Ordering.Less } else if sa < sb { Ordering.Greater } else { Ordering.Equal }
+    }
+    let best_idx = order[0]
+    let best = samples[best_idx].clone()
+
+    let card_w = std.f64.max(
+        std.f64.hypot(cons.top_right.x - cons.top_left.x, cons.top_right.y - cons.top_left.y),
+        std.f64.hypot(cons.bottom_right.x - cons.bottom_left.x, cons.bottom_right.y - cons.bottom_left.y)
+    )
+    let spread = outline_max_spread(outlines)
+    let allow_stack = samples.len >= 2 && spread <= std.f64.max(10.0, card_w * 0.025)
+    let primary_outline = if allow_stack { cons } else { best.outline.canonicalized() }
+    let .Some(prim) = rectified_card_image(best.image, primary_outline, 0.015, max_long_side) else { return .None }
+
+    if !allow_stack {
+        return .Some(CardBurstResult {
+            stacked_rectified_card: move prim.image
+            consensus_outline: primary_outline
+            best_sample: move best
+            inset_outline: prim.inset_outline
+            stacked_frame_count: 1
+        })
+    }
+
+    let tw = prim.image.width
+    let th = prim.image.height
+    let frames: Vec<RgbaImage> = [prim.image.clone()]
+    let limit = if max_frames_to_stack < order.len() { max_frames_to_stack } else { order.len() }
+    for k in 1..limit {
+        let s_idx = order[k]
+        if rectified_card_image(samples[s_idx].image, samples[s_idx].outline, 0.015, tw) is .Some(warped) {
+            if warped.image.width == tw && warped.image.height == th {
+                frames.push(move warped.image)
+            }
+        }
+    }
+    let stacked = stack_rectified_card_frames(frames) ?? prim.image
+    .Some(CardBurstResult {
+        stacked_rectified_card: move stacked
+        consensus_outline: cons
+        best_sample: move best
+        inset_outline: prim.inset_outline
+        stacked_frame_count: frames.len()
+    })
+}

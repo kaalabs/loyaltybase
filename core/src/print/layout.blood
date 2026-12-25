@@ -1,0 +1,577 @@
+namespace loyaltybase_core
+
+@derive(Copy, Eq)
+pub struct PageMm {
+    pub width: f64
+    pub height: f64
+}
+
+@derive(Copy, Eq)
+pub struct MmRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+@derive(Copy, Eq)
+pub struct MmSegment {
+    pub x1: f64
+    pub y1: f64
+    pub x2: f64
+    pub y2: f64
+}
+
+@derive(Copy, Eq)
+pub struct PrintSheet {
+    pub paper: PageMm
+    pub imageable_rect: MmRect
+}
+
+pub fn PrintSheet.full(paper: PageMm) -> PrintSheet {
+    PrintSheet {
+        paper
+        imageable_rect: MmRect { x: 0.0, y: 0.0, width: paper.width, height: paper.height }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CardRotation {
+    Degrees0
+    Degrees180
+}
+
+@derive(Eq)
+pub struct PlacedCard {
+    pub card_index: u64
+    pub rect: MmRect
+    pub crop_marks: Vec<MmSegment>
+    pub rotation: CardRotation = .Degrees0
+}
+
+@derive(Eq)
+pub struct PlacedTargetPage {
+    pub page_index: u64
+    pub rect: MmRect
+    pub crop_marks: Vec<MmSegment>
+    pub rotation: CardRotation = .Degrees0
+}
+
+@derive(Eq)
+pub struct PrintPage {
+    pub cards: Vec<PlacedCard>
+    pub target_pages: Vec<PlacedTargetPage> = []
+    pub fold_marks: Vec<MmSegment> = []
+    pub trim_marks: Vec<MmSegment> = []
+}
+
+@derive(Copy, Eq)
+pub struct PrintLayoutSummary {
+    pub sheet_columns: u64
+    pub sheet_rows: u64
+    pub sheet_count: u64
+    pub cards_per_sheet: u64
+    pub target_pages_per_sheet: Option<u64> = .None
+    pub target_page_count: Option<u64> = .None
+    pub cards_per_target_page: Option<u64> = .None
+    pub is_booklet: bool = false
+}
+
+@derive(Eq)
+pub enum PrintLayoutResult {
+    Pages(Vec<PrintPage>)
+    PaperTooSmall
+}
+
+priv fn grid_capacity(available: f64, item: f64, gutter: f64) -> u64 {
+    if !std.f64.is_finite(available) || !std.f64.is_finite(item) || !std.f64.is_finite(gutter)
+        || item <= 0.0 || gutter < 0.0 || available < item
+    {
+        return 0
+    }
+    std.f64.floor((available + gutter) / (item + gutter)).to_u64()
+}
+
+priv fn crop_marks(rect: MmRect, gap: f64, length: f64) -> Vec<MmSegment> {
+    let left = rect.x
+    let right = rect.x + rect.width
+    let top = rect.y
+    let bottom = rect.y + rect.height
+    let near = gap
+    let far = gap + length
+    [
+        MmSegment { x1: left - far, y1: top, x2: left - near, y2: top },
+        MmSegment { x1: left, y1: top - far, x2: left, y2: top - near },
+        MmSegment { x1: right + near, y1: top, x2: right + far, y2: top },
+        MmSegment { x1: right, y1: top - far, x2: right, y2: top - near },
+        MmSegment { x1: left - far, y1: bottom, x2: left - near, y2: bottom },
+        MmSegment { x1: left, y1: bottom + near, x2: left, y2: bottom + far },
+        MmSegment { x1: right + near, y1: bottom, x2: right + far, y2: bottom },
+        MmSegment { x1: right, y1: bottom + near, x2: right, y2: bottom + far },
+    ]
+}
+
+priv fn layout_direct_sheet(count: u64, page: PageMm, template: PrintTemplate) -> PrintLayoutResult {
+    let cw = template.card_width_mm
+    let ch = template.card_height_mm
+    let gutter = template.card_gutter_mm
+    let cap_cols = grid_capacity(page.width, cw, gutter)
+    let cap_rows = grid_capacity(page.height, ch, gutter)
+    if cap_cols == 0 || cap_rows == 0 {
+        return .PaperTooSmall
+    }
+    let per_page = cap_cols * cap_rows
+    let pages: Vec<PrintPage> = []
+    let remaining = count
+    let next_idx: u64 = 0
+    while remaining > 0 {
+        let page_count = if remaining < per_page { remaining } else { per_page }
+        let cols = if page_count < cap_cols { page_count } else { cap_cols }
+        let rows = (page_count + cols - 1) / cols
+        let grid_w = cols.to_f64() * cw + (cols - 1).to_f64() * gutter
+        let grid_h = rows.to_f64() * ch + (rows - 1).to_f64() * gutter
+        let ox = (page.width - grid_w) / 2.0
+        let oy = (page.height - grid_h) / 2.0
+        let cards = Vec.with_capacity<PlacedCard>(page_count)
+        for idx in 0..page_count {
+            let col = idx % cols
+            let row = idx / cols
+            let rect = MmRect {
+                x: ox + col.to_f64() * (cw + gutter)
+                y: oy + row.to_f64() * (ch + gutter)
+                width: cw
+                height: ch
+            }
+            let marks = if template.shows_crop_marks {
+                crop_marks(rect, template.crop_mark_gap_mm, template.crop_mark_length_mm)
+            } else {
+                []
+            }
+            cards.push(PlacedCard { card_index: next_idx, rect, crop_marks: move marks })
+            next_idx += 1
+        }
+        pages.push(PrintPage { cards: move cards })
+        remaining -= page_count
+    }
+    .Pages(move pages)
+}
+
+priv fn layout_target_pages(count: u64, page: PageMm, template: PrintTemplate, target: TargetPageLayout) -> PrintLayoutResult {
+    let pw = target.page_width_mm
+    let ph = target.page_height_mm
+    let pg = target.page_gutter_mm
+    let per_tp = target.cards_per_page()
+    let cap_cols = grid_capacity(page.width, pw, pg)
+    let cap_rows = grid_capacity(page.height, ph, pg)
+    if cap_cols == 0 || cap_rows == 0 || per_tp == 0 {
+        return .PaperTooSmall
+    }
+    let tp_per_sheet = cap_cols * cap_rows
+    let total_tps = (count + per_tp - 1) / per_tp
+
+    let cw = template.card_width_mm
+    let ch = template.card_height_mm
+    let cg = template.card_gutter_mm
+    let inner_w = target.columns.to_f64() * cw + (target.columns - 1).to_f64() * cg
+    let inner_h = target.rows.to_f64() * ch + (target.rows - 1).to_f64() * cg
+    let inner_ox = (pw - inner_w) / 2.0
+    let inner_oy = (ph - inner_h) / 2.0
+
+    let sheets: Vec<PrintPage> = []
+    let rem_tps = total_tps
+    let rem_cards = count
+    let next_tp: u64 = 0
+    let next_card: u64 = 0
+
+    while rem_tps > 0 {
+        let sheet_tps = if rem_tps < tp_per_sheet { rem_tps } else { tp_per_sheet }
+        let cols = if sheet_tps < cap_cols { sheet_tps } else { cap_cols }
+        let rows = (sheet_tps + cols - 1) / cols
+        let grid_w = cols.to_f64() * pw + (cols - 1).to_f64() * pg
+        let grid_h = rows.to_f64() * ph + (rows - 1).to_f64() * pg
+        let ox = (page.width - grid_w) / 2.0
+        let oy = (page.height - grid_h) / 2.0
+
+        let placed_tps = Vec.with_capacity<PlacedTargetPage>(sheet_tps)
+        let placed_cards: Vec<PlacedCard> = []
+        for tp_i in 0..sheet_tps {
+            let tc = tp_i % cols
+            let tr = tp_i / cols
+            let tp_rect = MmRect {
+                x: ox + tc.to_f64() * (pw + pg)
+                y: oy + tr.to_f64() * (ph + pg)
+                width: pw
+                height: ph
+            }
+            let tp_marks = if target.shows_page_crop_marks {
+                crop_marks(tp_rect, target.page_crop_mark_gap_mm, target.page_crop_mark_length_mm)
+            } else {
+                []
+            }
+            placed_tps.push(PlacedTargetPage { page_index: next_tp, rect: tp_rect, crop_marks: move tp_marks })
+            next_tp += 1
+
+            let n_cards = if rem_cards < per_tp { rem_cards } else { per_tp }
+            for slot in 0..n_cards {
+                let cc = slot % target.columns
+                let cr = slot / target.columns
+                let card_rect = MmRect {
+                    x: tp_rect.x + inner_ox + cc.to_f64() * (cw + cg)
+                    y: tp_rect.y + inner_oy + cr.to_f64() * (ch + cg)
+                    width: cw
+                    height: ch
+                }
+                let card_marks = if target.shows_card_crop_marks {
+                    crop_marks(card_rect, template.crop_mark_gap_mm, template.crop_mark_length_mm)
+                } else {
+                    []
+                }
+                placed_cards.push(PlacedCard { card_index: next_card, rect: card_rect, crop_marks: move card_marks })
+                next_card += 1
+            }
+            rem_cards -= n_cards
+        }
+        sheets.push(PrintPage { cards: move placed_cards, target_pages: move placed_tps })
+        rem_tps -= sheet_tps
+    }
+    .Pages(move sheets)
+}
+
+@derive(Copy)
+priv struct BookletSlot {
+    col: u64
+    row: u64
+    rotation: CardRotation
+}
+
+priv const BOOKLET_SLOTS: [BookletSlot; 4] = [
+    BookletSlot { col: 0, row: 0, rotation: .Degrees180 },
+    BookletSlot { col: 0, row: 1, rotation: .Degrees0 },
+    BookletSlot { col: 1, row: 1, rotation: .Degrees0 },
+    BookletSlot { col: 1, row: 0, rotation: .Degrees180 },
+]
+
+@derive(Copy)
+priv struct BookletQuadrant {
+    slot: BookletSlot
+    page_rect: MmRect
+    inner_ox: f64
+    inner_oy: f64
+}
+
+priv struct BookletGeometry {
+    quadrants: Vec<BookletQuadrant>
+    fold_marks: Vec<MmSegment>
+    trim_marks: Vec<MmSegment>
+}
+
+priv fn shift_seg(x1: f64, y1: f64, x2: f64, y2: f64, ox: f64, oy: f64) -> MmSegment {
+    MmSegment { x1: x1 - ox, y1: y1 - oy, x2: x2 - ox, y2: y2 - oy }
+}
+
+priv fn booklet_trim_marks(
+    half_w: f64, half_h: f64, page_w: f64, page_h: f64,
+    p_min_x: f64, p_min_y: f64, p_max_x: f64, p_max_y: f64,
+    ox: f64, oy: f64
+) -> Vec<MmSegment> {
+    let marks: Vec<MmSegment> = []
+    if half_w - page_w > 0.5 {
+        let lx = half_w - page_w
+        if lx >= p_min_x && lx <= p_max_x {
+            marks.push(shift_seg(lx, p_min_y, lx, p_max_y, ox, oy))
+        }
+        let rx = half_w + page_w
+        if rx >= p_min_x && rx <= p_max_x {
+            marks.push(shift_seg(rx, p_min_y, rx, p_max_y, ox, oy))
+        }
+    }
+    if half_h - page_h > 0.5 {
+        let ty = half_h - page_h
+        if ty >= p_min_y && ty <= p_max_y {
+            marks.push(shift_seg(p_min_x, ty, p_max_x, ty, ox, oy))
+        }
+        let by = half_h + page_h
+        if by >= p_min_y && by <= p_max_y {
+            marks.push(shift_seg(p_min_x, by, p_max_x, by, ox, oy))
+        }
+    }
+    marks
+}
+
+priv fn booklet_fold_marks(
+    mid_x: f64, mid_y: f64, page_w: f64, page_h: f64,
+    p_min_x: f64, p_min_y: f64, p_max_x: f64, p_max_y: f64,
+    ox: f64, oy: f64, min_clear_x: f64, min_clear_y: f64
+) -> Vec<MmSegment> {
+    let marks: Vec<MmSegment> = []
+    let edge_inset = 2.0
+    let tick_len = 6.0
+    let cross_x = std.f64.min(4.0, std.f64.max(1.0, min_clear_x - 1.0))
+    let cross_y = std.f64.min(4.0, std.f64.max(1.0, min_clear_y - 1.0))
+    let has_right_trim = mid_x - page_w > 0.5
+    let has_bottom_trim = mid_y - page_h > 0.5
+
+    let l_start = p_min_x + edge_inset
+    let l_lim = if has_right_trim { std.f64.min(mid_x - cross_x - 2.0, (mid_x - page_w) - 2.0) } else { mid_x - cross_x - 2.0 }
+    let l_end = std.f64.min(l_start + tick_len, l_lim)
+    if l_end - l_start > 0.5 {
+        marks.push(shift_seg(l_start, mid_y, l_end, mid_y, ox, oy))
+    }
+
+    let r_end = p_max_x - edge_inset
+    let r_lim = if has_right_trim { std.f64.max(mid_x + cross_x + 2.0, (mid_x + page_w) + 2.0) } else { mid_x + cross_x + 2.0 }
+    let r_start = std.f64.max(r_end - tick_len, r_lim)
+    if r_end - r_start > 0.5 {
+        marks.push(shift_seg(r_start, mid_y, r_end, mid_y, ox, oy))
+    }
+
+    let t_start = p_min_y + edge_inset
+    let t_lim = if has_bottom_trim { std.f64.min(mid_y - cross_y - 2.0, (mid_y - page_h) - 2.0) } else { mid_y - cross_y - 2.0 }
+    let t_end = std.f64.min(t_start + tick_len, t_lim)
+    if t_end - t_start > 0.5 {
+        marks.push(shift_seg(mid_x, t_start, mid_x, t_end, ox, oy))
+    }
+
+    let b_end = p_max_y - edge_inset
+    let b_lim = if has_bottom_trim { std.f64.max(mid_y + cross_y + 2.0, (mid_y + page_h) + 2.0) } else { mid_y + cross_y + 2.0 }
+    let b_start = std.f64.max(b_end - tick_len, b_lim)
+    if b_end - b_start > 0.5 {
+        marks.push(shift_seg(mid_x, b_start, mid_x, b_end, ox, oy))
+    }
+
+    marks.push(shift_seg(mid_x - cross_x, mid_y, mid_x + cross_x, mid_y, ox, oy))
+    marks.push(shift_seg(mid_x, mid_y - cross_y, mid_x, mid_y + cross_y, ox, oy))
+    marks
+}
+
+priv fn booklet_geometry(sheet: PrintSheet, template: PrintTemplate, target: TargetPageLayout) -> Option<BookletGeometry> {
+    let pw = sheet.paper.width
+    let ph = sheet.paper.height
+    let img = sheet.imageable_rect
+    if !std.f64.is_finite(pw) || pw <= 0.0 || !std.f64.is_finite(ph) || ph <= 0.0
+        || !std.f64.is_finite(img.x) || !std.f64.is_finite(img.y)
+        || !std.f64.is_finite(img.width) || img.width <= 0.0
+        || !std.f64.is_finite(img.height) || img.height <= 0.0
+        || target.columns == 0 || target.rows == 0
+    {
+        return .None
+    }
+    let p_min_x = std.f64.max(0.0, img.x)
+    let p_min_y = std.f64.max(0.0, img.y)
+    let p_max_x = std.f64.min(pw, img.x + img.width)
+    let p_max_y = std.f64.min(ph, img.y + img.height)
+    if p_max_x <= p_min_x || p_max_y <= p_min_y {
+        return .None
+    }
+    let half_w = pw / 2.0
+    let half_h = ph / 2.0
+    let page_w = target.page_width_mm
+    let page_h = target.page_height_mm
+    if half_w < page_w - 1e-9 || half_h < page_h - 1e-9 {
+        return .None
+    }
+
+    let cw = template.card_width_mm
+    let ch = template.card_height_mm
+    let cg = template.card_gutter_mm
+    let inner_w = target.columns.to_f64() * cw + (target.columns - 1).to_f64() * cg
+    let inner_h = target.rows.to_f64() * ch + (target.rows - 1).to_f64() * cg
+
+    let quadrants = Vec.with_capacity<BookletQuadrant>(4)
+    let min_clear_x = std.f64.INFINITY
+    let min_clear_y = std.f64.INFINITY
+
+    for i in 0..4 {
+        let slot = BOOKLET_SLOTS[i]
+        let page_x = if slot.col == 0 { half_w - page_w } else { half_w }
+        let page_y = if slot.row == 0 { half_h - page_h } else { half_h }
+        let s_min_x = std.f64.max(page_x, p_min_x)
+        let s_max_x = std.f64.min(page_x + page_w, p_max_x)
+        let s_min_y = std.f64.max(page_y, p_min_y)
+        let s_max_y = std.f64.min(page_y + page_h, p_max_y)
+        if s_max_x - s_min_x < inner_w - 1e-9 || s_max_y - s_min_y < inner_h - 1e-9 {
+            return .None
+        }
+        let ideal_x = page_x + (page_w - inner_w) / 2.0
+        let ideal_y = page_y + (page_h - inner_h) / 2.0
+        let origin_x = std.f64.min(std.f64.max(ideal_x, s_min_x), s_max_x - inner_w)
+        let origin_y = std.f64.min(std.f64.max(ideal_y, s_min_y), s_max_y - inner_h)
+
+        let cx = if slot.col == 0 { half_w - (origin_x + inner_w) } else { origin_x - half_w }
+        let cy = if slot.row == 0 { half_h - (origin_y + inner_h) } else { origin_y - half_h }
+        min_clear_x = std.f64.min(min_clear_x, cx)
+        min_clear_y = std.f64.min(min_clear_y, cy)
+
+        quadrants.push(BookletQuadrant {
+            slot
+            page_rect: MmRect { x: page_x - img.x, y: page_y - img.y, width: page_w, height: page_h }
+            inner_ox: origin_x - img.x
+            inner_oy: origin_y - img.y
+        })
+    }
+
+    let fold_marks = booklet_fold_marks(half_w, half_h, page_w, page_h, p_min_x, p_min_y, p_max_x, p_max_y, img.x, img.y, min_clear_x, min_clear_y)
+    let trim_marks = booklet_trim_marks(half_w, half_h, page_w, page_h, p_min_x, p_min_y, p_max_x, p_max_y, img.x, img.y)
+    .Some(BookletGeometry { quadrants: move quadrants, fold_marks: move fold_marks, trim_marks: move trim_marks })
+}
+
+priv fn layout_booklet(count: u64, sheet: PrintSheet, template: PrintTemplate, target: TargetPageLayout) -> PrintLayoutResult {
+    let .Some(geom) = booklet_geometry(sheet, template, target) else { return .PaperTooSmall }
+    let per_tp = target.cards_per_page()
+    if per_tp == 0 {
+        return .PaperTooSmall
+    }
+    let tp_per_sheet: u64 = 4
+    let total_tps = (count + per_tp - 1) / per_tp
+    let sheet_count = (total_tps + tp_per_sheet - 1) / tp_per_sheet
+    let total_booklet_pages = sheet_count * tp_per_sheet
+    let cw = template.card_width_mm
+    let ch = template.card_height_mm
+    let cg = template.card_gutter_mm
+
+    let sheets = Vec.with_capacity<PrintPage>(sheet_count)
+    for s in 0..sheet_count {
+        let q_pages: [u64; 4] = [
+            2 * s,
+            2 * s + 1,
+            total_booklet_pages - 2 - 2 * s,
+            total_booklet_pages - 1 - 2 * s,
+        ]
+        let placed_tps = Vec.with_capacity<PlacedTargetPage>(4)
+        let placed_cards: Vec<PlacedCard> = []
+        for qi in 0..4 {
+            let bp = q_pages[qi]
+            let first_card = bp * per_tp
+            if first_card >= count {
+                continue
+            }
+            let pl = geom.quadrants[qi]
+            let rot = pl.slot.rotation
+            placed_tps.push(PlacedTargetPage { page_index: bp, rect: pl.page_rect, crop_marks: [], rotation: rot })
+
+            let avail = count - first_card
+            let n_cards = if avail < per_tp { avail } else { per_tp }
+            for si in 0..n_cards {
+                let ucol = si % target.columns
+                let urow = si / target.columns
+                let pcol = if rot is .Degrees180 { target.columns - 1 - ucol } else { ucol }
+                let prow = if rot is .Degrees180 { target.rows - 1 - urow } else { urow }
+                let card_rect = MmRect {
+                    x: pl.inner_ox + pcol.to_f64() * (cw + cg)
+                    y: pl.inner_oy + prow.to_f64() * (ch + cg)
+                    width: cw
+                    height: ch
+                }
+                placed_cards.push(PlacedCard { card_index: first_card + si, rect: card_rect, crop_marks: [], rotation: rot })
+            }
+        }
+        sheets.push(PrintPage {
+            cards: move placed_cards
+            target_pages: move placed_tps
+            fold_marks: geom.fold_marks.clone()
+            trim_marks: geom.trim_marks.clone()
+        })
+    }
+    .Pages(move sheets)
+}
+
+pub fn layout_cards_sheet(count: u64, sheet: PrintSheet, template: PrintTemplate, booklet: bool = false) -> PrintLayoutResult {
+    if count == 0 || !template.is_valid() {
+        return .PaperTooSmall
+    }
+    if template.target_page is .Some(tp) {
+        if booklet {
+            return layout_booklet(count, sheet, template, tp)
+        }
+        let img_page = PageMm { width: sheet.imageable_rect.width, height: sheet.imageable_rect.height }
+        return layout_target_pages(count, img_page, template, tp)
+    }
+    let img_page = PageMm { width: sheet.imageable_rect.width, height: sheet.imageable_rect.height }
+    layout_direct_sheet(count, img_page, template)
+}
+
+pub fn layout_cards(count: u64, page: PageMm, template: PrintTemplate, booklet: bool = false) -> PrintLayoutResult {
+    layout_cards_sheet(count, PrintSheet.full(page), template, booklet)
+}
+
+pub fn layout_summary_sheet(count: u64, sheet: PrintSheet, template: PrintTemplate, booklet: bool = false) -> Option<PrintLayoutSummary> {
+    if count == 0 || !template.is_valid() {
+        return .None
+    }
+    if template.target_page is .Some(tp) {
+        let per_tp = tp.cards_per_page()
+        if per_tp == 0 {
+            return .None
+        }
+        if booklet {
+            if booklet_geometry(sheet, template, tp) is .None {
+                return .None
+            }
+            let tp_per_sheet: u64 = 4
+            let tp_count = (count + per_tp - 1) / per_tp
+            let sheet_count = (tp_count + tp_per_sheet - 1) / tp_per_sheet
+            return .Some(PrintLayoutSummary {
+                sheet_columns: 2
+                sheet_rows: 2
+                sheet_count
+                cards_per_sheet: tp_per_sheet * per_tp
+                target_pages_per_sheet: .Some(tp_per_sheet)
+                target_page_count: .Some(tp_count)
+                cards_per_target_page: .Some(per_tp)
+                is_booklet: true
+            })
+        }
+        let cols = grid_capacity(sheet.imageable_rect.width, tp.page_width_mm, tp.page_gutter_mm)
+        let rows = grid_capacity(sheet.imageable_rect.height, tp.page_height_mm, tp.page_gutter_mm)
+        if cols == 0 || rows == 0 {
+            return .None
+        }
+        let tp_per_sheet = cols * rows
+        let tp_count = (count + per_tp - 1) / per_tp
+        let sheet_count = (tp_count + tp_per_sheet - 1) / tp_per_sheet
+        return .Some(PrintLayoutSummary {
+            sheet_columns: cols
+            sheet_rows: rows
+            sheet_count
+            cards_per_sheet: tp_per_sheet * per_tp
+            target_pages_per_sheet: .Some(tp_per_sheet)
+            target_page_count: .Some(tp_count)
+            cards_per_target_page: .Some(per_tp)
+            is_booklet: false
+        })
+    }
+    let cols = grid_capacity(sheet.imageable_rect.width, template.card_width_mm, template.card_gutter_mm)
+    let rows = grid_capacity(sheet.imageable_rect.height, template.card_height_mm, template.card_gutter_mm)
+    if cols == 0 || rows == 0 {
+        return .None
+    }
+    let per_sheet = cols * rows
+    let sheet_count = (count + per_sheet - 1) / per_sheet
+    .Some(PrintLayoutSummary {
+        sheet_columns: cols
+        sheet_rows: rows
+        sheet_count
+        cards_per_sheet: per_sheet
+        is_booklet: false
+    })
+}
+
+pub fn layout_summary(count: u64, page: PageMm, template: PrintTemplate, booklet: bool = false) -> Option<PrintLayoutSummary> {
+    layout_summary_sheet(count, PrintSheet.full(page), template, booklet)
+}
+
+@derive(Copy, Eq)
+pub struct PaperRectPt {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub fn paper_rect(rect: MmRect, imageable_min_x: f64, imageable_max_y: f64) -> PaperRectPt {
+    let width = points_from_mm(rect.width)
+    let height = points_from_mm(rect.height)
+    let x = imageable_min_x + points_from_mm(rect.x)
+    let y = imageable_max_y - points_from_mm(rect.y) - height
+    PaperRectPt { x, y, width, height }
+}

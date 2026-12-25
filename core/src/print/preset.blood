@@ -1,0 +1,348 @@
+namespace loyaltybase_core
+
+@derive(Eq)
+pub struct CardPrinterPreset {
+    pub media_type_label: str
+    pub paper_source_label: str
+    pub print_quality_label: str
+    pub black_and_white_photo_print: bool
+    pub rendering_intent_label: str
+}
+
+pub fn CardPrinterPreset.default() -> CardPrinterPreset {
+    CardPrinterPreset {
+        media_type_label: "Plain Paper"
+        paper_source_label: "Top Feed"
+        print_quality_label: "High"
+        black_and_white_photo_print: false
+        rendering_intent_label: "No Color Correction"
+    }
+}
+
+@derive(Eq)
+pub struct PrintSettingEntry {
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq)
+pub struct PpdChoice {
+    pub key: str
+    pub label: Option<str>
+}
+
+@derive(Eq)
+pub struct PpdOption {
+    pub key: str
+    pub label: Option<str>
+    pub choices: Vec<PpdChoice>
+}
+
+priv fn normalize_ppd_token(value: str) -> str {
+    std.text.ascii_lower_str(value.trim())
+}
+
+pub fn PpdOption.choice_key(opt: PpdOption, labels: [str], fallback_keys: [str]) -> Option<str> {
+    for label in labels {
+        let norm = normalize_ppd_token(label)
+        for ch in opt.choices {
+            if ch.label is .Some(lbl) && normalize_ppd_token(lbl) == norm {
+                return .Some(ch.key.clone())
+            }
+        }
+    }
+    for key in fallback_keys {
+        let norm = normalize_ppd_token(key)
+        for ch in opt.choices {
+            if normalize_ppd_token(ch.key) == norm {
+                return .Some(ch.key.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn split_ppd_key_and_label(spec: str) -> Option<(str, Option<str>)> {
+    let found: Option<u64> = try { .Some(spec.find("/")?) } catch { NotFound { .. } => .None }
+    if found is .Some(slash) {
+        let k_view: view str = spec[0..slash]
+        let l_view: view str = spec[(slash + 1)..spec.len()]
+        let key = k_view.trim()
+        let label = l_view.trim()
+        if key.is_empty() {
+            return .None
+        }
+        let lbl: Option<str> = if label.is_empty() { .None } else { .Some(move label) }
+        .Some((move key, move lbl))
+    } else {
+        let key = spec.trim()
+        if key.is_empty() {
+            return .None
+        }
+        .Some((move key, .None))
+    }
+}
+
+priv fn parse_open_ui_line(line: str) -> Option<(str, Option<str>)> {
+    let rest_view: view str = line[7..line.len()]
+    let rest = rest_view.trim()
+    if !rest.starts_with("*") {
+        return .None
+    }
+    let colon = try { rest.find(":")? } catch { NotFound { .. } => return .None }
+    if colon <= 1 {
+        return .None
+    }
+    let spec_view: view str = rest[1..colon]
+    split_ppd_key_and_label(spec_view.clone())
+}
+
+priv fn parse_choice_line(line: str, option_key: str) -> Option<PpdChoice> {
+    let prefix = "*$option_key"
+    if !line.starts_with(prefix) || line.len() <= prefix.len() {
+        return .None
+    }
+    let sep = line.byte(prefix.len())
+    if sep != ' ' && sep != '\t' {
+        return .None
+    }
+    let after_view: view str = line[prefix.len()..line.len()]
+    let after = after_view.trim()
+    let colon = try { after.find(":")? } catch { NotFound { .. } => return .None }
+    let spec_view: view str = after[0..colon]
+    let .Some((key, label)) = split_ppd_key_and_label(spec_view.clone()) else { return .None }
+    .Some(PpdChoice { key: move key, label: move label })
+}
+
+pub fn parse_ppd_options(ppd_contents: str) -> Map<str, PpdOption> {
+    let options: Map<str, PpdOption> = Map.new()
+    let cur_key: Option<str> = .None
+    let cur_label: Option<str> = .None
+    let cur_choices: Vec<PpdChoice> = []
+
+    for raw in ppd_contents.lines() {
+        let line = raw.trim()
+        if !line.starts_with("*") || line.starts_with("*%") {
+            continue
+        }
+        if line.starts_with("*OpenUI") {
+            let prev_k = std.mem.replace(mut cur_key, .None)
+            if move prev_k is .Some(k) {
+                let lbl = std.mem.replace(mut cur_label, .None)
+                let chs = std.mem.replace(mut cur_choices, [])
+                options.insert(k.clone(), PpdOption { key: move k, label: move lbl, choices: move chs })
+            }
+            if parse_open_ui_line(line) is .Some((k, lbl)) {
+                cur_key = .Some(move k)
+                cur_label = move lbl
+                cur_choices = []
+            }
+            continue
+        }
+        if line.starts_with("*CloseUI") {
+            let prev_k = std.mem.replace(mut cur_key, .None)
+            if move prev_k is .Some(k) {
+                let lbl = std.mem.replace(mut cur_label, .None)
+                let chs = std.mem.replace(mut cur_choices, [])
+                options.insert(k.clone(), PpdOption { key: move k, label: move lbl, choices: move chs })
+            }
+            continue
+        }
+        if cur_key is .Some(k) {
+            if parse_choice_line(line, k) is .Some(ch) {
+                cur_choices.push(move ch)
+            }
+        }
+    }
+    if move cur_key is .Some(k) {
+        options.insert(k.clone(), PpdOption { key: move k, label: move cur_label, choices: move cur_choices })
+    }
+    options
+}
+
+priv fn canon_quality_level_labels(media_label: str, quality_label: str) -> Option<Vec<str>> {
+    if normalize_ppd_token(media_label) == "plain paper" {
+        let q = normalize_ppd_token(quality_label)
+        if q == "high" {
+            return .Some(["Normal(Fine)"])
+        }
+        if q == "standard" {
+            return .Some(["Normal(Fast)"])
+        }
+    }
+    .None
+}
+
+priv fn resolve_canon_ij_settings(options: Map<str, PpdOption>, preset: CardPrinterPreset) -> Vec<PrintSettingEntry> {
+    let out: Vec<PrintSettingEntry> = []
+    let is_plain = normalize_ppd_token(preset.media_type_label) == "plain paper"
+
+    if options.get_view("CNIJMediaType") is .Some(opt) {
+        let labels = [preset.media_type_label.clone()]
+        let empty: Vec<str> = []
+        if opt.choice_key(labels, empty) is .Some(val) {
+            out.push(PrintSettingEntry { key: "CNIJMediaType", value: move val })
+            if is_plain {
+                out.push(PrintSettingEntry { key: "CNIJClearInkMode", value: "0" })
+            }
+        }
+    }
+    if options.get_view("CNIJMediaSupply") is .Some(opt) {
+        let labels = [preset.paper_source_label.clone()]
+        let empty: Vec<str> = []
+        if opt.choice_key(labels, empty) is .Some(val) {
+            out.push(PrintSettingEntry { key: "CNIJMediaSupply", value: move val })
+        }
+    }
+    if options.get_view("CNIJPrintMode2") is .Some(opt) {
+        let labels = [preset.print_quality_label.clone()]
+        let empty: Vec<str> = []
+        if opt.choice_key(labels, empty) is .Some(val) {
+            out.push(PrintSettingEntry { key: "CNIJPrintMode2", value: val.clone() })
+            out.push(PrintSettingEntry { key: "CNIJPrintMode", value: move val })
+            if canon_quality_level_labels(preset.media_type_label, preset.print_quality_label) is .Some(ql) {
+                if options.get_view("CNIJPrintQuality") is .Some(qopt) {
+                    if qopt.choice_key(ql, empty) is .Some(qv) {
+                        out.push(PrintSettingEntry { key: "CNIJPrintQuality", value: move qv })
+                    }
+                }
+                if options.get_view("CNIJPQualitySlider") is .Some(sopt) {
+                    if sopt.choice_key(ql, empty) is .Some(sv) {
+                        out.push(PrintSettingEntry { key: "CNIJPQualitySlider", value: move sv })
+                    }
+                }
+            }
+        }
+    }
+
+    let bw_labels: Vec<str> = if preset.black_and_white_photo_print { ["ON"] } else { ["OFF"] }
+    let bw_fb: Vec<str> = if preset.black_and_white_photo_print { ["1"] } else { ["0"] }
+    if options.get_view("CNIJGrayScale") is .Some(opt) {
+        if opt.choice_key(bw_labels, bw_fb) is .Some(val) {
+            out.push(PrintSettingEntry { key: "CNIJGrayScale", value: move val })
+        }
+    }
+    if options.get_view("CNIJGrayScaleCheckBox") is .Some(opt) {
+        if opt.choice_key(bw_labels, bw_fb) is .Some(val) {
+            out.push(PrintSettingEntry { key: "CNIJGrayScaleCheckBox", value: move val })
+        }
+    }
+    if options.get_view("CNIJRGB2GrayConvert") is .Some(opt) {
+        if opt.choice_key(bw_fb, bw_fb) is .Some(val) {
+            out.push(PrintSettingEntry { key: "CNIJRGB2GrayConvert", value: move val })
+        }
+    }
+    if options.get_view("CNIJIntent2") is .Some(opt) {
+        let labels = [preset.rendering_intent_label.clone()]
+        let empty: Vec<str> = []
+        if opt.choice_key(labels, empty) is .Some(val) {
+            out.push(PrintSettingEntry { key: "AP_ColorMatchingMode", value: "AP_VendorColorMatching" })
+            out.push(PrintSettingEntry { key: "CNIJColorMatchingMode", value: "0" })
+            out.push(PrintSettingEntry { key: "CNIJIntent2", value: move val })
+        }
+    }
+    out
+}
+
+priv fn resolve_standard_cups_settings(options: Map<str, PpdOption>, preset: CardPrinterPreset) -> Vec<PrintSettingEntry> {
+    let out: Vec<PrintSettingEntry> = []
+    if options.get_view("MediaType") is .Some(opt) {
+        let labels: Vec<str> = [preset.media_type_label.clone(), "Plain"]
+        let fb: Vec<str> = if normalize_ppd_token(preset.media_type_label) == "plain paper" {
+            ["stationery", "Plain", "PlainPaper", "plain"]
+        } else {
+            [preset.media_type_label.clone()]
+        }
+        if opt.choice_key(labels.view_of(), fb.view_of()) is .Some(val) {
+            out.push(PrintSettingEntry { key: "MediaType", value: move val })
+        }
+    }
+    if options.get_view("InputSlot") is .Some(opt) {
+        let labels: Vec<str> = [preset.paper_source_label.clone(), "Top"]
+        let fb: Vec<str> = if normalize_ppd_token(preset.paper_source_label) == "top feed" {
+            ["top", "TopFeed", "Top"]
+        } else {
+            [preset.paper_source_label.clone()]
+        }
+        if opt.choice_key(labels.view_of(), fb.view_of()) is .Some(val) {
+            out.push(PrintSettingEntry { key: "InputSlot", value: move val })
+        }
+    }
+    if options.get_view("cupsPrintQuality") is .Some(opt) {
+        let labels: Vec<str> = [preset.print_quality_label.clone()]
+        if opt.choice_key(labels.view_of(), labels.view_of()) is .Some(val) {
+            out.push(PrintSettingEntry { key: "cupsPrintQuality", value: move val })
+        }
+    }
+    if options.get_view("ColorModel") is .Some(opt) && opt.choices.len() > 1 {
+        if preset.black_and_white_photo_print {
+            let labels: Vec<str> = ["Grayscale", "Gray", "Black and White"]
+            let fb: Vec<str> = ["Gray", "Grayscale", "DeviceGray"]
+            if opt.choice_key(labels.view_of(), fb.view_of()) is .Some(val) {
+                out.push(PrintSettingEntry { key: "ColorModel", value: move val })
+            }
+        } else {
+            let labels: Vec<str> = ["Color", "RGB"]
+            let fb: Vec<str> = ["RGB", "DeviceRGB", "Color"]
+            if opt.choice_key(labels.view_of(), fb.view_of()) is .Some(val) {
+                out.push(PrintSettingEntry { key: "ColorModel", value: move val })
+            }
+        }
+    }
+    out
+}
+
+priv fn fallback_settings_without_ppd(printer_name: Option<str>, printer_type: Option<str>, preset: CardPrinterPreset) -> Vec<PrintSettingEntry> {
+    let combined = ""
+    if printer_name is .Some(n) {
+        combined.push(std.text.ascii_lower_str(n))
+        combined.push(" ")
+    }
+    if printer_type is .Some(t) {
+        combined.push(std.text.ascii_lower_str(t))
+    }
+    if !combined.contains("canon") || combined.contains("airprint") {
+        return []
+    }
+    if preset != CardPrinterPreset.default() {
+        return []
+    }
+    [
+        PrintSettingEntry { key: "CNIJMediaType", value: "0" },
+        PrintSettingEntry { key: "CNIJClearInkMode", value: "0" },
+        PrintSettingEntry { key: "CNIJMediaSupply", value: "7" },
+        PrintSettingEntry { key: "CNIJPrintMode2", value: "2" },
+        PrintSettingEntry { key: "CNIJPrintMode", value: "2" },
+        PrintSettingEntry { key: "CNIJPrintQuality", value: "10" },
+        PrintSettingEntry { key: "CNIJPQualitySlider", value: "3" },
+        PrintSettingEntry { key: "CNIJGrayScale", value: "0" },
+        PrintSettingEntry { key: "CNIJGrayScaleCheckBox", value: "0" },
+        PrintSettingEntry { key: "CNIJRGB2GrayConvert", value: "0" },
+        PrintSettingEntry { key: "AP_ColorMatchingMode", value: "AP_VendorColorMatching" },
+        PrintSettingEntry { key: "CNIJColorMatchingMode", value: "0" },
+        PrintSettingEntry { key: "CNIJIntent2", value: "1001" },
+    ]
+}
+
+pub fn resolve_card_printer_settings(
+    ppd_contents: Option<str>,
+    printer_name: Option<str> = .None,
+    printer_type: Option<str> = .None,
+    preset: CardPrinterPreset = CardPrinterPreset.default()
+) -> Vec<PrintSettingEntry> {
+    let .Some(ppd) = ppd_contents else {
+        return fallback_settings_without_ppd(printer_name, printer_type, preset)
+    }
+    let options = parse_ppd_options(ppd)
+    let is_canon = false
+    for k in options.keys_view() {
+        if k.starts_with("CNIJ") {
+            is_canon = true
+            break
+        }
+    }
+    if is_canon {
+        return resolve_canon_ij_settings(options, preset)
+    }
+    resolve_standard_cups_settings(options, preset)
+}

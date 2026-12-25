@@ -1,0 +1,458 @@
+namespace loyaltybase_core
+
+@derive(Eq)
+pub struct CardDetailMask {
+    pub band: Option<Rect2>
+    pub patches: Vec<Rect2>
+}
+
+pub fn CardDetailMask.is_empty(m: CardDetailMask) -> bool {
+    m.band is .None && m.patches.is_empty()
+}
+
+priv fn vertical_gap(a: Rect2, b: Rect2) -> f64 {
+    if a.max_y() < b.y { return b.y - a.max_y() }
+    if b.max_y() < a.y { return a.y - b.max_y() }
+    0.0
+}
+
+priv fn horizontal_gap(a: Rect2, b: Rect2) -> f64 {
+    if a.max_x() < b.x { return b.x - a.max_x() }
+    if b.max_x() < a.x { return a.x - b.max_x() }
+    0.0
+}
+
+pub fn is_printed_card_number(text: str) -> bool {
+    let total: u64 = 0
+    let digits: u64 = 0
+    for c in text.chars() {
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == '-' {
+            continue
+        }
+        total += 1
+        if c >= '0' && c <= '9' {
+            digits += 1
+        }
+    }
+    total > 0 && digits >= 6 && digits * 10 >= total * 6
+}
+
+pub fn is_printed_expiry(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    if lower.contains("valid") && (lower.contains("thru") || lower.contains("through") || lower.contains("until")) {
+        return true
+    }
+    // Scan for (0?[1-9]|1[0-2]) \s* [/.-] \s* (\d{2}|\d{4})
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    for i in 0..n {
+        if bytes[i] < '0' || bytes[i] > '9' { continue }
+        if i > 0 && bytes[i - 1] >= '0' && bytes[i - 1] <= '9' { continue }
+        let d_end = i
+        while d_end < n && bytes[d_end] >= '0' && bytes[d_end] <= '9' { d_end += 1 }
+        let m_len = d_end - i
+        if m_len < 1 || m_len > 2 { continue }
+        let mv: u64 = if m_len == 1 {
+            (bytes[i] - '0').to_u64()
+        } else {
+            (bytes[i] - '0').to_u64() * 10 + (bytes[i + 1] - '0').to_u64()
+        }
+        if mv < 1 || mv > 12 { continue }
+        let j = d_end
+        while j < n && bytes[j] == ' ' { j += 1 }
+        if j >= n || (bytes[j] != '/' && bytes[j] != '-' && bytes[j] != '.') { continue }
+        j += 1
+        while j < n && bytes[j] == ' ' { j += 1 }
+        let y_start = j
+        while j < n && bytes[j] >= '0' && bytes[j] <= '9' { j += 1 }
+        let y_len = j - y_start
+        if y_len == 2 || y_len == 4 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn card_detail_mask(image_size: Size2, barcode_rects: [Rect2], text_items: [RecognizedTextObservation]) -> CardDetailMask {
+    if image_size.width <= 1.0 || image_size.height <= 1.0 {
+        return CardDetailMask { band: .None, patches: [] }
+    }
+    let img_bounds = Rect2 { x: 0.0, y: 0.0, width: image_size.width, height: image_size.height }
+    let reach = image_size.height * 0.16
+
+    let wide: Vec<Rect2> = []
+    let local: Vec<Rect2> = []
+    for br in barcode_rects {
+        let .Some(v) = br.intersection(img_bounds) else { continue }
+        if v.width <= 1.0 || v.height <= 1.0 { continue }
+        if v.width >= image_size.width * 0.36 && v.width > v.height * 1.15 {
+            wide.push(v)
+        } else {
+            local.push(v)
+        }
+    }
+
+    let cluster = wide.clone()
+    let patches: Vec<Rect2> = []
+    for lb in local {
+        let pad_x = std.f64.max(4.0, image_size.width * 0.01)
+        let pad_y = std.f64.max(4.0, image_size.height * 0.015)
+        if lb.inset_by(-pad_x, -pad_y).intersection(img_bounds) is .Some(p) {
+            patches.push(p)
+        }
+    }
+
+    for item in text_items {
+        let .Some(b) = item.bounds.intersection(img_bounds) else { continue }
+        if b.width <= 1.0 || b.height <= 1.0 { continue }
+        let near_wide = false
+        for c in cluster {
+            if vertical_gap(c, b) <= reach { near_wide = true; break }
+        }
+        let near_local = false
+        for lb in local {
+            if vertical_gap(lb, b) <= reach * 0.7 && horizontal_gap(lb, b) <= image_size.width * 0.12 {
+                near_local = true
+                break
+            }
+        }
+        let personal = is_printed_card_number(item.text) || is_printed_expiry(item.text)
+        if near_wide || (personal && !cluster.is_empty() && b.mid_y() > image_size.height * 0.45) {
+            cluster.push(b)
+        } else if personal || near_local {
+            if b.inset_by(-4.0, -3.0).intersection(img_bounds) is .Some(p) {
+                patches.push(p)
+            }
+        }
+    }
+
+    if cluster.is_empty() {
+        let valid_p: Vec<Rect2> = []
+        for p in patches {
+            if p.width > 1.0 && p.height > 1.0 { valid_p.push(p) }
+        }
+        return CardDetailMask { band: .None, patches: move valid_p }
+    }
+
+    let cluster_top = cluster[0].y
+    for i in 1..cluster.len() {
+        if cluster[i].y < cluster_top { cluster_top = cluster[i].y }
+    }
+    let padding = image_size.height * 0.025
+    let min_art = image_size.height * 0.34
+    let band_top = std.f64.min(std.f64.max(cluster_top - padding, min_art), image_size.height - 1.0)
+    let detail_band = Rect2 { x: 0.0, y: band_top, width: image_size.width, height: image_size.height - band_top }
+
+    for c in cluster {
+        if !detail_band.contains_rect(c.inset_by(1.0, 1.0)) {
+            if c.inset_by(-4.0, -3.0).intersection(img_bounds) is .Some(p) {
+                patches.push(p)
+            }
+        }
+    }
+    let visible_p: Vec<Rect2> = []
+    for p in patches {
+        if p.width > 1.0 && p.height > 1.0 && !detail_band.contains_rect(p) {
+            visible_p.push(p)
+        }
+    }
+    CardDetailMask { band: .Some(detail_band), patches: move visible_p }
+}
+
+priv fn sort_u8_asc(mut xs: Vec<u8>) {
+    xs.sort_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+}
+
+priv fn fill_detail_band(mut pixels: Vec<u8>, w: u64, _h: u64, start_y: u64, end_y: u64) {
+    let sample_top = if start_y > 12 { start_y - 12 } else { 0 }
+    let sample_h = start_y - sample_top
+    if sample_h == 0 { return }
+    let col_r = Vec.with_capacity<f64>(w)
+    let col_g = Vec.with_capacity<f64>(w)
+    let col_b = Vec.with_capacity<f64>(w)
+    let r_buf = Vec.with_capacity<u8>(sample_h)
+    let g_buf = Vec.with_capacity<u8>(sample_h)
+    let b_buf = Vec.with_capacity<u8>(sample_h)
+
+    for x in 0..w {
+        r_buf.clear()
+        g_buf.clear()
+        b_buf.clear()
+        for dy in 0..sample_h {
+            let off = ((sample_top + dy) * w + x) * 4
+            r_buf.push(pixels[off])
+            g_buf.push(pixels[off + 1])
+            b_buf.push(pixels[off + 2])
+        }
+        sort_u8_asc(mut r_buf)
+        sort_u8_asc(mut g_buf)
+        sort_u8_asc(mut b_buf)
+        let mid = sample_h / 2
+        col_r.push(r_buf[mid].to_f64())
+        col_g.push(g_buf[mid].to_f64())
+        col_b.push(b_buf[mid].to_f64())
+    }
+
+    let rad_raw = w / 20
+    let smooth_rad = if rad_raw < 4 { 4u64 } else if rad_raw > 32 { 32u64 } else { rad_raw }
+    let sr_buf = Vec.with_capacity<u8>(w)
+    let sg_buf = Vec.with_capacity<u8>(w)
+    let sb_buf = Vec.with_capacity<u8>(w)
+    for x in 0..w {
+        let lo = if x > smooth_rad { x - smooth_rad } else { 0 }
+        let hi = if x + smooth_rad < w { x + smooth_rad } else { w - 1 }
+        let cnt = (hi - lo + 1).to_f64()
+        let sr = 0.0
+        let sg = 0.0
+        let sb = 0.0
+        for sx in lo..=hi {
+            sr += col_r[sx]
+            sg += col_g[sx]
+            sb += col_b[sx]
+        }
+        sr_buf.push(std.f64.clamp(std.f64.round(sr / cnt), 0.0, 255.0).to_u8())
+        sg_buf.push(std.f64.clamp(std.f64.round(sg / cnt), 0.0, 255.0).to_u8())
+        sb_buf.push(std.f64.clamp(std.f64.round(sb / cnt), 0.0, 255.0).to_u8())
+    }
+
+    let span = end_y - start_y
+    let f_raw = span / 4
+    let feather = if f_raw < 1 { 1u64 } else if f_raw > 10 { 10u64 } else { f_raw }
+    for y in start_y..end_y {
+        let dy = y - start_y
+        let alpha = if dy < feather { (dy + 1).to_f64() / (feather + 1).to_f64() } else { 1.0 }
+        let inv = 1.0 - alpha
+        for x in 0..w {
+            let off = (y * w + x) * 4
+            if alpha >= 1.0 {
+                pixels[off] = sr_buf[x]
+                pixels[off + 1] = sg_buf[x]
+                pixels[off + 2] = sb_buf[x]
+                pixels[off + 3] = 255
+            } else {
+                pixels[off] = std.f64.clamp(std.f64.round(pixels[off].to_f64() * inv + sr_buf[x].to_f64() * alpha), 0.0, 255.0).to_u8()
+                pixels[off + 1] = std.f64.clamp(std.f64.round(pixels[off + 1].to_f64() * inv + sg_buf[x].to_f64() * alpha), 0.0, 255.0).to_u8()
+                pixels[off + 2] = std.f64.clamp(std.f64.round(pixels[off + 2].to_f64() * inv + sb_buf[x].to_f64() * alpha), 0.0, 255.0).to_u8()
+                pixels[off + 3] = 255
+            }
+        }
+    }
+}
+
+priv fn fill_detail_patch(mut pixels: Vec<u8>, w: u64, h: u64, min_x: u64, max_x: u64, min_y: u64, max_y: u64) {
+    let ring: u64 = 4
+    let o_min_x = if min_x > ring { min_x - ring } else { 0 }
+    let o_max_x = if max_x + ring < w { max_x + ring } else { w }
+    let o_min_y = if min_y > ring { min_y - ring } else { 0 }
+    let o_max_y = if max_y + ring < h { max_y + ring } else { h }
+    let rs: Vec<u8> = []
+    let gs: Vec<u8> = []
+    let bs: Vec<u8> = []
+    for y in o_min_y..o_max_y {
+        for x in o_min_x..o_max_x {
+            if x >= min_x && x < max_x && y >= min_y && y < max_y { continue }
+            let off = (y * w + x) * 4
+            rs.push(pixels[off])
+            gs.push(pixels[off + 1])
+            bs.push(pixels[off + 2])
+        }
+    }
+    if rs.is_empty() { return }
+    sort_u8_asc(mut rs)
+    sort_u8_asc(mut gs)
+    sort_u8_asc(mut bs)
+    let mid = rs.len() / 2
+    let fr = rs[mid].to_f64()
+    let fg = gs[mid].to_f64()
+    let fb = bs[mid].to_f64()
+
+    let feather: u64 = 3
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            let dx1 = x - min_x
+            let dx2 = max_x - 1 - x
+            let dy1 = y - min_y
+            let dy2 = max_y - 1 - y
+            let dx = if dx1 < dx2 { dx1 } else { dx2 }
+            let dy = if dy1 < dy2 { dy1 } else { dy2 }
+            let edge = if dx < dy { dx } else { dy }
+            let alpha = if edge < feather { (edge + 1).to_f64() / (feather + 1).to_f64() } else { 1.0 }
+            let inv = 1.0 - alpha
+            let off = (y * w + x) * 4
+            pixels[off] = std.f64.clamp(std.f64.round(pixels[off].to_f64() * inv + fr * alpha), 0.0, 255.0).to_u8()
+            pixels[off + 1] = std.f64.clamp(std.f64.round(pixels[off + 1].to_f64() * inv + fg * alpha), 0.0, 255.0).to_u8()
+            pixels[off + 2] = std.f64.clamp(std.f64.round(pixels[off + 2].to_f64() * inv + fb * alpha), 0.0, 255.0).to_u8()
+            pixels[off + 3] = 255
+        }
+    }
+}
+
+pub fn apply_card_detail_mask(img: RgbaImage, mask: CardDetailMask) -> RgbaImage {
+    if mask.is_empty() || img.width < 4 || img.height < 4 {
+        return img.clone()
+    }
+    let w = img.width
+    let h = img.height
+    let bounds = Rect2 { x: 0.0, y: 0.0, width: w.to_f64(), height: h.to_f64() }
+    let pixels = img.pixels.clone()
+
+    if mask.band is .Some(raw_b) {
+        if raw_b.integral().intersection(bounds) is .Some(b) {
+            let sy = b.y.to_u64()
+            let ey = b.max_y().to_u64()
+            if sy >= 2 && ey > sy && ey <= h {
+                fill_detail_band(mut pixels, w, h, sy, ey)
+            }
+        }
+    }
+    for raw_p in mask.patches {
+        if raw_p.integral().intersection(bounds) is .Some(p) {
+            let min_x = p.x.to_u64()
+            let max_x = p.max_x().to_u64()
+            let min_y = p.y.to_u64()
+            let max_y = p.max_y().to_u64()
+            if max_x > min_x + 1 && max_y > min_y + 1 && max_x <= w && max_y <= h {
+                fill_detail_patch(mut pixels, w, h, min_x, max_x, min_y, max_y)
+            }
+        }
+    }
+    RgbaImage { width: w, height: h, pixels: move pixels }
+}
+
+pub fn sharpen_stored_card_artwork(img: RgbaImage) -> RgbaImage {
+    let w = img.width
+    let h = img.height
+    if w < 3 || h < 3 { return img.clone() }
+    let count = w * h
+    let luma = Vec.with_capacity<f64>(count)
+    for i in 0..count {
+        let off = i * 4
+        luma.push(0.2126 * img.pixels[off].to_f64() + 0.7152 * img.pixels[off + 1].to_f64() + 0.0722 * img.pixels[off + 2].to_f64())
+    }
+    // 1D Gaussian sigma=1.0 -> 7 taps (-3..=3)
+    let raw_k: [f64; 7] = [0.00443185, 0.05399097, 0.24197072, 0.39894228, 0.24197072, 0.05399097, 0.00443185]
+    let ksum = raw_k[0] + raw_k[1] + raw_k[2] + raw_k[3] + raw_k[4] + raw_k[5] + raw_k[6]
+    let kernel: [f64; 7] = [
+        raw_k[0] / ksum, raw_k[1] / ksum, raw_k[2] / ksum, raw_k[3] / ksum,
+        raw_k[4] / ksum, raw_k[5] / ksum, raw_k[6] / ksum,
+    ]
+    let horiz = Vec.with_capacity<f64>(count)
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let acc = 0.0
+            for tap in 0..7 {
+                let sx_i = x.to_i64() + tap.to_i64() - 3
+                let sx = (if sx_i < 0 { 0i64 } else if sx_i >= wi { wi - 1 } else { sx_i }).to_u64()
+                acc += luma[row + sx] * kernel[tap]
+            }
+            horiz.push(acc)
+        }
+    }
+    let pixels = img.pixels.clone()
+    let gain = 0.75
+    let thresh = 2.0
+    for y in 0..h {
+        for x in 0..w {
+            let acc = 0.0
+            for tap in 0..7 {
+                let sy_i = y.to_i64() + tap.to_i64() - 3
+                let sy = (if sy_i < 0 { 0i64 } else if sy_i >= hi { hi - 1 } else { sy_i }).to_u64()
+                acc += horiz[sy * w + x] * kernel[tap]
+            }
+            let idx = y * w + x
+            let delta = luma[idx] - acc
+            if std.f64.abs(delta) > thresh {
+                let shift = delta * gain
+                let off = idx * 4
+                pixels[off] = std.f64.clamp(std.f64.round(pixels[off].to_f64() + shift), 0.0, 255.0).to_u8()
+                pixels[off + 1] = std.f64.clamp(std.f64.round(pixels[off + 1].to_f64() + shift), 0.0, 255.0).to_u8()
+                pixels[off + 2] = std.f64.clamp(std.f64.round(pixels[off + 2].to_f64() + shift), 0.0, 255.0).to_u8()
+            }
+        }
+    }
+    RgbaImage { width: w, height: h, pixels: move pixels }
+}
+
+pub fn sanitize_rectified_card(
+    rectified: RgbaImage,
+    barcode_rects: [Rect2],
+    text_items: [RecognizedTextObservation],
+    max_long_side: u64 = 1400
+) -> RgbaImage {
+    let cal = estimate_card_calibration(rectified, barcode_rects)
+    let calibrated = apply_card_color_calibration(rectified, cal)
+    let deglared = suppress_localized_glare(calibrated, barcode_rects)
+    let mask = card_detail_mask(Size2 { width: deglared.width.to_f64(), height: deglared.height.to_f64() }, barcode_rects, text_items)
+    let masked = apply_card_detail_mask(deglared, mask)
+    let long_side = if masked.width > masked.height { masked.width } else { masked.height }
+    let scaled = if long_side > max_long_side + 1 {
+        let sc = max_long_side.to_f64() / long_side.to_f64()
+        let nw = std.f64.round(masked.width.to_f64() * sc).to_u64()
+        let nh = std.f64.round(masked.height.to_f64() * sc).to_u64()
+        masked.resize_bilinear(if nw < 1 { 1 } else { nw }, if nh < 1 { 1 } else { nh }, false)
+    } else {
+        move masked
+    }
+    sharpen_stored_card_artwork(scaled)
+}
+
+pub fn text_matches_member_name(text: str, name_tokens: [str]) -> bool {
+    let text_toks: Vec<str> = []
+    for tok in move alphanumeric_tokens(text) {
+        if tok.len() >= 2 { text_toks.push(move tok) }
+    }
+    if text_toks.is_empty() || name_tokens.len == 0 { return false }
+    if text_toks.len() == name_tokens.len {
+        let eq = true
+        for i in 0..text_toks.len() {
+            if text_toks[i] != name_tokens[i] { eq = false; break }
+        }
+        if eq { return true }
+    }
+    let matched: Vec<str> = []
+    for tt in text_toks {
+        let ok = false
+        for nt in name_tokens {
+            if tt == nt || (tt.len() >= 4 && (nt.starts_with(tt) || tt.starts_with(nt))) {
+                ok = true
+                break
+            }
+        }
+        if ok { matched.push(tt.clone()) }
+    }
+    if name_tokens.len == 1 {
+        return name_tokens[0].len() >= 4 && matched.len() == 1 && text_toks.len() == 1
+    }
+    let frac = matched.len().to_f64() / text_toks.len().to_f64()
+    (matched.len() >= 2 && frac >= 0.5) || (matched.len() == 1 && text_toks.len() == 1 && matched[0].len() >= 4)
+}
+
+pub fn mask_member_name_with_observations(member_name: str, img: RgbaImage, observations: [RecognizedTextObservation]) -> RgbaImage {
+    let name_tokens: Vec<str> = []
+    for tok in move alphanumeric_tokens(member_name) {
+        if tok.len() >= 2 { name_tokens.push(move tok) }
+    }
+    if name_tokens.is_empty() { return img.clone() }
+    let w = img.width.to_f64()
+    let h = img.height.to_f64()
+    let bounds = Rect2 { x: 0.0, y: 0.0, width: w, height: h }
+    let pad_x = std.f64.max(5.0, w * 0.01)
+    let pad_y = std.f64.max(4.0, h * 0.012)
+    let patches: Vec<Rect2> = []
+    for item in observations {
+        if text_matches_member_name(item.text, name_tokens) {
+            if item.bounds.inset_by(-pad_x, -pad_y).intersection(bounds) is .Some(exp) {
+                if exp.width > 1.0 && exp.height > 1.0 {
+                    patches.push(exp)
+                }
+            }
+        }
+    }
+    if patches.is_empty() { return img.clone() }
+    apply_card_detail_mask(img, CardDetailMask { band: .None, patches: move patches })
+}

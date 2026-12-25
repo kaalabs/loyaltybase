@@ -1,0 +1,676 @@
+namespace loyaltybase_server;
+
+@derive(Eq)
+pub struct EdgeEndpointInfo {
+    pub fqdn: str
+    pub owner_login: str
+    pub https_enabled: bool
+    pub tailscale_ips: Vec<str>
+}
+
+pub fn EdgeEndpointInfo.base_url(info: EdgeEndpointInfo) -> Option<str> {
+    let cleaned = info.fqdn.trim()
+    while cleaned.ends_with(".") {
+        let v: view str = cleaned[0..(cleaned.len() - 1)]
+        cleaned = v.to_owned()
+    }
+    if cleaned.is_empty() { return .None }
+    .Some("https://$cleaned")
+}
+
+@derive(Eq)
+pub enum EdgeStatus {
+    Stopped
+    Starting
+    NeedsLogin { auth_url: str }
+    HttpsDisabled { message: str, owner_login: Option<str>, tailscale_ips: Vec<str> }
+    Running { info: EdgeEndpointInfo }
+    HelperMissing { message: str }
+    Failed { message: str }
+}
+
+pub fn EdgeStatus.is_running(s: EdgeStatus) -> bool {
+    s is .Running { .. }
+}
+
+@derive(Eq)
+pub struct EdgeConfiguration {
+    pub hostname: str = "loyaltybase"
+    pub control_url: Option<str> = .None
+    pub auth_key: Option<str> = .None
+    pub state_directory: str
+    pub socket_path: str
+    pub server_version: str
+    pub helper_path: str
+    pub max_auto_restarts: u64 = 3
+    pub base_env: Vec<str> = []
+}
+
+pub fn capture_current_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let k_opt: Option<str> = try { .Some(std.text.from_utf8_slice(entry.key.view_of())?) } catch { std.Malformed { .. } => .None }
+        let k = k_opt ?? ""
+        if k.is_empty() || k == "LB_EDGE_SECRET" || k == "LB_TS_AUTHKEY" { continue }
+        let v_opt: Option<str> = try { .Some(std.text.from_utf8_slice(entry.value.view_of())?) } catch { std.Malformed { .. } => .None }
+        let v = v_opt ?? ""
+        out.push("$k=$v")
+    }
+    out
+}
+
+@derive(Eq)
+pub struct EdgeHelperEvent {
+    pub event: str
+    pub auth_url: Option<str>
+    pub fqdn: Option<str>
+    pub owner_login: Option<str>
+    pub https_enabled: Option<bool>
+    pub tailscale_ips: Option<Vec<str>>
+    pub message: Option<str>
+}
+
+pub fn EdgeHelperEvent.parse_line(line: str) -> Option<EdgeHelperEvent> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") { return .None }
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    let ev = try { cur.field("event")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+    let auth_url: Option<str> = try { cur.opt_str("authURL")? } catch { std.json.Bad { .. } => .None }
+    let fqdn: Option<str> = try { cur.opt_str("fqdn")? } catch { std.json.Bad { .. } => .None }
+    let owner_login: Option<str> = try { cur.opt_str("ownerLogin")? } catch { std.json.Bad { .. } => .None }
+    let https_enabled: Option<bool> = try { cur.opt_bool("httpsEnabled")? } catch { std.json.Bad { .. } => .None }
+    let message: Option<str> = try { cur.opt_str("message")? } catch { std.json.Bad { .. } => .None }
+
+    let ips_opt: Option<Vec<str>> = try {
+        let fc = cur.field("tailscaleIPs")?
+        let ips: Vec<str> = []
+        while fc.next_elem()? is .Some(el) {
+            let ip_opt: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
+            if ip_opt is .Some(ip) {
+                if !ip.is_empty() { ips.push(move ip) }
+            }
+        }
+        Option.Some(move ips)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+
+    .Some(EdgeHelperEvent {
+        event: move ev
+        auth_url: move auth_url
+        fqdn: move fqdn
+        owner_login: move owner_login
+        https_enabled
+        tailscale_ips: move ips_opt
+        message: move message
+    })
+}
+
+@derive(Eq)
+pub enum EdgeSupervisorError {
+    ServerNotRunning
+    InvalidEndpointUrl
+    HelperNotFound { path: str }
+    LogoutFailed { message: str }
+    Internal { message: str }
+}
+
+pub fn is_likely_tailscale_hostname(value: str, fqdn: str) -> bool {
+    let trimmed = value.trim()
+    if trimmed.is_empty() { return false }
+    let clean_fqdn = fqdn.trim()
+    while clean_fqdn.ends_with(".") {
+        let v: view str = clean_fqdn[0..(clean_fqdn.len() - 1)]
+        clean_fqdn = v.to_owned()
+    }
+    if !clean_fqdn.is_empty() && std.text.ascii_lower_str(trimmed) == std.text.ascii_lower_str(clean_fqdn) {
+        return true
+    }
+    std.text.ascii_lower_str(trimmed).ends_with(".ts.net") && !trimmed.contains("@")
+}
+
+priv fn persist_owner_login_if_appropriate(store: SharedCardStore, candidate: str, fqdn: Option<str>) needs { std.sys.Fs } {
+    let norm_fqdn = match fqdn {
+        .Some(f) => {
+            let c = f.trim()
+            while c.ends_with(".") {
+                let v: view str = c[0..(c.len() - 1)]
+                c = v.to_owned()
+            }
+            c
+        }
+        .None => ""
+    }
+    let existing_res: Result<Option<str>, loyaltybase_core.CardStoreError> = try {
+        Result.Ok(store.with { mut st => st.owner_tailscale_login()? }?)
+    } catch {
+        ce => Result.Err(move ce)
+    }
+    let existing = match move existing_res {
+        .Ok(.Some(e)) => e.trim()
+        _ => ""
+    }
+    let existing_is_host = is_likely_tailscale_hostname(existing, norm_fqdn)
+
+    let trimmed = candidate.trim()
+    if !trimmed.is_empty() && !is_likely_tailscale_hostname(trimmed, norm_fqdn) {
+        if existing.is_empty() || existing_is_host {
+            let _: Result<(), loyaltybase_core.CardStoreError> = try {
+                Result.Ok(store.with { mut st => st.set_owner_tailscale_login(.Some(trimmed.clone()))? }?)
+            } catch {
+                ce => Result.Err(move ce)
+            }
+        }
+        return
+    }
+
+    if existing_is_host {
+        let dev_res: Result<Vec<loyaltybase_core.PairedDeviceSummaryDto>, loyaltybase_core.CardStoreError> = try {
+            Result.Ok(store.with { mut st => st.paired_devices()? }?)
+        } catch {
+            ce => Result.Err(move ce)
+        }
+        let devices = match move dev_res {
+            .Ok(ds) => move ds
+            .Err(_) => []
+        }
+        for d in devices {
+            if !d.is_revoked() {
+                let dl = d.tailscale_login.trim()
+                if !dl.is_empty() && !is_likely_tailscale_hostname(dl, norm_fqdn) {
+                    let _: Result<(), loyaltybase_core.CardStoreError> = try {
+                        Result.Ok(store.with { mut st => st.set_owner_tailscale_login(.Some(dl.clone()))? }?)
+                    } catch {
+                        ce => Result.Err(move ce)
+                    }
+                    return
+                }
+            }
+        }
+    }
+}
+
+priv struct SupervisorSharedState {
+    status: EdgeStatus
+    last_error: Option<str>
+    active_control_url: Option<str>
+    child_pid: u32
+}
+
+pub enum SupervisorCommand {
+    Start { config: EdgeConfiguration }
+    Stop
+    Shutdown
+}
+
+pub linear struct EdgeSupervisor {
+    pub store: SharedCardStore
+    pub pairing: PairingManager
+    pub broadcaster: SyncEventBroadcaster
+    priv state: std.sync.Shared<std.sync.Mutex<SupervisorSharedState>>
+    priv stop_run: std.sync.Shared<std.sync.Atomic<bool>>
+    priv cmd_sink: std.sync.Sink<SupervisorCommand>
+    priv cmd_rx: std.sync.Shared<std.sync.Mutex<Option<std.sync.Channel<SupervisorCommand>>>>
+    priv wake_fd: i32
+}
+
+pub fn EdgeSupervisor.new(
+    store: SharedCardStore,
+    pairing: PairingManager,
+    broadcaster: SyncEventBroadcaster,
+    wake_fd: i32 = -1
+) -> EdgeSupervisor {
+    let ch = std.sync.Channel.new<SupervisorCommand>(16)
+    let sink = ch.sink()
+    EdgeSupervisor {
+        store: store.share()
+        pairing: pairing.share()
+        broadcaster: broadcaster.share()
+        state: std.sync.Shared.new_mutex(SupervisorSharedState {
+            status: .Stopped
+            last_error: .None
+            active_control_url: .None
+            child_pid: 0
+        })
+        stop_run: std.sync.Shared.new_atomic<bool>(false)
+        cmd_sink: move sink
+        cmd_rx: std.sync.Shared.new_mutex(Option.Some(move ch))
+        wake_fd
+    }
+}
+
+pub fn EdgeSupervisor.share(sup: EdgeSupervisor) -> EdgeSupervisor {
+    EdgeSupervisor {
+        store: sup.store.share()
+        pairing: sup.pairing.share()
+        broadcaster: sup.broadcaster.share()
+        state: sup.state.share()
+        stop_run: sup.stop_run.share()
+        cmd_sink: std.sync.Sink.share(sup.cmd_sink)
+        cmd_rx: sup.cmd_rx.share()
+        wake_fd: sup.wake_fd
+    }
+}
+
+pub fn EdgeSupervisor.release(move sup: EdgeSupervisor) needs { std.sys.Fs } {
+    let EdgeSupervisor { store, pairing, broadcaster, state, stop_run, cmd_sink, cmd_rx, wake_fd: _ } = move sup
+    store.release()
+    pairing.release()
+    broadcaster.release()
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_atomic(move stop_run)
+    std.sync.Sink.release(move cmd_sink)
+    std.sync.Shared.release_mutex_with(move cmd_rx) { move opt =>
+        match move opt {
+            .Some(ch) => std.sync.Channel.release(move ch)
+            .None => ()
+        }
+    }
+}
+
+pub fn EdgeSupervisor.status(sup: EdgeSupervisor) -> EdgeStatus {
+    std.sync.Shared.with_mutex(sup.state) { mut st => st.status.clone() }
+}
+
+pub fn EdgeSupervisor.last_error(sup: EdgeSupervisor) -> Option<str> {
+    std.sync.Shared.with_mutex(sup.state) { mut st => st.last_error.clone() }
+}
+
+pub fn EdgeSupervisor.request_start(sup: EdgeSupervisor, config: EdgeConfiguration) {
+    std.sync.Shared.with(sup.stop_run) { a => a.store(true, .Release) }
+    let _ = sup.cmd_sink.try_send(.Start { config: config.clone() })
+}
+
+pub fn EdgeSupervisor.request_stop(sup: EdgeSupervisor) {
+    std.sync.Shared.with(sup.stop_run) { a => a.store(true, .Release) }
+    let _ = sup.cmd_sink.try_send(.Stop)
+}
+
+pub fn EdgeSupervisor.request_shutdown(sup: EdgeSupervisor) {
+    std.sync.Shared.with(sup.stop_run) { a => a.store(true, .Release) }
+    let _ = sup.cmd_sink.try_send(.Shutdown)
+    std.sync.Sink.close(sup.cmd_sink)
+}
+
+pub fn EdgeSupervisor.terminate_child_now(sup: EdgeSupervisor) needs { std.sys.Process } {
+    std.sync.Shared.with(sup.stop_run) { a => a.store(true, .Release) }
+    let pid = std.sync.Shared.with_mutex(sup.state) { mut st => st.child_pid }
+    if pid > 0 {
+        let _: Result<(), std.os.Errno> = try { Result.Ok(std.sys.Process.kill(pid.to_u64(), 15)?) } catch { e => Result.Err(e) }
+    }
+}
+
+priv fn notify_wake_fd(wake_fd: i32) needs { std.os.Libc } {
+    if wake_fd >= 0 {
+        let b: Vec<u8> = [1]
+        let _: Result<(), std.os.Errno> = try { Result.Ok(std.os.write_raw_all(wake_fd, b)?) } catch { e => Result.Err(e) }
+    }
+}
+
+priv fn set_sup_status(state: std.sync.Shared<std.sync.Mutex<SupervisorSharedState>>, status: EdgeStatus, err: Option<str>, wake_fd: i32) needs { std.os.Libc } {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.status = status.clone()
+        if err is .Some(m) {
+            st.last_error = .Some(m.clone())
+        }
+    }
+    notify_wake_fd(wake_fd)
+}
+
+priv fn build_helper_env(base_env: [str], edge_secret: str, auth_key: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for kv in base_env {
+        if kv.starts_with("LB_EDGE_SECRET=") || kv.starts_with("LB_TS_AUTHKEY=") { continue }
+        out.push(kv.clone())
+    }
+    out.push("LB_EDGE_SECRET=$edge_secret")
+    if auth_key is .Some(ak) {
+        let t = ak.trim()
+        if !t.is_empty() {
+            out.push("LB_TS_AUTHKEY=$t")
+        }
+    }
+    out
+}
+
+priv fn sanitized_hostname(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { "loyaltybase" } else { t }
+}
+
+priv fn run_configured_edge(sup: EdgeSupervisor, config: EdgeConfiguration) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, PosixServerFfi } {
+    let exists = try { std.sys.Fs.exists(config.helper_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        let msg = "Tailscale edge helper not found at ${config.helper_path}."
+        set_sup_status(sup.state, .HelperMissing { message: msg.clone() }, .Some(move msg), sup.wake_fd)
+        return
+    }
+
+    std.sync.Shared.with(sup.stop_run) { a => a.store(false, .Release) }
+    std.sync.Shared.with_mutex(sup.state) { mut st =>
+        st.status = .Starting
+        st.last_error = .None
+        st.active_control_url = config.control_url.clone()
+    }
+    notify_wake_fd(sup.wake_fd)
+
+    let restarts: u64 = 0
+    while !is_flag_set(sup.stop_run) {
+        let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.make_dir_all(config.state_directory)?) } catch { e => Result.Err(move e) }
+        let _ = chmod_path(config.state_directory, 0o700)
+
+        let edge_secret = try { generate_random_token(32)? } catch {
+            RandomTokenError.GenerationFailed => {
+                set_sup_status(sup.state, .Failed { message: "Could not generate edge secret." }, .Some("Could not generate edge secret."), sup.wake_fd)
+                return
+            }
+        }
+        let srv_cfg = ServerConfiguration.new(edge_secret, config.server_version)
+        let bound_pair = try {
+            SharedHttpServer.bind(
+                .UnixSocket { path: config.socket_path.clone() },
+                sup.store,
+                sup.pairing,
+                sup.broadcaster,
+                srv_cfg
+            )?
+        } catch {
+            HttpServerError.AlreadyRunning | HttpServerError.InvalidSocketPath { .. } | HttpServerError.SocketSetupFailed { .. } => {
+                set_sup_status(sup.state, .Failed { message: "Could not start LoyaltyBase HTTP server." }, .Some("Could not start LoyaltyBase HTTP server."), sup.wake_fd)
+                return
+            }
+        }
+        let BoundServerPair { handle: srv_handle, slot: srv_slot } = move bound_pair
+
+        let exited_err_txt = ""
+        let helper_spawn_failed = false
+        scope {
+            let srv_task = fork {
+                let s = srv_slot.share()
+                run_server_slot(move s)
+            }
+
+            let args: Vec<str> = [
+                "--upstream-unix", config.socket_path.clone(),
+                "--state-dir", config.state_directory.clone(),
+                "--hostname", sanitized_hostname(config.hostname),
+            ]
+            if config.control_url is .Some(ctrl) {
+                let ct = ctrl.trim()
+                if !ct.is_empty() {
+                    args.push("--control-url")
+                    args.push(move ct)
+                }
+            }
+
+            let cmd = std.sys.Command {
+                program: config.helper_path.clone()
+                args: move args
+                cwd: ""
+                env: .Some(build_helper_env(config.base_env, edge_secret, config.auth_key))
+                stdout: .Capture
+                stderr: .Capture
+                timeout_ns: 0
+            }
+            let opts = std.sys.SpawnOptions {
+                stdin: .Pipe
+                stdout: .Capture
+                stderr: .Capture
+                own_group: true
+                reset_sigpipe: true
+            }
+            let child_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+                Result.Ok(std.sys.spawn_io(cmd, opts)?)
+            } catch {
+                e => Result.Err(move e)
+            }
+
+            match move child_res {
+                .Err(_) => {
+                    helper_spawn_failed = true
+                }
+                .Ok(child) => {
+                    let pid = child.pid()
+                    std.sync.Shared.with_mutex(sup.state) { mut st => st.child_pid = pid }
+
+                    let line_buf = std.bytes.Bytes.new()
+                    let err_buf = std.bytes.Bytes.new()
+                    let exited = false
+                    while !is_flag_set(sup.stop_run) {
+                        let n = try { child.read_stdout_within(mut line_buf, 100_000_000)? } catch { std.sys.IoError { .. } => 0u64 }
+                        if n > 0 {
+                            while true {
+                                let view_opt: Option<str> = try { .Some(std.text.from_utf8_slice(line_buf.view_of())?) } catch { std.Malformed { .. } => .None }
+                                let view_s = view_opt ?? ""
+                                let nl: Option<u64> = try { Option.Some(view_s.find("\n")?) } catch { NotFound => Option.None }
+                                let .Some(pos) = nl else { break }
+                                let line_v: view str = view_s[0..pos]
+                                let line_str = line_v.to_owned()
+                                let rem_v: view str = view_s[(pos + 1)..view_s.len()]
+                                let rem_str = rem_v.to_owned()
+                                line_buf.clear()
+                                line_buf.push_str(rem_str)
+
+                                if EdgeHelperEvent.parse_line(line_str) is .Some(ev) {
+                                    if ev.event == "starting" {
+                                        set_sup_status(sup.state, .Starting, .None, sup.wake_fd)
+                                    } else if ev.event == "needs_login" {
+                                        if ev.auth_url is .Some(au) {
+                                            set_sup_status(sup.state, .NeedsLogin { auth_url: move au }, .None, sup.wake_fd)
+                                        }
+                                    } else if ev.event == "https_disabled" {
+                                        if ev.owner_login is .Some(ol) {
+                                            persist_owner_login_if_appropriate(sup.store, ol, ev.fqdn)
+                                        }
+                                        let eff_owner_res: Result<Option<str>, loyaltybase_core.CardStoreError> = try {
+                                            Result.Ok(sup.store.with { mut st => st.owner_tailscale_login()? }?)
+                                        } catch {
+                                            ce => Result.Err(move ce)
+                                        }
+                                        let eff_owner = match move eff_owner_res {
+                                            .Ok(o) => move o
+                                            .Err(_) => ev.owner_login.clone()
+                                        }
+                                        let msg = ev.message ?? "Enable MagicDNS and HTTPS Certificates in your Tailscale admin console."
+                                        set_sup_status(sup.state, .HttpsDisabled { message: move msg, owner_login: move eff_owner, tailscale_ips: ev.tailscale_ips ?? [] }, .None, sup.wake_fd)
+                                    } else if ev.event == "running" {
+                                        restarts = 0
+                                        let fqdn = ev.fqdn ?? ""
+                                        let emitted_owner = ev.owner_login ?? ""
+                                        persist_owner_login_if_appropriate(sup.store, emitted_owner, .Some(fqdn.clone()))
+                                        let stored_owner_res: Result<Option<str>, loyaltybase_core.CardStoreError> = try {
+                                            Result.Ok(sup.store.with { mut st => st.owner_tailscale_login()? }?)
+                                        } catch {
+                                            ce => Result.Err(move ce)
+                                        }
+                                        let eff_owner = match move stored_owner_res {
+                                            .Ok(.Some(o)) => o
+                                            _ => emitted_owner
+                                        }
+                                        let info = EdgeEndpointInfo {
+                                            fqdn: move fqdn
+                                            owner_login: move eff_owner
+                                            https_enabled: ev.https_enabled ?? true
+                                            tailscale_ips: ev.tailscale_ips ?? []
+                                        }
+                                        set_sup_status(sup.state, .Running { info: move info }, .None, sup.wake_fd)
+                                    } else if ev.event == "error" {
+                                        let msg = ev.message ?? "Tailscale edge helper reported an error."
+                                        set_sup_status(sup.state, .Failed { message: msg.clone() }, .Some(move msg), sup.wake_fd)
+                                    }
+                                }
+                            }
+                        }
+                        let _ = try { child.read_stderr_within(mut err_buf, 0)? } catch { std.sys.IoError { .. } => 0u64 }
+                        let done: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => Option.None }
+                        if done is .Some(_) {
+                            exited = true
+                            break
+                        }
+                    }
+
+                    child.close_stdin()
+                    if !exited {
+                        let _w: Option<std.sys.Exit> = try { child.wait_within(500_000_000)? } catch { std.sys.IoError { .. } => Option.None }
+                        child.abort()
+                    } else {
+                        let _: Result<std.sys.Exit, std.sys.IoError> = try { Result.Ok(child.close_exit()?) } catch { e => Result.Err(move e) }
+                    }
+                    std.sync.Shared.with_mutex(sup.state) { mut st => st.child_pid = 0 }
+                    let err_txt_opt: Option<str> = try { .Some(err_buf.to_str()?) } catch { std.Malformed { .. } => .None }
+                    exited_err_txt = err_txt_opt ?? ""
+                }
+            }
+
+            srv_handle.signal_stop()
+            std.tasks.Task.join_ok(move srv_task)
+            srv_handle.release()
+        }
+        release_server_slot(move srv_slot)
+
+        if helper_spawn_failed {
+            set_sup_status(sup.state, .Failed { message: "Failed to spawn Tailscale edge helper." }, .Some("Failed to spawn Tailscale edge helper."), sup.wake_fd)
+            return
+        }
+        if is_flag_set(sup.stop_run) {
+            return
+        }
+        if restarts < config.max_auto_restarts {
+            restarts += 1
+            set_sup_status(sup.state, .Starting, .None, sup.wake_fd)
+            let delay_s = if restarts == 1 { 1i64 } else if restarts == 2 { 2i64 } else { 4i64 }
+            let _ = try { std.tasks.sleep(std.time.seconds(delay_s))? } catch { std.tasks.Cancelled { .. } => return }
+            continue
+        }
+        let cur_status = std.sync.Shared.with_mutex(sup.state) { mut st => st.status.clone() }
+        if !(cur_status is .Failed { .. }) {
+            let msg = if exited_err_txt.trim().is_empty() {
+                "Tailscale edge helper exited unexpectedly."
+            } else {
+                exited_err_txt.trim()
+            }
+            set_sup_status(sup.state, .Failed { message: msg.clone() }, .Some(move msg), sup.wake_fd)
+        }
+        return
+    }
+}
+
+pub fn run_supervisor_slot(
+    move slot_ref: std.sync.Shared<std.sync.Mutex<Option<EdgeSupervisor>>>
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, PosixServerFfi } {
+    let opt = std.sync.Shared.with_mutex(slot_ref) { mut slot => std.mem.replace(mut slot, .None) }
+    std.sync.Shared.release_mutex_with(move slot_ref) { move slot =>
+        match move slot {
+            .Some(s) => s.release()
+            .None => ()
+        }
+    }
+    match move opt {
+        .Some(s) => {
+            s.run_loop()
+            s.release()
+        }
+        .None => ()
+    }
+}
+
+pub fn release_supervisor_slot(
+    move slot_ref: std.sync.Shared<std.sync.Mutex<Option<EdgeSupervisor>>>
+) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move slot_ref) { move slot =>
+        match move slot {
+            .Some(s) => s.release()
+            .None => ()
+        }
+    }
+}
+
+/// Runs the supervisor command loop until `request_shutdown()` is called or `cmd_rx` closes.
+pub fn EdgeSupervisor.run_loop(sup: EdgeSupervisor) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, PosixServerFfi } {
+    let rx_opt = std.sync.Shared.with_mutex(sup.cmd_rx) { mut slot => std.mem.replace(mut slot, .None) }
+    let .Some(cmd_rx) = move rx_opt else { return }
+    defer std.sync.Channel.release(move cmd_rx)
+    while true {
+        let cmd_res: Result<SupervisorCommand, std.sync.ChannelClosed> = try { Result.Ok(cmd_rx.recv()?) } catch { e => Result.Err(e) }
+        let .Ok(cmd) = move cmd_res else { break }
+        match move cmd {
+            .Start { config } => {
+                run_configured_edge(sup, config)
+                if is_flag_set(sup.stop_run) {
+                    sup.pairing.cancel_session()
+                    set_sup_status(sup.state, .Stopped, .None, sup.wake_fd)
+                }
+            }
+            .Stop => {
+                sup.pairing.cancel_session()
+                set_sup_status(sup.state, .Stopped, .None, sup.wake_fd)
+            }
+            .Shutdown => {
+                sup.pairing.cancel_session()
+                set_sup_status(sup.state, .Stopped, .None, sup.wake_fd)
+                break
+            }
+        }
+    }
+}
+
+pub fn EdgeSupervisor.create_pairing_uri(sup: EdgeSupervisor, ttl_ns: i64 = PAIRING_DEFAULT_TTL_NS) -> (PairingSession, loyaltybase_core.PairingUri) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { EdgeSupervisorError } {
+    let (st, ctrl_url) = std.sync.Shared.with_mutex(sup.state) { mut s => (s.status.clone(), s.active_control_url.clone()) }
+    let .Running { info } = move st else { fail .ServerNotRunning }
+    let .Some(base_url) = info.base_url() else { fail .InvalidEndpointUrl }
+
+    let sess = try { sup.pairing.create_session(ttl_ns)? } catch {
+        _ => fail .Internal { message: "Could not mint pairing code." }
+    }
+    let srv_id = try { sup.store.with { mut st => st.server_id()? }? } catch {
+        _ => fail .Internal { message: "Could not read server ID." }
+    }
+    let uri = try { loyaltybase_core.PairingUri.new(base_url, sess.code.clone(), srv_id, ctrl_url)? } catch {
+        _ => fail .InvalidEndpointUrl
+    }
+    (move sess, move uri)
+}
+
+pub fn EdgeSupervisor.logout(sup: EdgeSupervisor, config: EdgeConfiguration) needs { std.sys.Fs, std.sys.Process } fails { EdgeSupervisorError } {
+    sup.request_stop()
+    let exists = try { std.sys.Fs.exists(config.helper_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        fail .HelperNotFound { path: config.helper_path.clone() }
+    }
+    let args: Vec<str> = [
+        "--logout",
+        "--state-dir", config.state_directory.clone(),
+        "--hostname", sanitized_hostname(config.hostname),
+    ]
+    if config.control_url is .Some(ctrl) {
+        let ct = ctrl.trim()
+        if !ct.is_empty() {
+            args.push("--control-url")
+            args.push(move ct)
+        }
+    }
+    let cmd = std.sys.Command {
+        program: config.helper_path.clone()
+        args: move args
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .MergeStdout
+        timeout_ns: 15_000_000_000
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail .LogoutFailed { message: "Could not launch helper for logout." }
+    }
+    match out.status {
+        .Code { code } if code == 0 => ()
+        .Code { code } => {
+            let trimmed = out.stdout.trim()
+            fail .LogoutFailed { message: if trimmed.is_empty() { "Exit code $code" } else { trimmed } }
+        }
+        .Signal { number } => fail .LogoutFailed { message: "Killed by signal $number" }
+        .Unknown => fail .LogoutFailed { message: "Unknown exit status" }
+    }
+    let _ = try { sup.store.with { mut st => st.set_owner_tailscale_login(.None)? }? } catch {
+        _ => fail .Internal { message: "Could not clear owner Tailscale login." }
+    }
+}

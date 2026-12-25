@@ -1,0 +1,421 @@
+namespace loyaltybase_core
+
+@derive(Copy, Eq)
+pub struct CardOutline {
+    pub top_left: Point2
+    pub top_right: Point2
+    pub bottom_right: Point2
+    pub bottom_left: Point2
+}
+
+pub fn CardOutline.from_rect(r: Rect2) -> CardOutline {
+    CardOutline {
+        top_left: Point2 { x: r.x, y: r.y }
+        top_right: Point2 { x: r.max_x(), y: r.y }
+        bottom_right: Point2 { x: r.max_x(), y: r.max_y() }
+        bottom_left: Point2 { x: r.x, y: r.max_y() }
+    }
+}
+
+pub fn CardOutline.corners(o: CardOutline) -> [Point2; 4] {
+    [o.top_left, o.top_right, o.bottom_right, o.bottom_left]
+}
+
+priv fn pt_dist(a: Point2, b: Point2) -> f64 {
+    std.f64.hypot(b.x - a.x, b.y - a.y)
+}
+
+pub fn CardOutline.canonicalized(o: CardOutline) -> CardOutline {
+    let pts: Vec<Point2> = [o.top_left, o.top_right, o.bottom_right, o.bottom_left]
+    let cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4.0
+    let cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4.0
+    pts.sort_by { a, b =>
+        let aa = std.f64.atan2(a.y - cy, a.x - cx)
+        let ab = std.f64.atan2(b.y - cy, b.x - cx)
+        if aa < ab { Ordering.Less } else if aa > ab { Ordering.Greater } else { Ordering.Equal }
+    }
+    let pair_a = (pt_dist(pts[0], pts[1]) + pt_dist(pts[2], pts[3])) / 2.0
+    let pair_b = (pt_dist(pts[1], pts[2]) + pt_dist(pts[3], pts[0])) / 2.0
+    let r0 = if pair_b > pair_a * 1.02 { pts[1] } else { pts[0] }
+    let r1 = if pair_b > pair_a * 1.02 { pts[2] } else { pts[1] }
+    let r2 = if pair_b > pair_a * 1.02 { pts[3] } else { pts[2] }
+    let r3 = if pair_b > pair_a * 1.02 { pts[0] } else { pts[3] }
+
+    let top_y = (r0.y + r1.y) / 2.0
+    let bot_y = (r2.y + r3.y) / 2.0
+    let top_x = (r0.x + r1.x) / 2.0
+    let bot_x = (r2.x + r3.x) / 2.0
+    let flipped = (bot_y < top_y - 1.0) || (std.f64.abs(bot_y - top_y) <= 1.0 && bot_x < top_x)
+    if flipped {
+        CardOutline { top_left: r2, top_right: r3, bottom_right: r0, bottom_left: r1 }
+    } else {
+        CardOutline { top_left: r0, top_right: r1, bottom_right: r2, bottom_left: r3 }
+    }
+}
+
+pub fn CardOutline.bilinear_point(o: CardOutline, u: f64, v: f64) -> Point2 {
+    let w_tl = (1.0 - u) * (1.0 - v)
+    let w_tr = u * (1.0 - v)
+    let w_br = u * v
+    let w_bl = (1.0 - u) * v
+    Point2 {
+        x: w_tl * o.top_left.x + w_tr * o.top_right.x + w_br * o.bottom_right.x + w_bl * o.bottom_left.x
+        y: w_tl * o.top_left.y + w_tr * o.top_right.y + w_br * o.bottom_right.y + w_bl * o.bottom_left.y
+    }
+}
+
+pub fn CardOutline.inset_by(o: CardOutline, fraction_x: f64, fraction_y: f64) -> CardOutline {
+    let fx = std.f64.clamp(fraction_x, 0.0, 0.25)
+    let fy = std.f64.clamp(fraction_y, 0.0, 0.25)
+    CardOutline {
+        top_left: o.bilinear_point(fx, fy)
+        top_right: o.bilinear_point(1.0 - fx, fy)
+        bottom_right: o.bilinear_point(1.0 - fx, 1.0 - fy)
+        bottom_left: o.bilinear_point(fx, 1.0 - fy)
+    }
+}
+
+pub fn CardOutline.bounding_box(o: CardOutline) -> Rect2 {
+    let pts = o.corners()
+    let min_x = pts[0].x
+    let max_x = pts[0].x
+    let min_y = pts[0].y
+    let max_y = pts[0].y
+    for i in 1..4 {
+        min_x = std.f64.min(min_x, pts[i].x)
+        max_x = std.f64.max(max_x, pts[i].x)
+        min_y = std.f64.min(min_y, pts[i].y)
+        max_y = std.f64.max(max_y, pts[i].y)
+    }
+    Rect2 { x: min_x, y: min_y, width: max_x - min_x, height: max_y - min_y }
+}
+
+@derive(Copy, Eq)
+pub struct CardHomography {
+    pub h11: f64
+    pub h12: f64
+    pub h13: f64
+    pub h21: f64
+    pub h22: f64
+    pub h23: f64
+    pub h31: f64
+    pub h32: f64
+}
+
+priv fn solve_homography(src: [Point2; 4], dst: [Point2; 4]) -> Option<CardHomography> {
+    let m: [[f64; 9]; 8] = [[0.0; 9]; 8]
+    for i in 0..4 {
+        let x = src[i].x
+        let y = src[i].y
+        let u = dst[i].x
+        let v = dst[i].y
+        m[2 * i] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, u]
+        m[2 * i + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v]
+    }
+    for col in 0..8 {
+        let pivot_row = col
+        let max_abs = std.f64.abs(m[col][col])
+        for row in (col + 1)..8 {
+            let cand = std.f64.abs(m[row][col])
+            if cand > max_abs {
+                max_abs = cand
+                pivot_row = row
+            }
+        }
+        if max_abs <= 1e-10 {
+            return .None
+        }
+        if pivot_row != col {
+            let tmp = m[col]
+            m[col] = m[pivot_row]
+            m[pivot_row] = tmp
+        }
+        let pivot = m[col][col]
+        for j in col..9 {
+            m[col][j] = m[col][j] / pivot
+        }
+        for row in 0..8 {
+            if row == col { continue }
+            let factor = m[row][col]
+            if std.f64.abs(factor) <= 1e-15 { continue }
+            for j in col..9 {
+                m[row][j] = m[row][j] - factor * m[col][j]
+            }
+        }
+    }
+    .Some(CardHomography {
+        h11: m[0][8], h12: m[1][8], h13: m[2][8],
+        h21: m[3][8], h22: m[4][8], h23: m[5][8],
+        h31: m[6][8], h32: m[7][8],
+    })
+}
+
+pub fn CardHomography.mapping(quad: CardOutline, size: Size2) -> Option<CardHomography> {
+    if size.width <= 1.0 || size.height <= 1.0 { return .None }
+    let dst: [Point2; 4] = [
+        Point2 { x: 0.0, y: 0.0 },
+        Point2 { x: size.width, y: 0.0 },
+        Point2 { x: size.width, y: size.height },
+        Point2 { x: 0.0, y: size.height },
+    ]
+    solve_homography(quad.corners(), dst)
+}
+
+pub fn CardHomography.inverse_mapping(size: Size2, quad: CardOutline) -> Option<CardHomography> {
+    if size.width <= 1.0 || size.height <= 1.0 { return .None }
+    let src: [Point2; 4] = [
+        Point2 { x: 0.0, y: 0.0 },
+        Point2 { x: size.width, y: 0.0 },
+        Point2 { x: size.width, y: size.height },
+        Point2 { x: 0.0, y: size.height },
+    ]
+    solve_homography(src, quad.corners())
+}
+
+pub fn CardHomography.apply_point(h: CardHomography, p: Point2) -> Point2 {
+    let w = h.h31 * p.x + h.h32 * p.y + 1.0
+    if std.f64.abs(w) <= 1e-8 {
+        return Point2 { x: 0.0, y: 0.0 }
+    }
+    Point2 {
+        x: (h.h11 * p.x + h.h12 * p.y + h.h13) / w
+        y: (h.h21 * p.x + h.h22 * p.y + h.h23) / w
+    }
+}
+
+pub fn CardHomography.apply_rect(h: CardHomography, r: Rect2) -> Rect2 {
+    let p0 = h.apply_point(Point2 { x: r.x, y: r.y })
+    let p1 = h.apply_point(Point2 { x: r.max_x(), y: r.y })
+    let p2 = h.apply_point(Point2 { x: r.max_x(), y: r.max_y() })
+    let p3 = h.apply_point(Point2 { x: r.x, y: r.max_y() })
+    CardOutline { top_left: p0, top_right: p1, bottom_right: p2, bottom_left: p3 }.bounding_box()
+}
+
+pub fn outline_max_skew_degrees(outline: CardOutline) -> f64 {
+    let pts = outline.canonicalized().corners()
+    let max_dev = 0.0
+    for i in 0..4 {
+        let prev = pts[(i + 3) % 4]
+        let curr = pts[i]
+        let next = pts[(i + 1) % 4]
+        let ax = prev.x - curr.x
+        let ay = prev.y - curr.y
+        let bx = next.x - curr.x
+        let by = next.y - curr.y
+        let la = std.f64.hypot(ax, ay)
+        let lb = std.f64.hypot(bx, by)
+        if la <= 1e-3 || lb <= 1e-3 {
+            return 90.0
+        }
+        let cos_t = std.f64.clamp((ax * bx + ay * by) / (la * lb), -1.0, 1.0)
+        let deg = std.f64.acos(cos_t) * 180.0 / std.f64.PI
+        let dev = std.f64.abs(deg - 90.0)
+        if dev > max_dev { max_dev = dev }
+    }
+    max_dev
+}
+
+pub fn outline_aspect_ratio(outline: CardOutline) -> f64 {
+    let c = outline.canonicalized()
+    let horiz = (pt_dist(c.top_left, c.top_right) + pt_dist(c.bottom_left, c.bottom_right)) / 2.0
+    let vert = (pt_dist(c.top_left, c.bottom_left) + pt_dist(c.top_right, c.bottom_right)) / 2.0
+    if horiz <= 1.0 || vert <= 1.0 { return 0.0 }
+    std.f64.max(horiz, vert) / std.f64.min(horiz, vert)
+}
+
+pub fn outline_area(outline: CardOutline) -> f64 {
+    let pts = outline.corners()
+    let sum = 0.0
+    for i in 0..4 {
+        let n = (i + 1) % 4
+        sum += pts[i].x * pts[n].y - pts[n].x * pts[i].y
+    }
+    std.f64.abs(sum) / 2.0
+}
+
+pub fn outline_contains_point(outline: CardOutline, pt: Point2) -> bool {
+    let pts = outline.corners()
+    let inside = false
+    for i in 0..4 {
+        let j = (i + 3) % 4
+        let yi = pts[i].y
+        let yj = pts[j].y
+        let xi = pts[i].x
+        let xj = pts[j].x
+        let straddles = (yi > pt.y) != (yj > pt.y)
+        if straddles {
+            let x_inter = (xj - xi) * (pt.y - yi) / (yj - yi) + xi
+            if pt.x < x_inter {
+                inside = !inside
+            }
+        }
+    }
+    inside
+}
+
+priv fn edge_orientation_mod90(c: CardOutline) -> f64 {
+    let dx = (c.top_right.x - c.top_left.x) + (c.bottom_right.x - c.bottom_left.x)
+    let dy = (c.top_right.y - c.top_left.y) + (c.bottom_right.y - c.bottom_left.y)
+    let deg = std.f64.atan2(dy, dx) * 180.0 / std.f64.PI
+    let m = std.f64.rem_euclid(deg, 90.0)
+    m
+}
+
+priv fn angle_diff_mod90(a: f64, b: f64) -> f64 {
+    let d = std.f64.abs(a - b)
+    std.f64.min(d, 90.0 - d)
+}
+
+pub fn select_card_outline(
+    candidates: [CardOutline],
+    image_size: Size2,
+    barcode_rects: [Rect2],
+    guide_rect: Rect2,
+    barcode_quads: [CardOutline],
+    require_barcode: bool = true,
+    min_guide_area_fraction: f64 = 0.35,
+    max_skew_degrees: f64 = 24.0
+) -> Option<CardOutline> {
+    if guide_rect.width <= 1.0 || guide_rect.height <= 1.0 { return .None }
+    if require_barcode && barcode_rects.len == 0 { return .None }
+    let target = DEFAULT_CARD_ASPECT
+    let expanded = guide_rect.inset_by(-guide_rect.width * 0.14, -guide_rect.height * 0.14)
+    let guide_area = guide_rect.width * guide_rect.height
+    let frame_area = image_size.width * image_size.height
+
+    let b_angles: Vec<f64> = []
+    for q in barcode_quads {
+        b_angles.push(edge_orientation_mod90(q.canonicalized()))
+    }
+
+    let has_best = false
+    let best_outline = CardOutline.from_rect(Rect2.zero())
+    let best_score = 0.0
+    let best_area = 0.0
+
+    for raw in candidates {
+        let cand = raw.canonicalized()
+        let ratio = outline_aspect_ratio(cand)
+        if !std.f64.is_finite(ratio) || ratio <= 0.0 { continue }
+        let aspect_err = std.f64.abs(ratio - target) / target
+        if aspect_err > 0.16 { continue }
+        let skew = outline_max_skew_degrees(cand)
+        if skew > max_skew_degrees { continue }
+        if !expanded.contains_point(cand.top_left)
+            || !expanded.contains_point(cand.top_right)
+            || !expanded.contains_point(cand.bottom_right)
+            || !expanded.contains_point(cand.bottom_left)
+        {
+            continue
+        }
+        if require_barcode {
+            let hit = false
+            for br in barcode_rects {
+                if outline_contains_point(cand, Point2 { x: br.mid_x(), y: br.mid_y() }) {
+                    hit = true
+                    break
+                }
+            }
+            if !hit { continue }
+        }
+        let area = outline_area(cand)
+        if area < guide_area * min_guide_area_fraction || area > frame_area * 0.96 { continue }
+
+        let angle_pen = 0.0
+        if !b_angles.is_empty() {
+            let ca = edge_orientation_mod90(cand)
+            let min_d = 90.0
+            for ba in b_angles {
+                let d = angle_diff_mod90(ca, ba)
+                if d < min_d { min_d = d }
+            }
+            if min_d > 18.0 {
+                angle_pen = (min_d - 18.0) * 0.01
+            }
+        }
+        let fill_bonus = std.f64.min(area / std.f64.max(guide_area, 1.0), 1.15) * 0.08
+        let score = aspect_err + (skew / 90.0) * 0.25 + angle_pen - fill_bonus
+
+        if !has_best || score < best_score - 0.005 || (std.f64.abs(score - best_score) <= 0.005 && area > best_area) {
+            has_best = true
+            best_outline = cand
+            best_score = score
+            best_area = area
+        }
+    }
+    if has_best { .Some(best_outline) } else { .None }
+}
+
+pub struct RectifiedCard {
+    pub image: RgbaImage
+    pub inset_outline: CardOutline
+}
+
+/// Pure-Blood projective perspective rectification using exact inverse 3x3 homography + bilinear sampling.
+pub fn rectified_card_image(
+    img: RgbaImage,
+    outline: CardOutline,
+    inset_fraction: f64 = 0.015,
+    max_long_side: u64 = 1400
+) -> Option<RectifiedCard> {
+    let canonical = outline.canonicalized()
+    let inset = canonical.inset_by(inset_fraction, inset_fraction)
+    let native_w = std.f64.max(pt_dist(inset.top_left, inset.top_right), pt_dist(inset.bottom_left, inset.bottom_right))
+    if native_w < 32.0 { return .None }
+    let clamped_max = if max_long_side < 64 { 64u64 } else { max_long_side }
+    let raw_tw = std.f64.round(native_w).to_u64()
+    let tw = if raw_tw < 48 { 48u64 } else if raw_tw > clamped_max { clamped_max } else { raw_tw }
+    let raw_th = std.f64.round(tw.to_f64() / DEFAULT_CARD_ASPECT).to_u64()
+    let th = if raw_th < 32 { 32u64 } else { raw_th }
+
+    let .Some(inv_h) = CardHomography.inverse_mapping(Size2 { width: tw.to_f64(), height: th.to_f64() }, inset) else {
+        return .None
+    }
+    let sw = img.width
+    let sh = img.height
+    let max_sx = (sw - 1).to_f64()
+    let max_sy = (sh - 1).to_f64()
+    let out = Vec.with_capacity<u8>(tw * th * 4)
+
+    for y in 0..th {
+        let dy = y.to_f64() + 0.5
+        for x in 0..tw {
+            let sp = inv_h.apply_point(Point2 { x: x.to_f64() + 0.5, y: dy })
+            let sx = std.f64.clamp(sp.x, 0.0, max_sx)
+            let sy = std.f64.clamp(sp.y, 0.0, max_sy)
+            let x0 = std.f64.floor(sx).to_u64()
+            let y0 = std.f64.floor(sy).to_u64()
+            let x1 = if x0 + 1 < sw { x0 + 1 } else { sw - 1 }
+            let y1 = if y0 + 1 < sh { y0 + 1 } else { sh - 1 }
+            let fx = sx - x0.to_f64()
+            let fy = sy - y0.to_f64()
+            let ix = 1.0 - fx
+            let iy = 1.0 - fy
+
+            let o00 = (y0 * sw + x0) * 4
+            let o10 = (y0 * sw + x1) * 4
+            let o01 = (y1 * sw + x0) * 4
+            let o11 = (y1 * sw + x1) * 4
+            let w00 = ix * iy
+            let w10 = fx * iy
+            let w01 = ix * fy
+            let w11 = fx * fy
+
+            let r = img.pixels[o00].to_f64() * w00 + img.pixels[o10].to_f64() * w10 + img.pixels[o01].to_f64() * w01 + img.pixels[o11].to_f64() * w11
+            let g = img.pixels[o00 + 1].to_f64() * w00 + img.pixels[o10 + 1].to_f64() * w10 + img.pixels[o01 + 1].to_f64() * w01 + img.pixels[o11 + 1].to_f64() * w11
+            let b = img.pixels[o00 + 2].to_f64() * w00 + img.pixels[o10 + 2].to_f64() * w10 + img.pixels[o01 + 2].to_f64() * w01 + img.pixels[o11 + 2].to_f64() * w11
+            out.push(std.f64.clamp(std.f64.round(r), 0.0, 255.0).to_u8())
+            out.push(std.f64.clamp(std.f64.round(g), 0.0, 255.0).to_u8())
+            out.push(std.f64.clamp(std.f64.round(b), 0.0, 255.0).to_u8())
+            out.push(255)
+        }
+    }
+    .Some(RectifiedCard { image: RgbaImage { width: tw, height: th, pixels: move out }, inset_outline: inset })
+}
+
+pub fn upright_card_image(img: RgbaImage, barcode_mid_y_from_top: f64) -> RgbaImage {
+    if barcode_mid_y_from_top < img.height.to_f64() * 0.45 {
+        return img.rotated_180()
+    }
+    img.clone()
+}

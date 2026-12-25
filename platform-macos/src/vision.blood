@@ -1,0 +1,257 @@
+namespace loyaltybase_platform_macos;
+
+pub enum PlatformError {
+    DecodeFailed
+    EncodeFailed
+    VisionFailed
+    RenderFailed
+    PrintFailed { message: str }
+    CameraFailed { message: str }
+}
+
+pub fn decode_image_rgba_imageio(bytes: [u8]) -> loyaltybase_core.RgbaImage needs { LbPlatformFfi } fails { PlatformError } {
+    let meta: Vec<u64> = [0, 0, 0, 0]
+    let rc = LbPlatformFfi.imageio_decode_rgba(bytes, mut meta)
+    if rc != 0 || meta[0] == 0 {
+        fail .DecodeFailed
+    }
+    let pixels = take_c_bytes(meta[0], meta[1])
+    let w = meta[2]
+    let h = meta[3]
+    if w == 0 || h == 0 || pixels.len() < w * h * 4 {
+        fail .DecodeFailed
+    }
+    loyaltybase_core.RgbaImage { width: w, height: h, pixels: move pixels }
+}
+
+pub fn encode_png_imageio(img: loyaltybase_core.RgbaImage) -> Vec<u8> needs { LbPlatformFfi } fails { PlatformError } {
+    let meta: Vec<u64> = [0, 0]
+    let rc = LbPlatformFfi.imageio_encode_png(img.pixels, img.width.to_i32(), img.height.to_i32(), mut meta)
+    if rc != 0 || meta[0] == 0 {
+        fail .EncodeFailed
+    }
+    take_c_bytes(meta[0], meta[1])
+}
+
+/// Decodes an image via pure-Blood `pkg/image` first (PNG/JPEG/WebP), falling back to macOS ImageIO (HEIC/TIFF/PDF/etc.).
+pub fn decode_any_image_rgba(bytes: [u8]) -> loyaltybase_core.RgbaImage needs { LbPlatformFfi } fails { PlatformError } {
+    if loyaltybase_core.decode_image_native(bytes) is .Some(img) {
+        return img
+    }
+    decode_image_rgba_imageio(bytes)?
+}
+
+pub fn prepare_any_image(bytes: [u8]) -> loyaltybase_core.PreparedImage needs { LbPlatformFfi } fails { PlatformError } {
+    if loyaltybase_core.prepare_image_native(bytes) is .Some(p) {
+        return p
+    }
+    let decoded = decode_image_rgba_imageio(bytes)?
+    if loyaltybase_core.detect_kept_image_extension(bytes) is .Some(ext) {
+        let copy = Vec.with_capacity<u8>(bytes.len)
+        for b in bytes { copy.push(b) }
+        return loyaltybase_core.PreparedImage { data: move copy, file_extension: move ext }
+    }
+    let png = encode_png_imageio(decoded)?
+    loyaltybase_core.PreparedImage { data: move png, file_extension: "png" }
+}
+
+pub fn vision_locate_barcodes(img: loyaltybase_core.RgbaImage) -> Vec<loyaltybase_core.LocatedBarcode> needs { LbPlatformFfi } {
+    let meta: Vec<u64> = [0, 0]
+    let rc = LbPlatformFfi.vision_locate_barcodes(img.pixels, img.width.to_i32(), img.height.to_i32(), mut meta)
+    if rc != 0 || meta[0] == 0 {
+        return []
+    }
+    let json = take_c_str(meta[0], meta[1])
+    parse_located_barcodes_json(json)
+}
+
+pub fn vision_detect_outlines(img: loyaltybase_core.RgbaImage) -> Vec<loyaltybase_core.CardOutline> needs { LbPlatformFfi } {
+    let meta: Vec<u64> = [0, 0]
+    let rc = LbPlatformFfi.vision_detect_outlines(img.pixels, img.width.to_i32(), img.height.to_i32(), mut meta)
+    if rc != 0 || meta[0] == 0 {
+        return []
+    }
+    let json = take_c_str(meta[0], meta[1])
+    parse_outlines_json(json)
+}
+
+pub fn vision_recognize_text(img: loyaltybase_core.RgbaImage) -> Vec<str> needs { LbPlatformFfi } {
+    let meta: Vec<u64> = [0, 0]
+    let rc = LbPlatformFfi.vision_recognize_text(img.pixels, img.width.to_i32(), img.height.to_i32(), mut meta)
+    if rc != 0 || meta[0] == 0 {
+        return []
+    }
+    let json = take_c_str(meta[0], meta[1])
+    parse_string_array_json(json)
+}
+
+pub struct PhotoCardCapture {
+    pub artwork: loyaltybase_core.RgbaImage
+    pub rectified_card: loyaltybase_core.RgbaImage
+    pub barcodes: Vec<str>
+    pub outline: loyaltybase_core.CardOutline
+    pub detected_template: loyaltybase_core.CardTemplate
+}
+
+/// Attempts to locate and perspective-rectify a physical card inside an imported/pasted/dropped photo.
+pub fn extract_card_from_photo(img: loyaltybase_core.RgbaImage) -> Option<PhotoCardCapture> needs { LbPlatformFfi } {
+    if img.width < 120 || img.height < 80 {
+        return .None
+    }
+    let img_size = loyaltybase_core.Size2 { width: img.width.to_f64(), height: img.height.to_f64() }
+    let full_rect = loyaltybase_core.Rect2 { x: 0.0, y: 0.0, width: img_size.width, height: img_size.height }
+    let barcodes = vision_locate_barcodes(img)
+    let candidates = vision_detect_outlines(img)
+    let frame_area = img_size.width * img_size.height
+
+    let bounded: Vec<loyaltybase_core.CardOutline> = []
+    for c in candidates {
+        let area = loyaltybase_core.outline_area(c)
+        if area >= frame_area * 0.16 && area <= frame_area * 0.92 {
+            bounded.push(c)
+        }
+    }
+    if bounded.is_empty() {
+        return .None
+    }
+
+    let b_rects: Vec<loyaltybase_core.Rect2> = []
+    let b_quads: Vec<loyaltybase_core.CardOutline> = []
+    for b in barcodes {
+        b_rects.push(b.bounds)
+        b_quads.push(b.corners)
+    }
+
+    let selected = loyaltybase_core.select_card_outline(bounded, img_size, b_rects, full_rect, b_quads, !barcodes.is_empty(), 0.16, 28.0)
+    let outline = match selected {
+        .Some(o) => o
+        .None => match loyaltybase_core.select_card_outline(bounded, img_size, [], full_rect, [], false, 0.18, 28.0) {
+            .Some(o2) => o2
+            .None => return .None
+        }
+    }
+
+    let .Some(rectified) = loyaltybase_core.rectified_card_image(img, outline, 0.015, 1400) else { return .None }
+    let rectified_barcodes = vision_locate_barcodes(rectified.image)
+
+    let inside_payloads: Vec<str> = []
+    let detected_tpl = loyaltybase_core.CardTemplate.Barcode
+    let found_first = false
+    for b in barcodes {
+        let center = loyaltybase_core.Point2 { x: b.bounds.mid_x(), y: b.bounds.mid_y() }
+        if loyaltybase_core.outline_contains_point(outline, center) {
+            inside_payloads.push(b.payload.clone())
+            if !found_first {
+                detected_tpl = b.template
+                found_first = true
+            }
+        }
+    }
+    let rect_b_rects: Vec<loyaltybase_core.Rect2> = []
+    for rb in rectified_barcodes {
+        rect_b_rects.push(rb.bounds)
+        if !inside_payloads.contains(rb.payload) {
+            inside_payloads.push(rb.payload.clone())
+        }
+        if !found_first {
+            detected_tpl = rb.template
+            found_first = true
+        }
+    }
+
+    let upright = if !rect_b_rects.is_empty() {
+        loyaltybase_core.upright_card_image(rectified.image, rect_b_rects[0].mid_y())
+    } else {
+        rectified.image.clone()
+    }
+    let upright_barcodes = vision_locate_barcodes(upright)
+    let ub_rects: Vec<loyaltybase_core.Rect2> = []
+    for ub in upright_barcodes {
+        ub_rects.push(ub.bounds)
+    }
+    let artwork = loyaltybase_core.sanitize_rectified_card(upright, ub_rects, [], 1400)
+    .Some(PhotoCardCapture {
+        artwork: move artwork
+        rectified_card: move upright
+        barcodes: move inside_payloads
+        outline
+        detected_template: detected_tpl
+    })
+}
+
+// --- JSON parsers for C bridge outputs ---
+
+priv fn json_f64(c: std.json.Cursor, key: str) -> f64 {
+    try { c.field(key)?.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+}
+
+priv fn json_str(c: std.json.Cursor, key: str) -> str {
+    let opt: Option<str> = try { .Some(c.field(key)?.as_str()?) } catch { std.json.Bad { .. } => .None }
+    opt ?? ""
+}
+
+priv fn parse_located_barcodes_json(json: str) -> Vec<loyaltybase_core.LocatedBarcode> {
+    let out: Vec<loyaltybase_core.LocatedBarcode> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    let _: Result<(), std.json.Bad> = try {
+        while cur.next_elem()? is .Some(item) {
+            let payload = json_str(item, "payload").trim()
+            let tpl = loyaltybase_core.CardTemplate.from_raw(json_str(item, "template")) ?? .Barcode
+            if !loyaltybase_core.is_valid_card_number(payload, tpl) { continue }
+            let bounds = loyaltybase_core.Rect2 {
+                x: json_f64(item, "x")
+                y: json_f64(item, "y")
+                width: json_f64(item, "w")
+                height: json_f64(item, "h")
+            }
+            let corners = loyaltybase_core.CardOutline {
+                top_left: loyaltybase_core.Point2 { x: json_f64(item, "tlx"), y: json_f64(item, "tly") }
+                top_right: loyaltybase_core.Point2 { x: json_f64(item, "trx"), y: json_f64(item, "try") }
+                bottom_right: loyaltybase_core.Point2 { x: json_f64(item, "brx"), y: json_f64(item, "bry") }
+                bottom_left: loyaltybase_core.Point2 { x: json_f64(item, "blx"), y: json_f64(item, "bly") }
+            }
+            out.push(loyaltybase_core.LocatedBarcode { payload: move payload, bounds, corners, template: tpl })
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(move e)
+    }
+    out
+}
+
+priv fn parse_outlines_json(json: str) -> Vec<loyaltybase_core.CardOutline> {
+    let out: Vec<loyaltybase_core.CardOutline> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    let _: Result<(), std.json.Bad> = try {
+        while cur.next_elem()? is .Some(item) {
+            let o = loyaltybase_core.CardOutline {
+                top_left: loyaltybase_core.Point2 { x: json_f64(item, "tlx"), y: json_f64(item, "tly") }
+                top_right: loyaltybase_core.Point2 { x: json_f64(item, "trx"), y: json_f64(item, "try") }
+                bottom_right: loyaltybase_core.Point2 { x: json_f64(item, "brx"), y: json_f64(item, "bry") }
+                bottom_left: loyaltybase_core.Point2 { x: json_f64(item, "blx"), y: json_f64(item, "bly") }
+            }
+            out.push(o.canonicalized())
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(move e)
+    }
+    out
+}
+
+priv fn parse_string_array_json(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    let _: Result<(), std.json.Bad> = try {
+        while cur.next_elem()? is .Some(item) {
+            let opt: Option<str> = try { .Some(item.as_str()?) } catch { std.json.Bad { .. } => .None }
+            if opt is .Some(s) {
+                if !s.is_empty() { out.push(move s) }
+            }
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(move e)
+    }
+    out
+}

@@ -1,0 +1,118 @@
+namespace loyaltybase_core
+
+test "print layout standard id1 grids on a4 and letter" {
+    let id1 = PrintTemplate.standard_id1()
+    let a4p = PageMm { width: 210.0, height: 297.0 }
+    let a4l = PageMm { width: 297.0, height: 210.0 }
+    let letter = PageMm { width: 215.9, height: 279.4 }
+
+    // 1 card centered on A4 portrait
+    match layout_cards(1, a4p, id1, false) {
+        .Pages(pages) => {
+            assert pages.len() == 1
+            assert pages[0].cards.len() == 1
+            let r = pages[0].cards[0].rect
+            assert std.f64.abs((r.x + r.width / 2.0) - 105.0) < 0.001
+            assert std.f64.abs((r.y + r.height / 2.0) - 148.5) < 0.001
+            assert pages[0].cards[0].crop_marks.len() == 8
+        }
+        .PaperTooSmall => assert false
+    }
+
+    // 8 cards A4 portrait, 9 cards -> 8 + 1
+    match layout_cards(9, a4p, id1, false) {
+        .Pages(pages) => {
+            assert pages.len() == 2
+            assert pages[0].cards.len() == 8
+            assert pages[1].cards.len() == 1
+        }
+        .PaperTooSmall => assert false
+    }
+
+    // 8 cards US Letter, 9 cards A4 landscape
+    match layout_cards(8, letter, id1, false) {
+        .Pages(pages) => assert pages.len() == 1 && pages[0].cards.len() == 8
+        .PaperTooSmall => assert false
+    }
+    match layout_cards(9, a4l, id1, false) {
+        .Pages(pages) => assert pages.len() == 1 && pages[0].cards.len() == 9
+        .PaperTooSmall => assert false
+    }
+
+    // Too narrow sheet refuses
+    assert layout_cards(1, PageMm { width: 80.0, height: 297.0 }, id1, false) is .PaperTooSmall
+}
+
+test "pocket page folded booklet imposition on a4 portrait" {
+    let pocket = PrintTemplate.pocket_page()
+    let a4p = PageMm { width: 210.0, height: 297.0 }
+    assert pocket.supports_booklet()
+
+    let .Some(sum) = layout_summary(15, a4p, pocket, true) else { assert false; return }
+    assert sum.is_booklet
+    assert sum.cards_per_sheet == 12
+    assert sum.sheet_count == 2
+
+    match layout_cards(15, a4p, pocket, true) {
+        .Pages(sheets) => {
+            assert sheets.len() == 2
+            assert !sheets[0].fold_marks.is_empty()
+            assert !sheets[0].trim_marks.is_empty()
+            // Top quadrants rotated 180 deg, bottom quadrants 0 deg
+            let has_rot180 = false
+            let has_rot0 = false
+            for c in sheets[0].cards {
+                if c.rotation is .Degrees180 { has_rot180 = true }
+                if c.rotation is .Degrees0 { has_rot0 = true }
+            }
+            assert has_rot180 && has_rot0
+        }
+        .PaperTooSmall => assert false
+    }
+}
+
+test "print eligibility and delete confirmation" {
+    let ok_card = PrintCandidate {
+        program_name: "Shop"
+        member_name: "Alex"
+        image_available: true
+        display_number: "2621 1000 0000 4"
+        template: .Barcode
+    }
+    let bad_img = PrintCandidate { image_available: false, ..ok_card.clone() }
+    let too_long = PrintCandidate { display_number: "ABCDEFGHIJKLMNOPQRSTUVWXYZ!", ..ok_card.clone() }
+
+    assert is_print_eligible([ok_card.clone()], PrintTemplate.standard_id1())
+    assert !is_print_eligible([ok_card.clone(), bad_img], PrintTemplate.standard_id1())
+    assert !is_print_eligible([too_long], PrintTemplate.standard_id1())
+    assert delete_confirmation(["Albert Heijn"]) == "Delete Albert Heijn?"
+    assert delete_confirmation(["A", "B", "C"]) == "Delete 3 cards?"
+}
+
+test "ppd printer preset resolution for canon ij and standard cups" {
+    let canon_ppd = """
+    *OpenUI *CNIJMediaType/Media Type: PickOne
+    *CNIJMediaType 0/Plain Paper: ""
+    *CloseUI: *CNIJMediaType
+    *OpenUI *CNIJMediaSupply/Paper Source: PickOne
+    *CNIJMediaSupply 7/Top Feed: ""
+    *CloseUI: *CNIJMediaSupply
+    *OpenUI *CNIJPrintMode2/Print Quality: PickOne
+    *CNIJPrintMode2 2/High: ""
+    *CloseUI: *CNIJPrintMode2
+    *OpenUI *CNIJIntent2/Rendering Intent: PickOne
+    *CNIJIntent2 1001/No Color Correction: ""
+    *CloseUI: *CNIJIntent2
+    """
+    let entries = resolve_card_printer_settings(.Some(canon_ppd))
+    assert entries.contains(PrintSettingEntry { key: "CNIJMediaType", value: "0" })
+    assert entries.contains(PrintSettingEntry { key: "CNIJClearInkMode", value: "0" })
+    assert entries.contains(PrintSettingEntry { key: "CNIJMediaSupply", value: "7" })
+    assert entries.contains(PrintSettingEntry { key: "AP_ColorMatchingMode", value: "AP_VendorColorMatching" })
+    assert entries.contains(PrintSettingEntry { key: "CNIJIntent2", value: "1001" })
+
+    let fallback = resolve_card_printer_settings(.None, .Some("Canon PRO-300"), .Some("Canon IJ"))
+    assert fallback.len() == 13
+    let airprint = resolve_card_printer_settings(.None, .Some("Canon AirPrint"), .Some("AirPrint"))
+    assert airprint.is_empty()
+}

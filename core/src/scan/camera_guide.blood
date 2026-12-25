@@ -1,0 +1,147 @@
+namespace loyaltybase_core
+
+pub const DEFAULT_CARD_ASPECT: f64 = 75.00 / 47.30
+
+pub fn card_guide_rect(view_size: Size2, length_fraction: f64 = 0.72) -> Rect2 {
+    if view_size.width <= 1.0 || view_size.height <= 1.0 || length_fraction <= 0.0 {
+        return Rect2.zero()
+    }
+    let aspect = DEFAULT_CARD_ASPECT
+    let max_w = view_size.width * length_fraction
+    let max_h = view_size.height * length_fraction
+    let w = max_w
+    let h = w / aspect
+    if h > max_h {
+        h = max_h
+        w = h * aspect
+    }
+    Rect2 { x: (view_size.width - w) / 2.0, y: (view_size.height - h) / 2.0, width: w, height: h }
+}
+
+pub fn fitted_video_rect(video_pixel_size: Size2, view_size: Size2) -> Rect2 {
+    if video_pixel_size.width <= 0.0 || video_pixel_size.height <= 0.0 || view_size.width <= 0.0 || view_size.height <= 0.0 {
+        return Rect2.zero()
+    }
+    let video_aspect = video_pixel_size.width / video_pixel_size.height
+    let view_aspect = view_size.width / view_size.height
+    let (dw, dh) = if video_aspect > view_aspect {
+        (view_size.width, view_size.width / video_aspect)
+    } else {
+        (view_size.height * video_aspect, view_size.height)
+    }
+    Rect2 { x: (view_size.width - dw) / 2.0, y: (view_size.height - dh) / 2.0, width: dw, height: dh }
+}
+
+priv fn centered_zoom_rect(video_pixel_size: Size2, zoom: f64) -> Rect2 {
+    let w = video_pixel_size.width / zoom
+    let h = video_pixel_size.height / zoom
+    Rect2 {
+        x: (video_pixel_size.width - w) / 2.0
+        y: (video_pixel_size.height - h) / 2.0
+        width: w
+        height: h
+    }.integral()
+}
+
+pub fn zoomed_video_rect(video_pixel_size: Size2, view_size: Size2, zoom: f64) -> Option<Rect2> {
+    let factor = std.f64.max(zoom, 1.0)
+    if video_pixel_size.width <= 1.0 || video_pixel_size.height <= 1.0 {
+        return .None
+    }
+    let bounds = Rect2 { x: 0.0, y: 0.0, width: video_pixel_size.width, height: video_pixel_size.height }
+    if view_size.width <= 1.0 || view_size.height <= 1.0 {
+        return .Some(centered_zoom_rect(video_pixel_size, factor))
+    }
+    let fitted = fitted_video_rect(video_pixel_size, view_size)
+    let visible = Rect2 {
+        x: (view_size.width - view_size.width / factor) / 2.0
+        y: (view_size.height - view_size.height / factor) / 2.0
+        width: view_size.width / factor
+        height: view_size.height / factor
+    }
+    if fitted.width <= 1.0 || fitted.height <= 1.0 {
+        return .Some(centered_zoom_rect(video_pixel_size, factor))
+    }
+    let .Some(inter) = visible.intersection(fitted) else {
+        return .Some(centered_zoom_rect(video_pixel_size, factor))
+    }
+    if inter.width <= 1.0 || inter.height <= 1.0 {
+        return .Some(centered_zoom_rect(video_pixel_size, factor))
+    }
+    let sx = video_pixel_size.width / fitted.width
+    let sy = video_pixel_size.height / fitted.height
+    let raw = Rect2 {
+        x: (inter.x - fitted.x) * sx
+        y: (inter.y - fitted.y) * sy
+        width: inter.width * sx
+        height: inter.height * sy
+    }.integral()
+    let .Some(clamped) = raw.intersection(bounds) else { return .None }
+    if clamped.width < 1.0 || clamped.height < 1.0 { return .None }
+    .Some(clamped)
+}
+
+pub fn image_crop_rect(video_pixel_size: Size2, view_size: Size2, guide_rect: Rect2) -> Option<Rect2> {
+    let content = fitted_video_rect(video_pixel_size, view_size)
+    if content.width <= 0.0 || content.height <= 0.0 { return .None }
+    let .Some(inter) = guide_rect.intersection(content) else { return .None }
+    if inter.width <= 1.0 || inter.height <= 1.0 { return .None }
+    let sx = video_pixel_size.width / content.width
+    let sy = video_pixel_size.height / content.height
+    let raw = Rect2 {
+        x: (inter.x - content.x) * sx
+        y: (inter.y - content.y) * sy
+        width: inter.width * sx
+        height: inter.height * sy
+    }.integral()
+    let bounds = Rect2 { x: 0.0, y: 0.0, width: video_pixel_size.width, height: video_pixel_size.height }
+    let .Some(clamped) = raw.intersection(bounds) else { return .None }
+    if clamped.width < 1.0 || clamped.height < 1.0 { return .None }
+    .Some(clamped)
+}
+
+pub fn full_frame_guide_rect(video_pixel_size: Size2, view_size: Size2, guide_rect: Rect2, zoom: f64) -> Option<Rect2> {
+    let factor = std.f64.max(zoom, 1.0)
+    let fitted = fitted_video_rect(video_pixel_size, view_size)
+    if fitted.width <= 1.0 || fitted.height <= 1.0 || guide_rect.width <= 1.0 || guide_rect.height <= 1.0 {
+        return .None
+    }
+    let cx = view_size.width / 2.0
+    let cy = view_size.height / 2.0
+    let unzoomed = Rect2 {
+        x: cx + (guide_rect.x - cx) / factor
+        y: cy + (guide_rect.y - cy) / factor
+        width: guide_rect.width / factor
+        height: guide_rect.height / factor
+    }
+    let .Some(inter) = unzoomed.intersection(fitted) else { return .None }
+    if inter.width <= 1.0 || inter.height <= 1.0 { return .None }
+    let sx = video_pixel_size.width / fitted.width
+    let sy = video_pixel_size.height / fitted.height
+    let raw = Rect2 {
+        x: (inter.x - fitted.x) * sx
+        y: (inter.y - fitted.y) * sy
+        width: inter.width * sx
+        height: inter.height * sy
+    }.integral()
+    let bounds = Rect2 { x: 0.0, y: 0.0, width: video_pixel_size.width, height: video_pixel_size.height }
+    let .Some(clamped) = raw.intersection(bounds) else { return .None }
+    if clamped.width < 1.0 || clamped.height < 1.0 { return .None }
+    .Some(clamped)
+}
+
+pub fn view_point_from_video_pixel(pt: Point2, video_pixel_size: Size2, view_size: Size2, zoom: f64, mirrored: bool = false) -> Point2 {
+    let factor = std.f64.max(zoom, 1.0)
+    let fitted = fitted_video_rect(video_pixel_size, view_size)
+    if fitted.width <= 0.0 || fitted.height <= 0.0 || video_pixel_size.width <= 0.0 || video_pixel_size.height <= 0.0 {
+        return Point2 { x: 0.0, y: 0.0 }
+    }
+    let lx = fitted.x + pt.x * fitted.width / video_pixel_size.width
+    let ly = fitted.y + pt.y * fitted.height / video_pixel_size.height
+    let cx = view_size.width / 2.0
+    let cy = view_size.height / 2.0
+    let rx = cx + (lx - cx) * factor
+    let vy = cy + (ly - cy) * factor
+    let vx = if mirrored { view_size.width - rx } else { rx }
+    Point2 { x: vx, y: vy }
+}

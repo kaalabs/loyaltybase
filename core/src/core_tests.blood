@@ -1,0 +1,109 @@
+namespace loyaltybase_core
+
+test "points and millimetres conversion" {
+    assert std.f64.abs(points_from_mm(85.60) - 85.60 * 72.0 / 25.4) < 0.001
+    assert std.f64.abs(points_from_mm(53.98) - 53.98 * 72.0 / 25.4) < 0.001
+    assert std.f64.abs(mm_from_points(points_from_mm(75.0)) - 75.0) < 1e-9
+}
+
+test "validation rules and error precedence" {
+    let base = CardDraft {
+        program_name: "Albert Heijn"
+        member_name: "Alex Lind"
+        card_number: "2621 1000 0000 4"
+        expiry_month: .Some(8)
+        expiry_year: .Some(2028)
+        note: "Family card"
+        template: .Barcode
+    }
+    assert validate_draft(base, true).is_valid()
+    assert validate_draft(base, false).message == .Some(COPY_CHOOSE_IMAGE)
+
+    // Program name empty / >80
+    let p_empty = CardDraft { program_name: "   ", ..base.clone() }
+    assert validate_draft(p_empty, true).message == .Some(COPY_PROGRAM_NAME)
+    let p80 = ""
+    for _i in 0..80 { p80.push("a") }
+    assert validate_draft(CardDraft { program_name: p80.clone(), ..base.clone() }, true).is_valid()
+    p80.push("a")
+    assert validate_draft(CardDraft { program_name: move p80, ..base.clone() }, true).message == .Some(COPY_PROGRAM_NAME)
+
+    // Card number 48 vs 49, non-ASCII, QR 512
+    let n48 = ""
+    for _i in 0..48 { n48.push("1") }
+    assert validate_draft(CardDraft { card_number: n48.clone(), ..base.clone() }, true).is_valid()
+    n48.push("1")
+    assert validate_draft(CardDraft { card_number: n48.clone(), ..base.clone() }, true).message == .Some(COPY_CARD_NUMBER)
+    assert validate_draft(CardDraft { card_number: move n48, template: .QrCode, ..base.clone() }, true).is_valid()
+    assert !is_valid_card_number("abc\n", .Barcode)
+    assert is_valid_card_number("https://example.com/card?id=42", .QrCode)
+
+    // Expiry partial & bounds
+    assert validate_draft(CardDraft { expiry_month: .Some(8), expiry_year: .None, ..base.clone() }, true).message == .Some(COPY_EXPIRY)
+    assert validate_draft(CardDraft { expiry_month: .None, expiry_year: .Some(2028), ..base.clone() }, true).message == .Some(COPY_EXPIRY)
+    assert validate_draft(CardDraft { expiry_month: .Some(0), expiry_year: .Some(2028), ..base.clone() }, true).message == .Some(COPY_EXPIRY)
+    assert validate_draft(CardDraft { expiry_month: .Some(13), expiry_year: .Some(2028), ..base.clone() }, true).message == .Some(COPY_EXPIRY)
+    assert expiry_display(8, 2028) == "08/2028"
+    assert parsed_expiry("", "") == .Absent
+    assert parsed_expiry("08", "2028") == .Date { month: 8, year: 2028 }
+    assert parsed_expiry("13", "2028") is .Invalid { .. }
+}
+
+test "fitted member name truncates cleanly without trailing whitespace" {
+    let fitted = fitted_member_name("Alex   Van Der Berg", { s => char_count(s).to_f64() * 10.0 }, 80.0)
+    assert fitted == "Alex…"
+    let fits = fitted_member_name("Alex", { s => char_count(s).to_f64() * 10.0 }, 80.0)
+    assert fits == "Alex"
+}
+
+test "token store memory layer and settings editor" {
+    provide { TokenStore.Memory } {
+        let ed = SettingsEditor {}
+        ed.token = "  secret-key  "
+        ed.save("gemini-api-key")
+        assert ed.message is .None
+        assert ed.token == "secret-key"
+
+        let ed2 = SettingsEditor {}
+        ed2.load("gemini-api-key")
+        assert ed2.token == "secret-key"
+
+        MemoryTokenCtrl.set_fail(true)
+        ed2.token = "new-key"
+        ed2.save("gemini-api-key")
+        assert ed2.message == .Some(COPY_KEYCHAIN_FAILED)
+        MemoryTokenCtrl.set_fail(false)
+        ed2.load("gemini-api-key")
+        assert ed2.token == "secret-key"
+    }
+}
+
+test "sync protocol sha256, json wire encoding, and pairing uri round-trip" {
+    assert sha256_hex_str("hello") == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    let uri = PairingUri.new(
+        "https://loyaltybase.tail1234.ts.net/",
+        "abcDEF_123-456",
+        "11111111-2222-4333-8444-555555555555",
+        .Some("https://headscale.example.com")
+    )?
+    let raw = uri.raw_string()
+    assert raw.starts_with("loyaltybase://pair?v=1&url=")
+    let parsed = PairingUri.parse(raw)?
+    assert parsed == uri
+    assert parsed.server_url == "https://loyaltybase.tail1234.ts.net"
+
+    let claim = decode_pair_claim_request(std.bytes.of_str(r#"{"code":"xyz","deviceName":"Remco's iPhone","platform":"ios"}"#))?
+    assert claim.code == "xyz"
+    assert claim.device_name == "Remco's iPhone"
+    assert claim.platform == "ios"
+
+    let info_json = encode_server_info_json(ServerInfoDto {
+        server_id: "11111111-2222-4333-8444-555555555555"
+        server_version: "2.3.0"
+        latest_revision: 7
+        capabilities: sync_default_capabilities()
+    })
+    assert info_json.contains("\"serverID\":\"11111111-2222-4333-8444-555555555555\"")
+    assert info_json.contains("\"latestRevision\":7")
+    assert info_json.contains("\"protocolVersion\":1")
+}

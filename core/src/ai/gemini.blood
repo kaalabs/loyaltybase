@@ -1,0 +1,1117 @@
+namespace loyaltybase_core
+
+@derive(Eq)
+pub struct GeminiModel {
+    pub id: str
+    pub name: str
+    pub subtitle: str
+}
+
+pub fn GeminiModel.display_label(m: GeminiModel) -> str {
+    if m.subtitle.is_empty() { m.name.clone() } else { "${m.name} — ${m.subtitle}" }
+}
+
+@derive(Eq)
+pub struct GeminiApiKeyResolution {
+    pub key: str
+    pub source: str
+}
+
+pub fn resolve_gemini_api_key(keychain_token: Option<str>, env_ai_key: Option<str>, env_key: Option<str>) -> Option<GeminiApiKeyResolution> {
+    if keychain_token is .Some(t) {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() {
+            return .Some(GeminiApiKeyResolution { key: move trimmed, source: "Keychain" })
+        }
+    }
+    if env_ai_key is .Some(t) {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() {
+            return .Some(GeminiApiKeyResolution { key: move trimmed, source: "GEMINI_AI_API_KEY" })
+        }
+    }
+    if env_key is .Some(t) {
+        let trimmed = t.trim()
+        if !trimmed.is_empty() {
+            return .Some(GeminiApiKeyResolution { key: move trimmed, source: "GEMINI_API_KEY" })
+        }
+    }
+    .None
+}
+
+pub const GEMINI_INTERACTIONS_URL: str = "https://generativelanguage.googleapis.com/v1beta/interactions"
+pub const GEMINI_DECISIONS_URL: str = "https://generativelanguage.googleapis.com/v1beta/decisions"
+pub const GEMINI_INTERACTIONS_API_REVISION: str = "2026-05-20"
+pub const GEMINI_DEFAULT_VISION_MODEL_ID: str = "gemini-4-hydrogen"
+pub const GEMINI_DEFAULT_IMAGE_MODEL_ID: str = "gemini-nano-banana-3"
+pub const GEMINI_DECISION_MODEL_ID: str = "gemini-decision-2"
+
+pub fn gemini_vision_models() -> Vec<GeminiModel> {
+    [
+        GeminiModel { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", subtitle: "Fast, balanced" },
+        GeminiModel { id: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash-Lite", subtitle: "Fastest, lowest cost" },
+        GeminiModel { id: "gemini-4-neon", name: "Gemini 4 Neon", subtitle: "Frontier intelligence" },
+        GeminiModel { id: "gemini-4-carbon", name: "Gemini 4 Carbon", subtitle: "Strongest reasoning" },
+    ]
+}
+
+pub fn gemini_image_models() -> Vec<GeminiModel> {
+    [
+        GeminiModel { id: "gemini-nano-banana-3", name: "Nano Banana 3", subtitle: "Default, precision editing" },
+        GeminiModel { id: "gemini-nano-banana-2.1", name: "Nano Banana 2.1", subtitle: "High efficiency, web & image search" },
+        GeminiModel { id: "gemini-3-pro-image", name: "Nano Banana Pro", subtitle: "High quality" },
+        GeminiModel { id: "gemini-3.1-flash-lite-image", name: "Nano Banana 2 Lite", subtitle: "Ultra-fast" },
+    ]
+}
+
+pub fn gemini_resolve_vision_model(id: str) -> GeminiModel {
+    let trimmed = id.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    let eff: str = if trimmed.is_empty() {
+        GEMINI_DEFAULT_VISION_MODEL_ID
+    } else if lower == "gemini-4-argon" {
+        "gemini-4-carbon"
+    } else if lower == "gemini-3.7-flash" || lower == "gemini-3.5-flash" || lower == "gemini-2.5-flash" || lower == "gemini-2.0-flash" || lower == "gemini-1.5-pro" || lower == "gemini-1.5-flash" {
+        "gemini-4-hydrogen"
+    } else if lower == "gemini-3-pro-preview" || lower == "gemini-2.5-pro" {
+        "gemini-4-neon"
+    } else if lower == "gemini-2.5-flash-lite" || lower == "gemini-2.0-flash-lite" {
+        "gemini-3.5-flash-lite"
+    } else if lower.starts_with("gemini-2.5-") || lower.starts_with("gemini-2.0-") || lower.starts_with("gemini-1.5-") {
+        GEMINI_DEFAULT_VISION_MODEL_ID
+    } else {
+        trimmed.clone()
+    }
+    for m in gemini_vision_models() {
+        if m.id == eff {
+            return m.clone()
+        }
+    }
+    GeminiModel { id: eff.clone(), name: move eff, subtitle: "" }
+}
+
+pub fn gemini_resolve_image_model(id: str) -> GeminiModel {
+    let trimmed = id.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    let is_legacy = lower == "gemini-3.1-flash-image"
+        || lower == "gemini-3.1-flash-image-preview"
+        || lower == "gemini-2.5-flash-image"
+        || lower == "gemini-2.5-flash-image-preview"
+        || lower.starts_with("imagen-")
+    let eff: str = if trimmed.is_empty() || is_legacy {
+        GEMINI_DEFAULT_IMAGE_MODEL_ID
+    } else {
+        trimmed.clone()
+    }
+    for m in gemini_image_models() {
+        if m.id == eff {
+            return m.clone()
+        }
+    }
+    GeminiModel { id: eff.clone(), name: move eff, subtitle: "" }
+}
+
+@derive(Eq)
+pub struct GeminiHttpRequest {
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub timeout_ms: u64
+}
+
+@derive(Eq)
+pub struct GeminiGroundingSource {
+    pub title: str
+    pub url: str
+}
+
+@derive(Eq)
+pub struct GeminiGroundingMetadata {
+    pub search_queries: Vec<str> = []
+    pub search_suggestions_html: Option<str> = .None
+    pub citations: Vec<GeminiGroundingSource> = []
+}
+
+pub fn GeminiGroundingMetadata.is_empty(g: GeminiGroundingMetadata) -> bool {
+    let html_empty = match g.search_suggestions_html {
+        .Some(s) => s.is_empty()
+        .None => true
+    }
+    g.search_queries.is_empty() && html_empty && g.citations.is_empty()
+}
+
+@derive(Eq)
+pub struct GeminiArtworkReference {
+    pub title: str
+    pub jpeg_base64: str
+}
+
+pub fn make_gemini_artwork_reference(title: str, img: RgbaImage) -> Option<GeminiArtworkReference> {
+    let .Some(jpeg) = make_vision_thumbnail_jpeg(img, 768, 0.82) else { return .None }
+    let b64 = std.enc.base64_str(jpeg, .Standard)
+    .Some(GeminiArtworkReference { title: title.clone(), jpeg_base64: move b64 })
+}
+
+@derive(Eq)
+pub struct GeminiBrandStyleBrief {
+    pub found_on_web: bool = true
+    pub colors: Vec<str> = []
+    pub typography: str = ""
+    pub logo_description: str = ""
+    pub design_cues: str = ""
+    pub grounding: GeminiGroundingMetadata = GeminiGroundingMetadata {}
+}
+
+pub fn GeminiBrandStyleBrief.is_empty(b: GeminiBrandStyleBrief) -> bool {
+    b.colors.is_empty()
+        && b.typography.trim().is_empty()
+        && b.logo_description.trim().is_empty()
+        && b.design_cues.trim().is_empty()
+}
+
+pub fn GeminiBrandStyleBrief.prompt_summary(b: GeminiBrandStyleBrief) -> str {
+    let lines: Vec<str> = []
+    if !b.colors.is_empty() {
+        let joined = std.text.join(b.colors.clone(), ", ")
+        lines.push("- Signature brand colors: $joined")
+    }
+    let typo = b.typography.trim()
+    if !typo.is_empty() { lines.push("- Typography & wordmark style: $typo") }
+    let logo = b.logo_description.trim()
+    if !logo.is_empty() { lines.push("- Recognizable logo / emblem: $logo") }
+    let cues = b.design_cues.trim()
+    if !cues.is_empty() { lines.push("- Familiar card & brand design cues: $cues") }
+    std.text.join(lines, "\n")
+}
+
+@derive(Eq)
+pub struct GeminiGeneratedImage {
+    pub data: Vec<u8>
+    pub mime_type: str
+    pub grounding: GeminiGroundingMetadata = GeminiGroundingMetadata {}
+}
+
+@derive(Eq)
+pub enum GeminiError {
+    Unauthorized
+    Forbidden
+    RateLimited
+    HttpError { pub status: u16, pub detail: Option<str> }
+    NetworkError { pub detail: str }
+    InvalidResponse
+    NoImageReturned
+}
+
+pub fn GeminiError.user_summary(e: GeminiError) -> Option<str> {
+    match e {
+        .Unauthorized | .Forbidden => .Some(COPY_GEMINI_UNAUTHORIZED)
+        .RateLimited => .Some(COPY_GEMINI_RATE_LIMITED)
+        .HttpError { status, detail } => {
+            if detail is .Some(d) && !d.is_empty() {
+                .Some("Gemini request failed (HTTP $status: $d).")
+            } else {
+                .Some("Gemini request failed (HTTP $status).")
+            }
+        }
+        .NetworkError { detail } => {
+            if detail.is_empty() { .None } else { .Some("Gemini request failed ($detail).") }
+        }
+        .InvalidResponse => .None
+        .NoImageReturned => .Some(COPY_GEMINI_NO_IMAGE_RETURNED)
+    }
+}
+
+@derive(Eq)
+pub struct GeminiWebImageSearchOutput {
+    pub image_candidates: Vec<ImageSearchResult> = []
+    pub source_pages: Vec<GeminiGroundingSource> = []
+    pub grounding: GeminiGroundingMetadata = GeminiGroundingMetadata {}
+}
+
+pub fn gemini_image_model_supports_google_search(model_id: str) -> bool {
+    gemini_image_grounding_tools_json(model_id) is .Some(_)
+}
+
+priv fn gemini_image_grounding_tools_json(model_id: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(model_id.trim())
+    let eff = if lower.is_empty() { GEMINI_DEFAULT_IMAGE_MODEL_ID } else { lower }
+    if eff.contains("nano-banana-3")
+        || eff.contains("nano-banana-2.1")
+        || (eff.contains("3.1-flash-image") && !eff.contains("lite"))
+    {
+        return .Some(r#"[{"type":"google_search","search_types":["web_search","image_search"]}]"#)
+    }
+    if eff.contains("3-pro-image") {
+        return .Some(r#"[{"type":"google_search"}]"#)
+    }
+    .None
+}
+
+priv fn gemini_image_response_format_json(aspect_ratio: str, image_size: str, model_id: str) -> str {
+    let lower = std.text.ascii_lower_str(model_id.trim())
+    let eff = if lower.is_empty() { GEMINI_DEFAULT_IMAGE_MODEL_ID } else { lower }
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"type\":\"image\",\"aspect_ratio\":")
+    push_jstr(mut out, aspect_ratio)
+    out.push_str(",\"image_size\":")
+    push_jstr(mut out, image_size)
+    if eff.contains("nano-banana-3") {
+        out.push_str(",\"background\":\"opaque\",\"mime_type\":\"image/png\"")
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn push_jstr(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+priv fn gemini_thinking_level(model_id: str, is_visual_rank: bool, candidate_count: u64 = 0) -> Option<str> {
+    let lower = std.text.ascii_lower_str(model_id.trim())
+    let eff = if lower.is_empty() { GEMINI_DEFAULT_VISION_MODEL_ID } else { lower }
+    if eff.contains("flash-lite") || eff.starts_with("gemini-3-flash") || eff.starts_with("gemini-3.6-flash") {
+        return .Some(if is_visual_rank { "low" } else { "minimal" })
+    }
+    if eff.starts_with("gemini-4") || eff.starts_with("gemini-3.8") {
+        if is_visual_rank && candidate_count > 12 {
+            return .Some("medium")
+        }
+        return .Some("low")
+    }
+    .None
+}
+
+priv fn make_gemini_headers(api_key: str) -> Vec<(str, str)> {
+    [
+        ("x-goog-api-key", api_key.trim()),
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json"),
+        ("Api-Revision", GEMINI_INTERACTIONS_API_REVISION),
+    ]
+}
+
+priv fn build_interaction_request(
+    model_id: str,
+    api_key: str,
+    system_instruction: Option<str>,
+    input_json: str,
+    tools_json: Option<str>,
+    response_format_json: str,
+    thinking_level: Option<str>,
+    timeout_ms: u64
+) -> GeminiHttpRequest {
+    let trimmed_model = model_id.trim()
+    let eff = if trimmed_model.is_empty() { GEMINI_DEFAULT_VISION_MODEL_ID } else { move trimmed_model }
+    let body = std.bytes.Bytes.with_capacity(input_json.len() + 512)
+    body.push_str("{\"model\":")
+    push_jstr(mut body, eff)
+    body.push_str(",\"input\":")
+    body.push_str(input_json)
+    body.push_str(",\"store\":false,\"response_format\":")
+    body.push_str(response_format_json)
+    if system_instruction is .Some(si) && !si.is_empty() {
+        body.push_str(",\"system_instruction\":")
+        push_jstr(mut body, si)
+    }
+    if tools_json is .Some(tj) && !tj.is_empty() {
+        body.push_str(",\"tools\":")
+        body.push_str(tj)
+    }
+    if thinking_level is .Some(tl) && !tl.is_empty() {
+        body.push_str(",\"generation_config\":{\"thinking_level\":")
+        push_jstr(mut body, tl)
+        body.push_byte('}')
+    }
+    body.push_byte('}')
+    GeminiHttpRequest {
+        url: GEMINI_INTERACTIONS_URL
+        headers: make_gemini_headers(api_key)
+        body: std.bytes.Bytes.into_vec(move body)
+        timeout_ms
+    }
+}
+
+pub fn make_gemini_web_image_search_request(
+    program_name: str,
+    api_key: str,
+    card_template: CardTemplate = .Barcode,
+    model_id: str = GEMINI_DEFAULT_VISION_MODEL_ID
+) -> GeminiHttpRequest fails { GeminiError } {
+    let trimmed = program_name.trim()
+    if trimmed.is_empty() { fail .InvalidResponse }
+    let in_b = std.bytes.Bytes.new()
+    push_jstr(mut in_b, web_image_search_user_prompt(trimmed))
+    let rf = "{\"type\":\"text\",\"mime_type\":\"application/json\",\"schema\":$WEB_IMAGE_SEARCH_SCHEMA_JSON}"
+    build_interaction_request(
+        model_id,
+        api_key,
+        .Some(web_image_search_system_prompt(card_template)),
+        in_b.to_str() ?? "\"\"",
+        .Some(r#"[{"type":"google_search"}]"#),
+        rf,
+        gemini_thinking_level(model_id, false, 0),
+        35_000
+    )
+}
+
+pub fn make_gemini_visual_rank_request(
+    program_name: str,
+    candidates: [VisionImageInput],
+    api_key: str,
+    card_template: CardTemplate = .Barcode,
+    model_id: str = GEMINI_DEFAULT_VISION_MODEL_ID
+) -> GeminiHttpRequest fails { GeminiError } {
+    if candidates.len == 0 { fail .InvalidResponse }
+    let blocks = std.bytes.Bytes.with_capacity(4096)
+    blocks.push_byte('[')
+    for i in 0..candidates.len {
+        let item = candidates[i]
+        if i > 0 { blocks.push_byte(',') }
+        blocks.push_str("{\"type\":\"text\",\"text\":")
+        push_jstr(mut blocks, visual_rank_candidate_label(item))
+        blocks.push_str("},{\"type\":\"image\",\"data\":")
+        push_jstr(mut blocks, item.jpeg_base64)
+        blocks.push_str(",\"mime_type\":\"image/jpeg\",\"resolution\":\"low\"}")
+    }
+    blocks.push_str(",{\"type\":\"text\",\"text\":")
+    push_jstr(mut blocks, visual_rank_closing_prompt(program_name, candidates.len))
+    blocks.push_str("}]")
+
+    let rf = "{\"type\":\"text\",\"mime_type\":\"application/json\",\"schema\":$VISUAL_RANK_SCHEMA_JSON}"
+    build_interaction_request(
+        model_id,
+        api_key,
+        .Some(visual_rank_system_prompt(card_template)),
+        blocks.to_str() ?? "[]",
+        .None,
+        rf,
+        gemini_thinking_level(model_id, true, candidates.len),
+        60_000
+    )
+}
+
+pub fn make_gemini_decision_visual_rank_request(
+    program_name: str,
+    candidates: [VisionImageInput],
+    api_key: str,
+    card_template: CardTemplate = .Barcode,
+    model_id: str = GEMINI_DECISION_MODEL_ID
+) -> GeminiHttpRequest fails { GeminiError } {
+    if candidates.len == 0 { fail .InvalidResponse }
+    let trimmed = program_name.trim()
+    let tm = model_id.trim()
+    let eff = if tm.is_empty() { GEMINI_DECISION_MODEL_ID } else { move tm }
+    let cap = if candidates.len < 333 { candidates.len } else { 333 }
+
+    let (intro, clean_c, fit_c, clean_suf, fit_suf) = match card_template {
+        .Barcode => (
+            "Rendered ID-1 loyalty card previews for program \"$trimmed\". Each preview already shows the final center-crop with the white barcode strip and member-name overlay applied.\n",
+            r#"["Cluttered, noisy, watermarked, blurry, or a hand-held or skewed photo.","Noticeable background clutter, low contrast, or visual artifacts near the barcode strip.","Mostly clean, legible, and usable alongside the white barcode strip.","Crisp, flat, uncluttered, and high-contrast with the white barcode strip and member-name scrim."]"#,
+            r#"["Clipped or cut-off logo, tiny unreadable icon, or random storefront.","Awkward framing or logo crowded against the card edges or bottom overlay.","Acceptable card-front composition in the visible upper card area.","Well-balanced official card front or cleanly centered brand logo/wordmark in the upper area."]"#,
+            "as a printed card with the white barcode strip and member-name overlay?",
+            "as a loyalty card front in the visible upper area above the barcode strip?",
+        )
+        .QrCode => (
+            "Rendered ID-1 QR loyalty card previews for program \"$trimmed\". Each preview already shows the final center-crop inside the square left artwork panel (left 60%) with the bottom-left member-name scrim and the white QR code panel along the right 40%.\n",
+            r#"["Cluttered, noisy, watermarked, blurry, or a hand-held or skewed photo.","Noticeable background clutter, low contrast, or visual artifacts beside the QR panel.","Mostly clean, legible, and usable alongside the white right-side QR panel.","Crisp, flat, uncluttered, and high-contrast beside the white QR panel and bottom-left member-name scrim."]"#,
+            r#"["Clipped or cut-off logo or wordmark, tiny unreadable icon, or random storefront.","Awkward framing or logo crowded against the square left panel edges or bottom-left overlay.","Acceptable composition in the visible square left artwork panel.","Well-balanced brand emblem, square badge, or cleanly centered logo/wordmark inside the square left artwork panel."]"#,
+            "as a printed QR card beside the white right-side QR panel and bottom-left member-name overlay?",
+            "inside the visible square left artwork panel without clipping the logo?",
+        )
+    }
+    let brand_c = r#"["Off-brand, unrelated photo, generic template, or a misspelled/translated brand name.","Ambiguous or only tangentially related to the requested brand.","Matches the exact requested brand, but shows a storefront, generic photo, or secondary graphic.","Unmistakably the exact requested brand's official loyalty card design or crisp official logo."]"#
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\"model\":")
+    push_jstr(mut out, eff)
+    out.push_str(",\"input\":[{\"type\":\"text\",\"text\":")
+    push_jstr(mut out, intro)
+    out.push_byte('}')
+    for i in 0..cap {
+        let item = candidates[i]
+        let lbl = visual_rank_candidate_label(item)
+        out.push_str(",{\"type\":\"text\",\"text\":")
+        push_jstr(mut out, "\n$lbl\n")
+        out.push_str("},{\"type\":\"image\",\"data\":")
+        push_jstr(mut out, item.jpeg_base64)
+        out.push_str(",\"mime_type\":\"image/jpeg\",\"resolution\":\"low\"}")
+    }
+    out.push_str("],\"questions\":{")
+    for i in 0..cap {
+        let item = candidates[i]
+        if i > 0 { out.push_byte(',') }
+        let idx = item.index
+        let b_inst = "Evaluate Candidate $idx visually (using its title only as a secondary hint if no brand text is visible). How well does Candidate $idx match the exact loyalty program name \"$trimmed\" without accepting translations or lookalike spellings?"
+        let c_inst = "Evaluate Candidate $idx visually. How clean, sharp, flat, and uncluttered does Candidate $idx look $clean_suf"
+        let f_inst = "Evaluate Candidate $idx visually. How well framed and composed is Candidate $idx $fit_suf"
+
+        push_jstr(mut out, "c${idx}_brand")
+        out.push_str(":{\"type\":\"score\",\"instructions\":")
+        push_jstr(mut out, b_inst)
+        out.push_str(",\"criteria\":")
+        out.push_str(brand_c)
+        out.push_str("},")
+
+        push_jstr(mut out, "c${idx}_clean")
+        out.push_str(":{\"type\":\"score\",\"instructions\":")
+        push_jstr(mut out, c_inst)
+        out.push_str(",\"criteria\":")
+        out.push_str(clean_c)
+        out.push_str("},")
+
+        push_jstr(mut out, "c${idx}_fit")
+        out.push_str(":{\"type\":\"score\",\"instructions\":")
+        push_jstr(mut out, f_inst)
+        out.push_str(",\"criteria\":")
+        out.push_str(fit_c)
+        out.push_byte('}')
+    }
+    out.push_str("}}")
+
+    GeminiHttpRequest {
+        url: GEMINI_DECISIONS_URL
+        headers: make_gemini_headers(api_key)
+        body: std.bytes.Bytes.into_vec(move out)
+        timeout_ms: 45_000
+    }
+}
+
+pub fn make_gemini_card_extraction_request(
+    images: [RgbaImage],
+    detected_barcodes: [str],
+    api_key: str,
+    model_id: str = GEMINI_DEFAULT_VISION_MODEL_ID
+) -> GeminiHttpRequest fails { GeminiError } {
+    if images.len == 0 { fail .InvalidResponse }
+    let blocks = std.bytes.Bytes.with_capacity(4096)
+    blocks.push_byte('[')
+    for idx in 0..images.len {
+        let .Some(jpeg) = make_vision_thumbnail_jpeg(images[idx], 1280, 0.82) else { fail .InvalidResponse }
+        let b64 = std.enc.base64_str(jpeg, .Standard)
+        let title = card_side_title(idx, images.len)
+        if idx > 0 { blocks.push_byte(',') }
+        blocks.push_str("{\"type\":\"text\",\"text\":")
+        push_jstr(mut blocks, "$title:")
+        blocks.push_str("},{\"type\":\"image\",\"data\":")
+        push_jstr(mut blocks, b64)
+        blocks.push_str(",\"mime_type\":\"image/jpeg\",\"resolution\":\"high\"}")
+    }
+    blocks.push_str(",{\"type\":\"text\",\"text\":")
+    push_jstr(mut blocks, card_extraction_closing_prompt(images.len, detected_barcodes))
+    blocks.push_str("}]")
+    let rf = "{\"type\":\"text\",\"mime_type\":\"application/json\",\"schema\":$CARD_EXTRACTION_SCHEMA_JSON}"
+    build_interaction_request(
+        model_id,
+        api_key,
+        .Some(CARD_EXTRACTION_SYSTEM_PROMPT),
+        blocks.to_str() ?? "[]",
+        .None,
+        rf,
+        gemini_thinking_level(model_id, false, 0),
+        45_000
+    )
+}
+
+pub fn make_gemini_brand_style_brief_request(
+    program_name: str,
+    api_key: str,
+    model_id: str = GEMINI_DEFAULT_VISION_MODEL_ID
+) -> GeminiHttpRequest fails { GeminiError } {
+    let trimmed = program_name.trim()
+    if trimmed.is_empty() { fail .InvalidResponse }
+    let in_b = std.bytes.Bytes.new()
+    push_jstr(mut in_b, "<program_name>$trimmed</program_name>\nResearch the official brand colors, typography, logo, and loyalty card styling for this program.")
+    let rf = "{\"type\":\"text\",\"mime_type\":\"application/json\",\"schema\":$BRAND_STYLE_BRIEF_SCHEMA_JSON}"
+    build_interaction_request(
+        model_id,
+        api_key,
+        .Some(BRAND_STYLE_BRIEF_SYSTEM_PROMPT),
+        in_b.to_str() ?? "\"\"",
+        .Some(r#"[{"type":"google_search"}]"#),
+        rf,
+        gemini_thinking_level(model_id, false, 0),
+        30_000
+    )
+}
+
+pub fn make_gemini_card_artwork_request(
+    program_name: str,
+    api_key: str,
+    references: [GeminiArtworkReference],
+    style_prompt: str = "",
+    card_template: CardTemplate = .Barcode,
+    brand_brief: Option<GeminiBrandStyleBrief> = .None,
+    use_google_search: bool = true,
+    model_id: str = GEMINI_DEFAULT_IMAGE_MODEL_ID
+) -> GeminiHttpRequest fails { GeminiError } {
+    let trimmed = program_name.trim()
+    if trimmed.is_empty() { fail .InvalidResponse }
+    let tm = model_id.trim()
+    let eff = if tm.is_empty() { GEMINI_DEFAULT_IMAGE_MODEL_ID } else { move tm }
+    let ref_cap = if references.len < 3 { references.len } else { 3 }
+    let tools: Option<str> = if use_google_search { gemini_image_grounding_tools_json(eff) } else { .None }
+    let trimmed_style = style_prompt.trim()
+    let open_zone = if card_template is .QrCode { "open bottom 25%" } else { "open lower 55%" }
+    let style_clause = if trimmed_style.is_empty() {
+        "Clean, authentic, contemporary retail loyalty-card graphic design with crisp flat edges and balanced contrast."
+    } else {
+        "Interpret this aesthetic preference while keeping the flat full-bleed canvas, $open_zone, and recognizable brand identity: <style_preference>$trimmed_style</style_preference>."
+    }
+
+    let sections: Vec<str> = []
+    if tools is .Some(_) {
+        sections.push("Use Google Search and Image Search to inspect the authentic visual identity of \"$trimmed\" (preserving the exact spelling \"$trimmed\")—its official logo mark, signature color palette, wordmark typography, and retail card styling.")
+    }
+    if brand_brief is .Some(brief) && !brief.is_empty() {
+        let heading = if brief.found_on_web {
+            "Verified brand visual identity from web search:"
+        } else {
+            "Suggested visual direction (brand not found on web):"
+        }
+        let summary = brief.prompt_summary()
+        sections.push("$heading\n$summary")
+    }
+    if ref_cap > 0 {
+        let lines: Vec<str> = []
+        for idx in 0..ref_cap {
+            let ct = references[idx].title.trim()
+            let desc = if ct.is_empty() { "brand visual reference" } else { ct }
+            lines.push("Reference ${idx + 1}: $desc")
+        }
+        let joined = std.text.join(lines, "\n")
+        sections.push("The preceding reference image(s) show authentic brand visuals for \"$trimmed\". Extract only their true brand colors, logo mark geometry, and wordmark typography style; ignore any photo environments, hands, shadows, or existing printed card numbers in those references:\n$joined")
+    }
+    let brand_block = if sections.is_empty() { "" } else { "\n\n${std.text.join(sections, "\n\n")}" }
+
+    let (aspect, prompt) = match card_template {
+        .Barcode => (
+            "3:2",
+            "Create flat, orthographic, print-ready 2D digital artwork for the background layer of a physical loyalty card for \"$trimmed\".$brand_block\n\nStep-by-step composition:\n1. Full-bleed background: Fill 100% of the rectangular canvas edge-to-edge with sharp 90-degree corners, rendered as a direct flat 2D vector-style print export. Use $trimmed's signature brand background color, subtle tonal motif, or smooth gradient.\n2. Upper focal zone (10% to 45% from the top edge, with generous 10% left and right margins): Compose the recognizable brand emblem and crisp, high-contrast wordmark reading exactly \"$trimmed\" (preserving exact spelling verbatim) in the brand's authentic typographic style so the card is immediately recognizable in a wallet.\n3. Open lower field (bottom 55% of the canvas): Continue the background color or smooth gradient as a completely blank, uninterrupted, visually calm surface reserved for the app to print member details and a white barcode strip over it later.\n\nAesthetic direction:\n$style_clause"
+        )
+        .QrCode => (
+            "1:1",
+            "Create flat, orthographic, print-ready 2D digital artwork for the square left artwork panel (left 60% of a physical ID-1 QR loyalty card) for \"$trimmed\". The app will render a separate solid white QR code panel to the right of this square artwork and a subtle member-name scrim along its bottom edge.$brand_block\n\nStep-by-step composition:\n1. Full-bleed square background: Fill 100% of the 1:1 square canvas edge-to-edge with sharp 90-degree corners, rendered as a direct flat 2D vector-style print export. Use $trimmed's signature brand background color, subtle tonal motif, or smooth gradient. Do not draw any QR code, barcode, white side strip, border, card number, or member name.\n2. Upper-to-middle focal zone (10% to 72% from the top edge, with generous 10% left and right margins): Compose the recognizable brand emblem and crisp, high-contrast wordmark reading exactly \"$trimmed\" (preserving exact spelling verbatim) in the brand's authentic typographic style, stacked or proportioned cleanly for a square frame so nothing is cropped at the left or right edges.\n3. Open bottom edge (bottom 25% of the canvas): Continue the background color or smooth gradient as a completely blank, uninterrupted, visually calm surface reserved for the app to print the member name and expiry date over a subtle dark gradient scrim later.\n\nAesthetic direction:\n$style_clause"
+        )
+    }
+
+    let in_b = std.bytes.Bytes.with_capacity(2048)
+    if ref_cap == 0 {
+        push_jstr(mut in_b, prompt)
+    } else {
+        in_b.push_byte('[')
+        for idx in 0..ref_cap {
+            if idx > 0 { in_b.push_byte(',') }
+            let ct = references[idx].title.trim()
+            let label = if ct.is_empty() { "Brand reference ${idx + 1}:" } else { "Brand reference ${idx + 1} ($ct):" }
+            in_b.push_str("{\"type\":\"text\",\"text\":")
+            push_jstr(mut in_b, label)
+            in_b.push_str("},{\"type\":\"image\",\"data\":")
+            push_jstr(mut in_b, references[idx].jpeg_base64)
+            in_b.push_str(",\"mime_type\":\"image/jpeg\"}")
+        }
+        in_b.push_str(",{\"type\":\"text\",\"text\":")
+        push_jstr(mut in_b, prompt)
+        in_b.push_str("}]")
+    }
+
+    build_interaction_request(
+        eff,
+        api_key,
+        .None,
+        in_b.to_str() ?? "\"\"",
+        tools,
+        gemini_image_response_format_json(aspect, "1K", eff),
+        .None,
+        120_000
+    )
+}
+
+pub fn make_gemini_restore_artwork_request(
+    img: RgbaImage,
+    api_key: str,
+    program_name: str = "",
+    member_name: str = "",
+    card_template: CardTemplate = .Barcode,
+    model_id: str = GEMINI_DEFAULT_IMAGE_MODEL_ID
+) -> GeminiHttpRequest fails { GeminiError } {
+    let .Some(jpeg) = make_vision_thumbnail_jpeg(img, 1400, 0.88) else { fail .InvalidResponse }
+    let b64 = std.enc.base64_str(jpeg, .Standard)
+    let tp = program_name.trim()
+    let tm = member_name.trim()
+    let p_clause = if tp.is_empty() { "" } else { " for \"$tp\" (keep the exact spelling \"$tp\")" }
+    let m_clause = if tm.is_empty() { "" } else { " (including \"$tm\")" }
+
+    let (aspect, prompt) = match card_template {
+        .Barcode => (
+            "3:2",
+            "Restore the preceding loyalty card scan into a crisp, flat, print-ready 2D full-bleed background graphic filling 100% of the rectangular canvas with sharp 90-degree corners.\n\nPreserve faithfully:\n- Keep the card's authentic brand artwork, graphic motifs, true printed colors (normalized under even, neutral studio lighting), and exact logo/wordmark spelling$p_clause.\n- Maintain the authentic layout and placement of the brand artwork within the upper half of the card rather than inventing a new design.\n\nRestore and clean:\n- Remove glare, specular reflections, uneven shadows, dust, scratches, scuffs, moiré, and camera grain so logos and typography are razor-sharp.\n- If any perspective skew, rounded corner gaps, outer borders, fingers, or table surfaces remain around the card, straighten and extend the card surface edge-to-edge across the full rectangular frame.\n- Seamlessly inpaint and remove all variable and personal markings—including printed barcodes, QR codes, membership numbers, expiry or \"member since\" dates, signature or magnetic strips, and any printed cardholder name$m_clause—extending the card's natural background color, gradient, or subtle texture smoothly across the lower 55% of the canvas so the app can print a fresh barcode strip and member name cleanly over it."
+        )
+        .QrCode => (
+            "1:1",
+            "Restore the preceding loyalty card scan into a crisp, flat, print-ready 2D full-bleed 1:1 square artwork graphic filling 100% of the square canvas with sharp 90-degree corners. This square graphic will fill the left 60% artwork panel of an ID-1 QR loyalty card while the app renders a separate solid white QR code panel along the right 40% edge.\n\nPreserve faithfully:\n- Keep the card's authentic brand artwork, graphic motifs, true printed colors (normalized under even, neutral studio lighting), and exact logo/wordmark spelling$p_clause.\n- Reframe the authentic brand logo and focal artwork cleanly inside the upper 72% of the square canvas with comfortable 10% left and right margins so nothing is clipped on a square panel, rather than inventing an unrelated design.\n\nRestore and clean:\n- Remove glare, specular reflections, uneven shadows, dust, scratches, scuffs, moiré, and camera grain so logos and typography are razor-sharp.\n- If any perspective skew, rounded corner gaps, outer borders, fingers, or table surfaces remain around the card, straighten and extend the card surface edge-to-edge across the full square frame.\n- Seamlessly inpaint and remove all variable and personal markings—including printed QR codes, barcodes, white code panels, membership numbers, expiry or \"member since\" dates, signature or magnetic strips, and any printed cardholder name$m_clause—extending the card's natural background color, gradient, or subtle texture smoothly across the bottom 25% of the square canvas so the app can print the member name and expiry over a subtle bottom scrim cleanly."
+        )
+    }
+
+    let in_b = std.bytes.Bytes.with_capacity(b64.len() + prompt.len() + 128)
+    in_b.push_str("[{\"type\":\"image\",\"data\":")
+    push_jstr(mut in_b, b64)
+    in_b.push_str(",\"mime_type\":\"image/jpeg\"},{\"type\":\"text\",\"text\":")
+    push_jstr(mut in_b, prompt)
+    in_b.push_str("}]")
+    let eff_m = if model_id.trim().is_empty() { GEMINI_DEFAULT_IMAGE_MODEL_ID } else { model_id.trim() }
+    build_interaction_request(eff_m, api_key, .None, in_b.to_str() ?? "[]", .None, gemini_image_response_format_json(aspect, "1K", eff_m), .None, 120_000)
+}
+
+pub fn make_gemini_rework_artwork_request(
+    existing_artwork: RgbaImage,
+    to_template: CardTemplate,
+    api_key: str,
+    program_name: str = "",
+    style_prompt: str = "",
+    model_id: str = GEMINI_DEFAULT_IMAGE_MODEL_ID
+) -> GeminiHttpRequest fails { GeminiError } {
+    let .Some(jpeg) = make_vision_thumbnail_jpeg(existing_artwork, 1400, 0.88) else { fail .InvalidResponse }
+    let b64 = std.enc.base64_str(jpeg, .Standard)
+    let tp = program_name.trim()
+    let ts = style_prompt.trim()
+    let p_clause = if tp.is_empty() { "" } else { " for \"$tp\" (preserve the exact spelling \"$tp\" verbatim)" }
+    let style_line = if ts.is_empty() { "" } else { "\nAdditional aesthetic direction: <style_preference>$ts</style_preference>." }
+    let (aspect, prompt) = match to_template {
+        .QrCode => (
+            "1:1",
+            "Use the preceding existing loyalty card artwork as the exact visual styling guide and rework it into a flat, orthographic, print-ready 2D 1:1 square artwork graphic$p_clause. This square graphic fills the left 60% artwork panel of an ID-1 QR loyalty card while the app renders a separate solid white QR code panel along the right 40% edge.\n\nPreserve the existing artwork's visual identity:\n- Keep the exact brand color palette, background gradient or subtle texture, graphic motifs, logo emblem, and wordmark typography style from the existing artwork rather than inventing an unrelated design.\n\nRecompose for the 1:1 square QR card template geometry:\n1. Full-bleed square canvas: Fill 100% of the 1:1 square canvas edge-to-edge with sharp 90-degree corners. Do not draw any QR code, barcode, white side strip, border, card number, expiry date, or member name.\n2. Upper-to-middle focal zone (10% to 72% from the top edge, with generous 10% left and right margins): Rebalance and center the brand emblem and wordmark cleanly for a square frame—stacking or tightening wide horizontal lockups naturally so nothing gets clipped near the left or right edges.\n3. Open bottom edge (bottom 25% of the canvas): Continue the existing artwork's background color, gradient, or calm texture smoothly across the bottom 25% so the app can overlay the member name and expiry date over a subtle dark gradient scrim cleanly.$style_line"
+        )
+        .Barcode => (
+            "3:2",
+            "Use the preceding existing loyalty card artwork as the exact visual styling guide and rework it into a flat, orthographic, print-ready 2D 3:2 landscape background graphic$p_clause. This landscape graphic fills the full ID-1 loyalty card while the app overlays a dark member-name scrim and solid white barcode strip along the bottom edge.\n\nPreserve the existing artwork's visual identity:\n- Keep the exact brand color palette, background gradient or subtle texture, graphic motifs, logo emblem, and wordmark typography style from the existing artwork rather than inventing an unrelated design.\n\nRecompose for the 3:2 landscape barcode card template geometry:\n1. Full-bleed landscape canvas: Fill 100% of the 3:2 rectangular canvas edge-to-edge with sharp 90-degree corners. Do not draw any barcode, QR code, white strip, border, card number, expiry date, or member name.\n2. Upper focal zone (10% to 45% from the top edge, with generous 10% left and right margins): Rebalance and center the brand emblem and wordmark cleanly across the upper header band so the card is immediately recognizable in a wallet.\n3. Open lower field (bottom 55% of the canvas): Extend the existing artwork's background color, smooth gradient, or calm texture cleanly as a completely blank, uninterrupted surface across the bottom 55% reserved for the app's member-name scrim and white barcode strip.$style_line"
+        )
+    }
+    let in_b = std.bytes.Bytes.with_capacity(b64.len() + prompt.len() + 128)
+    in_b.push_str("[{\"type\":\"image\",\"data\":")
+    push_jstr(mut in_b, b64)
+    in_b.push_str(",\"mime_type\":\"image/jpeg\"},{\"type\":\"text\",\"text\":")
+    push_jstr(mut in_b, prompt)
+    in_b.push_str("}]")
+    let eff_m = if model_id.trim().is_empty() { GEMINI_DEFAULT_IMAGE_MODEL_ID } else { model_id.trim() }
+    build_interaction_request(eff_m, api_key, .None, in_b.to_str() ?? "[]", .None, gemini_image_response_format_json(aspect, "1K", eff_m), .None, 120_000)
+}
+
+// --- Response extractors ---
+
+priv fn concise_gemini_error(raw: str) -> Option<str> {
+    let cleaned = raw.replace("\n", " ").trim()
+    if cleaned.is_empty() { return .None }
+    if cleaned.len() <= 120 { return .Some(move cleaned) }
+    let cut = cleaned.floor_char_boundary(117)
+    let v: view str = cleaned[0..cut]
+    .Some("${v}…")
+}
+
+priv fn extract_gemini_error_detail(body: [u8]) -> Option<str> {
+    if body.len == 0 { return .None }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse_bytes(body)?) } catch { std.json.Bad { .. } => .None }
+    if parsed is .Some(v) && v.is_object() {
+        if v.get_view("error") is .Some(ev) {
+            if ev.is_object() && ev.get_view("message") is .Some(mv) && mv.as_str() is .Some(ms) {
+                return concise_gemini_error(ms)
+            }
+            if ev.as_str() is .Some(es) {
+                return concise_gemini_error(es)
+            }
+        }
+        if v.get_view("message") is .Some(mv) && mv.as_str() is .Some(ms) {
+            return concise_gemini_error(ms)
+        }
+    }
+    let raw = try { std.text.from_utf8_slice(body)? } catch { std.Malformed { .. } => return .None }
+    concise_gemini_error(raw)
+}
+
+priv fn check_gemini_http_status(status: u16, body: [u8]) fails { GeminiError } {
+    if status == 401 { fail .Unauthorized }
+    if status == 403 { fail .Forbidden }
+    if status == 429 { fail .RateLimited }
+    if status < 200 || status > 299 {
+        fail .HttpError { status, detail: extract_gemini_error_detail(body) }
+    }
+}
+
+priv fn check_interaction_failure(json: view std.json.Value) fails { GeminiError } {
+    if json.get_view("status") is .Some(sv) && sv.as_str() is .Some(st) {
+        let lower = std.text.ascii_lower_str(st)
+        if lower == "failed" || lower == "cancelled" {
+            if json.get_view("errors") is .Some(errs) && errs.is_array() {
+                for i in 0..errs.len() {
+                    if errs.at_view(i) is .Some(ev) && ev.get_view("message") is .Some(mv) && mv.as_str() is .Some(ms) {
+                        if concise_gemini_error(ms) is .Some(c) {
+                            fail .HttpError { status: 500, detail: .Some(move c) }
+                        }
+                    }
+                }
+            }
+            fail .InvalidResponse
+        }
+    }
+}
+
+priv fn extract_grounding_metadata(steps: view std.json.Value) -> GeminiGroundingMetadata {
+    let queries: Vec<str> = []
+    let seen_q: Set<str> = Set.new()
+    let suggestions: Option<str> = .None
+    let citations: Vec<GeminiGroundingSource> = []
+    let seen_u: Set<str> = Set.new()
+
+    for i in 0..steps.len() {
+        let .Some(step) = steps.at_view(i) else { continue }
+        let stype = if step.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+        if stype == "google_search_call" {
+            if step.get_view("arguments") is .Some(args) && args.get_view("queries") is .Some(qs) && qs.is_array() {
+                for j in 0..qs.len() {
+                    if qs.at_view(j) is .Some(qv) && qv.as_str() is .Some(raw) {
+                        let cleaned = raw.trim()
+                        if !cleaned.is_empty() && seen_q.insert(std.text.ascii_lower_str(cleaned)) {
+                            queries.push(move cleaned)
+                        }
+                    }
+                }
+            }
+        } else if stype == "google_search_result" {
+            if step.get_view("search_suggestions") is .Some(ss) && ss.as_str() is .Some(h) && !h.trim().is_empty() {
+                suggestions = .Some(move h)
+            }
+            if step.get_view("result") is .Some(res) && res.is_array() {
+                for j in 0..res.len() {
+                    let .Some(item) = res.at_view(j) else { continue }
+                    if item.get_view("search_suggestions") is .Some(ss) && ss.as_str() is .Some(h) && !h.trim().is_empty() {
+                        suggestions = .Some(move h)
+                    }
+                    if item.get_view("url") is .Some(uv) && uv.as_str() is .Some(u) {
+                        let sch = url_scheme_lower(u) ?? ""
+                        if (sch == "http" || sch == "https") && seen_u.insert(u.clone()) {
+                            let t = if item.get_view("title") is .Some(tv) { (tv.as_str() ?? "").trim() } else { "" }
+                            let title = if t.is_empty() { url_host_lower(u) ?? u.clone() } else { move t }
+                            citations.push(GeminiGroundingSource { title: move title, url: move u })
+                        }
+                    }
+                }
+            }
+        } else if stype == "model_output" {
+            if step.get_view("content") is .Some(content) && content.is_array() {
+                for j in 0..content.len() {
+                    let .Some(blk) = content.at_view(j) else { continue }
+                    if blk.get_view("annotations") is .Some(anns) && anns.is_array() {
+                        for k in 0..anns.len() {
+                            let .Some(ann) = anns.at_view(k) else { continue }
+                            let at = if ann.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+                            if at == "url_citation" && ann.get_view("url") is .Some(uv) && uv.as_str() is .Some(u) {
+                                let sch = url_scheme_lower(u) ?? ""
+                                if (sch == "http" || sch == "https") && seen_u.insert(u.clone()) {
+                                    let t = if ann.get_view("title") is .Some(tv) { (tv.as_str() ?? "").trim() } else { "" }
+                                    let title = if t.is_empty() { url_host_lower(u) ?? u.clone() } else { move t }
+                                    citations.push(GeminiGroundingSource { title: move title, url: move u })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    GeminiGroundingMetadata { search_queries: move queries, search_suggestions_html: move suggestions, citations: move citations }
+}
+
+pub fn extract_gemini_interaction_text_with_grounding(status: u16, body: [u8]) -> (str, GeminiGroundingMetadata) fails { GeminiError } {
+    check_gemini_http_status(status, body)?
+    let json = try { std.json.Value.parse_bytes(body)? } catch { std.json.Bad { .. } => fail .InvalidResponse }
+    if !json.is_object() { fail .InvalidResponse }
+    check_interaction_failure(json)?
+    let .Some(steps) = json.get_view("steps") else { fail .InvalidResponse }
+    if !steps.is_array() { fail .InvalidResponse }
+    let grounding = extract_grounding_metadata(steps)
+
+    let rev_chunks: Vec<str> = []
+    let n = steps.len()
+    for step_back in 0..n {
+        let idx = n - 1 - step_back
+        let .Some(step) = steps.at_view(idx) else { continue }
+        let stype = if step.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+        if stype != "model_output" {
+            if !rev_chunks.is_empty() { break }
+            continue
+        }
+        let .Some(content) = step.get_view("content") else { continue }
+        if !content.is_array() { continue }
+        let step_buf = ""
+        for j in 0..content.len() {
+            let .Some(blk) = content.at_view(j) else { continue }
+            let bt = if blk.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+            if bt == "text" && blk.get_view("text") is .Some(tx) && tx.as_str() is .Some(s) {
+                step_buf.push(s)
+            }
+        }
+        if !step_buf.is_empty() {
+            rev_chunks.push(move step_buf)
+        } else if !rev_chunks.is_empty() {
+            break
+        }
+    }
+    rev_chunks.reverse()
+    let combined = std.text.join(rev_chunks, "").trim()
+    if combined.is_empty() { fail .InvalidResponse }
+    (move combined, move grounding)
+}
+
+pub fn extract_gemini_interaction_text(status: u16, body: [u8]) -> str fails { GeminiError } {
+    let (text, _g) = extract_gemini_interaction_text_with_grounding(status, body)?
+    move text
+}
+
+pub fn extract_gemini_interaction_image(status: u16, body: [u8]) -> GeminiGeneratedImage fails { GeminiError } {
+    check_gemini_http_status(status, body)?
+    let json = try { std.json.Value.parse_bytes(body)? } catch { std.json.Bad { .. } => fail .InvalidResponse }
+    if !json.is_object() { fail .InvalidResponse }
+    check_interaction_failure(json)?
+    let .Some(steps) = json.get_view("steps") else { fail .InvalidResponse }
+    if !steps.is_array() { fail .InvalidResponse }
+    let grounding = extract_grounding_metadata(steps)
+
+    let n = steps.len()
+    for step_back in 0..n {
+        let idx = n - 1 - step_back
+        let .Some(step) = steps.at_view(idx) else { continue }
+        let stype = if step.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+        if stype != "model_output" { continue }
+        let .Some(content) = step.get_view("content") else { continue }
+        if !content.is_array() { continue }
+        let cn = content.len()
+        for c_back in 0..cn {
+            let ci = cn - 1 - c_back
+            let .Some(blk) = content.at_view(ci) else { continue }
+            let bt = if blk.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+            if bt != "image" { continue }
+            let .Some(dv) = blk.get_view("data") else { continue }
+            let .Some(b64_raw) = dv.as_str() else { continue }
+            // Strip whitespace from base64
+            let b64_clean = std.bytes.Bytes.with_capacity(b64_raw.len())
+            for b in std.bytes.of_str(b64_raw) {
+                if b > 32 { b64_clean.push_byte(b) }
+            }
+            let dec_opt: Option<Vec<u8>> = try {
+                .Some(std.enc.base64_decode_vec(b64_clean.view_of(), .Standard)?)
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            if dec_opt is .Some(decoded) && !decoded.is_empty() {
+                let mime = if blk.get_view("mime_type") is .Some(mv) { mv.as_str() ?? "image/png" } else { "image/png" }
+                return GeminiGeneratedImage { data: move decoded, mime_type: move mime, grounding: move grounding }
+            }
+        }
+    }
+    fail .NoImageReturned
+}
+
+pub fn extract_gemini_web_image_search(status: u16, body: [u8], program_name: str) -> GeminiWebImageSearchOutput fails { GeminiError } {
+    let (text, grounding) = extract_gemini_interaction_text_with_grounding(status, body)?
+    let direct_images: Vec<ImageSearchResult> = []
+    let seen_imgs: Set<str> = Set.new()
+    let pages: Vec<GeminiGroundingSource> = []
+    let seen_pages: Set<str> = Set.new()
+
+    let pending_pages: Vec<(str, str)> = []
+    if extract_json_object(text) is .Some(obj) {
+        if obj.get_view("images") is .Some(imgs) && imgs.is_array() {
+            for i in 0..imgs.len() {
+                let .Some(item) = imgs.at_view(i) else { continue }
+                let raw_u = if item.get_view("imageUrl") is .Some(uv) { (uv.as_str() ?? "").trim() } else { "" }
+                if raw_u.is_empty() || !is_likely_downloadable_raster_image_url(raw_u) { continue }
+                if !seen_imgs.insert(raw_u.clone()) { continue }
+                let src_opt: Option<str> = if item.get_view("sourceUrl") is .Some(sv) && sv.as_str() is .Some(su) {
+                    let st = su.trim()
+                    let sch = url_scheme_lower(st) ?? ""
+                    if (sch == "http" || sch == "https") && url_host_lower(st) is .Some(_) {
+                        .Some(move st)
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                let raw_t = if item.get_view("title") is .Some(tv) { (tv.as_str() ?? "").trim() } else { "" }
+                let clean_t = if raw_t.is_empty() { program_name.clone() } else { move raw_t }
+                if src_opt is .Some(su) {
+                    pending_pages.push((clean_t.clone(), su.clone()))
+                }
+                direct_images.push(ImageSearchResult { title: move clean_t, image_url: move raw_u, source_page_url: move src_opt })
+            }
+        }
+        if obj.get_view("pages") is .Some(ps) && ps.is_array() {
+            for i in 0..ps.len() {
+                let .Some(p) = ps.at_view(i) else { continue }
+                if p.get_view("url") is .Some(uv) && uv.as_str() is .Some(u) {
+                    let t = if p.get_view("title") is .Some(tv) { (tv.as_str() ?? "").trim() } else { "" }
+                    pending_pages.push((move t, move u))
+                }
+            }
+        }
+    }
+    for cit in grounding.citations {
+        pending_pages.push((cit.title.clone(), cit.url.clone()))
+    }
+
+    let raster_exts: [str; 7] = ["png", "jpg", "jpeg", "webp", "gif", "heic", "avif"]
+    for pp in move pending_pages {
+        let cu = pp.1.trim()
+        let sch = url_scheme_lower(cu) ?? ""
+        if sch != "http" && sch != "https" { continue }
+        let .Some(host) = url_host_lower(cu) else { continue }
+        if host.is_empty() { continue }
+        let ext = url_path_extension_lower(cu)
+        let is_raster_ext = false
+        for re in raster_exts {
+            if ext == re { is_raster_ext = true; break }
+        }
+        if is_raster_ext && is_likely_downloadable_raster_image_url(cu) {
+            if seen_imgs.insert(cu.clone()) {
+                let ct = pp.0.trim()
+                direct_images.push(ImageSearchResult {
+                    title: if ct.is_empty() { program_name.clone() } else { move ct }
+                    image_url: move cu
+                    source_page_url: .None
+                })
+            }
+            continue
+        }
+        if seen_pages.insert(cu.clone()) && pages.len() < 8 {
+            let ct = pp.0.trim()
+            pages.push(GeminiGroundingSource {
+                title: if ct.is_empty() { move host } else { move ct }
+                url: move cu
+            })
+        }
+    }
+
+    let batches = [move direct_images]
+    let prioritized = merge_image_search_results(batches, 12, .Some(program_name.clone()))
+    GeminiWebImageSearchOutput {
+        image_candidates: move prioritized
+        source_pages: move pages
+        grounding: move grounding
+    }
+}
+
+priv struct DecisionRankedEntry {
+    candidate: RankedCandidate
+    raw_total: f64
+    confidence: f64
+}
+
+priv fn decision_reason(brand: f64, clean: f64, fit: f64) -> str {
+    if brand < 20.0 {
+        "Off-brand or unrelated graphic"
+    } else if brand >= 30.0 && clean >= 26.0 && fit >= 18.0 {
+        "Crisp on-brand card design"
+    } else if brand >= 30.0 && clean >= 22.0 {
+        "Clean brand graphic, slight crop"
+    } else if brand >= 30.0 && clean < 22.0 {
+        "Exact brand, cluttered or noisy"
+    } else if clean >= 26.0 && fit >= 18.0 {
+        "Clean framing, secondary brand cue"
+    } else {
+        "Usable brand graphic, minor flaws"
+    }
+}
+
+priv fn decision_num(ans: view std.json.Value, key: str) -> Option<f64> {
+    let .Some(fv) = ans.get_view(key) else { return .None }
+    if fv.as_f64() is .Some(d) && std.f64.is_finite(d) {
+        return .Some(d)
+    }
+    if fv.as_i64() is .Some(i) {
+        return .Some(i.to_f64())
+    }
+    .None
+}
+
+pub fn extract_gemini_decision_visual_ranking(status: u16, body: [u8], candidate_count: u64) -> Vec<RankedCandidate> fails { GeminiError } {
+    check_gemini_http_status(status, body)?
+    if candidate_count == 0 { fail .InvalidResponse }
+    let json = try { std.json.Value.parse_bytes(body)? } catch { std.json.Bad { .. } => fail .InvalidResponse }
+    if !json.is_object() { fail .InvalidResponse }
+    let .Some(answers) = json.get_view("answers") else { fail .InvalidResponse }
+    if !answers.is_object() { fail .InvalidResponse }
+
+    let scored: Vec<DecisionRankedEntry> = []
+    for idx in 0..candidate_count {
+        let .Some(ab) = answers.get_view("c${idx}_brand") else { continue }
+        let .Some(ac) = answers.get_view("c${idx}_clean") else { continue }
+        let .Some(af) = answers.get_view("c${idx}_fit") else { continue }
+        let .Some(rb) = decision_num(ab, "score") else { continue }
+        let .Some(rc) = decision_num(ac, "score") else { continue }
+        let .Some(rf) = decision_num(af, "score") else { continue }
+
+        let brand = std.f64.clamp(rb / 3.0, 0.0, 1.0) * 40.0
+        let clean = std.f64.clamp(rc / 3.0, 0.0, 1.0) * 35.0
+        let fit = std.f64.clamp(rf / 3.0, 0.0, 1.0) * 25.0
+        let total = brand + clean + fit
+        if brand < 20.0 && brand < total {
+            total = brand
+        }
+        let conf = ((decision_num(ab, "confidence") ?? 0.5)
+            + (decision_num(ac, "confidence") ?? 0.5)
+            + (decision_num(af, "confidence") ?? 0.5)) / 3.0
+        let iscore = std.f64.clamp(std.f64.round(total), 0.0, 100.0).to_i64()
+        scored.push(DecisionRankedEntry {
+            candidate: RankedCandidate { index: idx, score: iscore, reason: decision_reason(brand, clean, fit) }
+            raw_total: total
+            confidence: conf
+        })
+    }
+    if scored.is_empty() { fail .InvalidResponse }
+    scored.sort_by { a, b =>
+        if a.candidate.score != b.candidate.score {
+            if a.candidate.score > b.candidate.score { Ordering.Less } else { Ordering.Greater }
+        } else if std.f64.abs(a.raw_total - b.raw_total) > 0.0001 {
+            if a.raw_total > b.raw_total { Ordering.Less } else { Ordering.Greater }
+        } else if std.f64.abs(a.confidence - b.confidence) > 0.0001 {
+            if a.confidence > b.confidence { Ordering.Less } else { Ordering.Greater }
+        } else if a.candidate.index < b.candidate.index {
+            Ordering.Less
+        } else if a.candidate.index > b.candidate.index {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let out = Vec.with_capacity<RankedCandidate>(scored.len())
+    for e in move scored {
+        out.push(move e.candidate)
+    }
+    out
+}
+
+pub fn parse_gemini_brand_style_brief(text: str, move grounding: GeminiGroundingMetadata = GeminiGroundingMetadata {}) -> Option<GeminiBrandStyleBrief> {
+    let .Some(obj) = extract_json_object(text) else { return .None }
+    let found = if obj.get_view("foundOnWeb") is .Some(fv) { fv.as_bool() ?? true } else { true }
+    let colors: Vec<str> = []
+    if obj.get_view("colors") is .Some(cv) && cv.is_array() {
+        for i in 0..cv.len() {
+            if colors.len() >= 5 { break }
+            if cv.at_view(i) is .Some(ev) && ev.as_str() is .Some(s) {
+                let t = s.trim()
+                if !t.is_empty() { colors.push(move t) }
+            }
+        }
+    }
+    let typo = if obj.get_view("typography") is .Some(v) { (v.as_str() ?? "").trim() } else { "" }
+    let logo = if obj.get_view("logoDescription") is .Some(v) { (v.as_str() ?? "").trim() } else { "" }
+    let cues = if obj.get_view("designCues") is .Some(v) { (v.as_str() ?? "").trim() } else { "" }
+    let brief = GeminiBrandStyleBrief {
+        found_on_web: found
+        colors: move colors
+        typography: move typo
+        logo_description: move logo
+        design_cues: move cues
+        grounding: move grounding
+    }
+    if brief.is_empty() { .None } else { .Some(move brief) }
+}

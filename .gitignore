@@ -1,5 +1,6 @@
 .superpowers/
 .worktrees/
+.blood/
 .build/
 .swiftpm/
 .DS_Store

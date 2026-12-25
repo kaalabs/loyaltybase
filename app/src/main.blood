@@ -1,0 +1,1617 @@
+namespace loyaltybase_app;
+
+pub fn draw_window(wid: WinId, s: AppState, mut v: ui.View<Msg>) {
+    match wid {
+        .Main => draw_library_window(s, mut v)
+        .Editor => draw_editor_window(s, mut v)
+        .CameraScan => draw_camera_window(s, mut v)
+        .Settings => draw_settings_window(s, mut v)
+        .PairDevice => draw_pair_device_window(s, mut v)
+    }
+}
+
+pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
+    if s.main_open {
+        let spec = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(960.0, 620.0)
+                min: .Some(ui.app.Size.new(760.0, 480.0))
+                close: .Close
+            }
+            theme: APP_THEME
+        }
+        sh.window_with(.Main, "LoyaltyBase", spec)
+        sh.on_close(Msg.WindowClosed { id: .Main })
+    }
+    if s.editor.open {
+        let title = if s.editor.replacing_id is .Some(_) { "Edit Card" } else { "New Card" }
+        let spec = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(780.0, 680.0)
+                min: .Some(ui.app.Size.new(660.0, 560.0))
+                close: .Close
+            }
+            theme: APP_THEME
+        }
+        sh.window_with(.Editor, title, spec)
+        sh.on_close(Msg.WindowClosed { id: .Editor })
+    }
+    if s.camera.open {
+        let spec = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(780.0, 560.0)
+                min: .Some(ui.app.Size.new(640.0, 480.0))
+                close: .Close
+            }
+            theme: APP_THEME
+        }
+        sh.window_with(.CameraScan, "Scan Loyalty Card", spec)
+        sh.on_close(Msg.WindowClosed { id: .CameraScan })
+        sh.every("cam_tick", std.time.millis(66), Msg.CameraTick)
+    }
+    if s.settings.open {
+        let spec = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(600.0, 520.0)
+                min: .Some(ui.app.Size.new(540.0, 420.0))
+                close: .Close
+            }
+            theme: APP_THEME
+        }
+        sh.window_with(.Settings, "Settings", spec)
+        sh.on_close(Msg.WindowClosed { id: .Settings })
+    }
+    if s.pairing.open {
+        let spec = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(400.0, 480.0)
+                min: .Some(ui.app.Size.new(380.0, 440.0))
+                close: .Close
+            }
+            theme: APP_THEME
+        }
+        sh.window_with(.PairDevice, "Pair iOS Device", spec)
+        sh.on_close(Msg.WindowClosed { id: .PairDevice })
+        sh.every("pair_tick", std.time.seconds(1), Msg.PairTick)
+    }
+    if s.wake_read_fd >= 0 {
+        sh.fd(s.wake_read_fd, Msg.WakeInbox)
+    }
+}
+
+priv fn make_field(val: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.value = val.clone()
+    f.rev = 1
+    f
+}
+
+priv fn parse_opt_i64(raw: str) -> Option<i64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    try { Option.Some(std.num.parse_i64(t)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None
+    }
+}
+
+priv fn try_decode_rgba(raw: [u8]) -> Option<loyaltybase_core.RgbaImage> needs { loyaltybase_platform_macos.LbPlatformFfi } {
+    let res: Result<loyaltybase_core.RgbaImage, loyaltybase_platform_macos.PlatformError> = try {
+        Result.Ok(loyaltybase_platform_macos.decode_any_image_rgba(raw)?)
+    } catch { e => Result.Err(move e) }
+    res.ok()
+}
+
+priv fn try_prepare_image(raw: [u8]) -> Option<loyaltybase_core.PreparedImage> needs { loyaltybase_platform_macos.LbPlatformFfi } {
+    let res: Result<loyaltybase_core.PreparedImage, loyaltybase_platform_macos.PlatformError> = try {
+        Result.Ok(loyaltybase_platform_macos.prepare_any_image(raw)?)
+    } catch { e => Result.Err(move e) }
+    res.ok()
+}
+
+priv fn try_render_card(
+    face: loyaltybase_platform_macos.CardFace,
+    scale: f64,
+    tpl: loyaltybase_core.PrintTemplate
+) -> Option<loyaltybase_core.RgbaImage> needs { loyaltybase_platform_macos.LbPlatformFfi } {
+    let res: Result<loyaltybase_core.RgbaImage, loyaltybase_platform_macos.PlatformError> = try {
+        Result.Ok(loyaltybase_platform_macos.render_card_rgba(face, scale, tpl)?)
+    } catch { e => Result.Err(move e) }
+    res.ok()
+}
+
+priv fn try_all_cards(store: loyaltybase_server.SharedCardStore) -> Option<Vec<loyaltybase_core.StoredCard>> needs { std.sys.Fs } {
+    let res: Result<Vec<loyaltybase_core.StoredCard>, loyaltybase_core.CardStoreError> = try {
+        Result.Ok(store.with { mut st => st.all_cards()? }?)
+    } catch { e => Result.Err(move e) }
+    res.ok()
+}
+
+priv fn try_paired_devices(store: loyaltybase_server.SharedCardStore) -> Option<Vec<loyaltybase_core.PairedDeviceSummaryDto>> needs { std.sys.Fs } {
+    let res: Result<Vec<loyaltybase_core.PairedDeviceSummaryDto>, loyaltybase_core.CardStoreError> = try {
+        Result.Ok(store.with { mut st => st.paired_devices()? }?)
+    } catch { e => Result.Err(move e) }
+    res.ok()
+}
+
+priv fn try_owner_login(store: loyaltybase_server.SharedCardStore) -> Option<str> needs { std.sys.Fs } {
+    let res: Result<Option<str>, loyaltybase_core.CardStoreError> = try {
+        Result.Ok(store.with { mut st => st.owner_tailscale_login()? }?)
+    } catch { e => Result.Err(move e) }
+    match move res {
+        .Ok(opt) => move opt
+        .Err(_) => .None
+    }
+}
+
+priv fn open_url_quiet(url: str) needs { ui.desktop.Host } {
+    let _: Result<(), ui.desktop.Error> = try { Result.Ok(ui.desktop.open_url(url)?) } catch { e => Result.Err(move e) }
+}
+
+priv fn build_edge_config(
+    prefs: AppPreferences,
+    app_dir: str,
+    helper_path: str,
+    auth_key: Option<str>
+) -> loyaltybase_server.EdgeConfiguration needs { std.sys.Env, std.sys.Process } {
+    let state_dir = std.path.join(app_dir, "tailscale-state")
+    let pref_sock = std.path.join(std.path.join(app_dir, "run"), "edge.sock")
+    let pid = std.sys.Process.pid()
+    let sock_path = if pref_sock.len() < 100 { pref_sock } else { "/tmp/loyaltybase-$pid.sock" }
+    let ctrl: Option<str> = if prefs.remote_access_control_url.trim().is_empty() {
+        .None
+    } else {
+        .Some(prefs.remote_access_control_url.trim())
+    }
+    loyaltybase_server.EdgeConfiguration {
+        hostname: prefs.remote_access_hostname.clone()
+        control_url: move ctrl
+        auth_key: auth_key.clone()
+        state_directory: move state_dir
+        socket_path: move sock_path
+        server_version: "2.2.1"
+        helper_path: helper_path.clone()
+        max_auto_restarts: 3
+        base_env: loyaltybase_server.capture_current_env()
+    }
+}
+
+priv fn resolve_edge_helper_path() -> str needs { std.sys.Process, std.sys.Fs } {
+    let self_opt: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
+    let self_exe = self_opt ?? ""
+    if !self_exe.is_empty() {
+        // Inside LoyaltyBase.app/Contents/MacOS/LoyaltyBase -> Contents/Helpers/loyaltybase-tsnet-edge
+        let macos_opt: Option<str> = try { Option.Some(std.path.parent(self_exe)?) } catch { NotFound => .None }
+        if macos_opt is .Some(macos_dir) {
+            let contents_opt: Option<str> = try { Option.Some(std.path.parent(macos_dir)?) } catch { NotFound => .None }
+            if contents_opt is .Some(contents_dir) {
+                let bundled = std.path.join(std.path.join(contents_dir, "Helpers"), "loyaltybase-tsnet-edge")
+                if (try { std.sys.Fs.exists(bundled)? } catch { std.sys.IoError { .. } => false }) {
+                    return bundled
+                }
+            }
+        }
+    }
+    let dev = ".build/helpers/loyaltybase-tsnet-edge"
+    if (try { std.sys.Fs.exists(dev)? } catch { std.sys.IoError { .. } => false }) {
+        return dev
+    }
+    "Contents/Helpers/loyaltybase-tsnet-edge"
+}
+
+priv fn detect_remote_access_build(helper_path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    for a in args {
+        if a == "--remote-access" { return true }
+        if a == "--no-remote-access" { return false }
+    }
+    if std.sys.Env.var("LOYALTYBASE_REMOTE_ACCESS") is .Some(v) {
+        let low = std.text.ascii_lower_str(v.trim())
+        if low == "1" || low == "true" { return true }
+        if low == "0" || low == "false" { return false }
+    }
+    try { std.sys.Fs.exists(helper_path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn notify_pipe(raw_fd: i32) needs { std.os.Libc } {
+    if raw_fd >= 0 {
+        let b: Vec<u8> = [1]
+        let _: Result<(), std.os.Errno> = try { Result.Ok(std.os.write_raw_all(raw_fd, b)?) } catch { e => Result.Err(e) }
+    }
+}
+
+priv fn drain_pipe(raw_fd: i32) needs { std.os.Libc } {
+    if raw_fd < 0 { return }
+    let scratch: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256 { scratch.push(0) }
+    let fd = std.os.from_raw(raw_fd)
+    while true {
+        let n = try { std.os.read(fd, mut scratch)? } catch { std.os.Errno { .. } => 0u64 }
+        if n == 0 { break }
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+// --- Background AI / Network Job Worker ---
+
+priv linear struct JobWorkerBundle {
+    rx: std.sync.Channel<JobRequest>
+    ev_sink: std.sync.Sink<AppEvent>
+    wake_write_fd: i32
+}
+
+priv fn run_job_worker_slot(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<JobWorkerBundle>>>
+) needs { std.os.Libc, http.Client, loyaltybase_platform_macos.LbPlatformFfi } {
+    let opt = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s, .None) }
+    std.sync.Shared.release_mutex_with(move slot) { move s =>
+        match move s {
+            .Some(b) => {
+                let JobWorkerBundle { rx, ev_sink, wake_write_fd: _ } = move b
+                std.sync.Channel.release(move rx)
+                std.sync.Sink.release(move ev_sink)
+            }
+            .None => ()
+        }
+    }
+    let .Some(bundle) = move opt else { return }
+    let JobWorkerBundle { rx, ev_sink, wake_write_fd } = move bundle
+    defer {
+        std.sync.Channel.release(move rx)
+        std.sync.Sink.release(move ev_sink)
+    }
+
+    while true {
+        let req_res: Result<JobRequest, std.sync.ChannelClosed> = try { Result.Ok(rx.recv()?) } catch { e => Result.Err(e) }
+        let .Ok(job) = move req_res else { break }
+        match move job {
+            .Shutdown => break
+            .WebImageSearch { generation, program_name, card_template, model_id, api_key, use_decision_ranking } => {
+                match gemini_search_web_images(program_name, card_template, model_id, api_key) {
+                    .Err(e) => {
+                        let msg = e.user_summary() ?? "Image search failed."
+                        let _ = ev_sink.try_send(.SearchFinished {
+                            generation
+                            candidates: []
+                            grounding_links: []
+                            ranking: []
+                            error: .Some(move msg)
+                        })
+                    }
+                    .Ok(out) => {
+                        let urls: Vec<str> = []
+                        for r in out.image_candidates {
+                            urls.push(r.image_url.clone())
+                        }
+                        let links: Vec<(str, str)> = []
+                        if out.grounding.search_suggestions_html is .Some(html) {
+                            for gl in loyaltybase_core.extract_grounding_links(html) {
+                                links.push((gl.label.clone(), gl.url.clone()))
+                            }
+                        }
+                        for src in out.grounding.citations {
+                            if links.len() < 4 {
+                                links.push((src.title.clone(), src.url.clone()))
+                            }
+                        }
+                        let downloaded = download_web_candidates(urls, 12)
+                        let ranking: Vec<loyaltybase_core.RankedCandidate> = []
+                        if downloaded.len() > 1 {
+                            let vis_inputs: Vec<loyaltybase_core.VisionImageInput> = []
+                            for i in 0..downloaded.len() {
+                                let d = downloaded[i]
+                                let b64 = std.enc.base64_str(d.prepared.data, .Standard)
+                                vis_inputs.push(loyaltybase_core.VisionImageInput {
+                                    index: i
+                                    title: d.caption.clone() ?? ""
+                                    pixel_width: d.rgba.width
+                                    pixel_height: d.rgba.height
+                                    jpeg_base64: move b64
+                                })
+                            }
+                            if gemini_rank_candidates(program_name, vis_inputs, card_template, model_id, api_key, use_decision_ranking) is .Ok(rk) {
+                                ranking = move rk
+                            }
+                        }
+                        let _ = ev_sink.try_send(.SearchFinished {
+                            generation
+                            candidates: move downloaded
+                            grounding_links: move links
+                            ranking: move ranking
+                            error: .None
+                        })
+                    }
+                }
+                notify_pipe(wake_write_fd)
+            }
+            .ExtractFields { generation, images, barcodes, detected_template, model_id, api_key } => {
+                match gemini_extract_card_fields(images, barcodes, detected_template, model_id, api_key) {
+                    .Ok(fields) => {
+                        let _ = ev_sink.try_send(.ExtractionFinished {
+                            generation
+                            fields: .Some(move fields)
+                            error: .None
+                        })
+                    }
+                    .Err(e) => {
+                        let _ = ev_sink.try_send(.ExtractionFinished {
+                            generation
+                            fields: .None
+                            error: e.user_summary()
+                        })
+                    }
+                }
+                notify_pipe(wake_write_fd)
+            }
+            .GenerateArtwork { generation, program_name, style_prompt, card_template, model_id, api_key } => {
+                match gemini_generate_artwork(program_name, style_prompt, card_template, model_id, api_key) {
+                    .Ok(gen) => {
+                        let rgba_opt = try_decode_rgba(gen.data)
+                        let prep_opt = try_prepare_image(gen.data)
+                        let _ = ev_sink.try_send(.ArtworkFinished {
+                            generation
+                            image: move rgba_opt
+                            prepared: move prep_opt
+                            caption: .Some("Generated with Gemini Artwork Studio")
+                            error: .None
+                        })
+                    }
+                    .Err(e) => {
+                        let _ = ev_sink.try_send(.ArtworkFinished {
+                            generation
+                            image: .None
+                            prepared: .None
+                            caption: .None
+                            error: e.user_summary()
+                        })
+                    }
+                }
+                notify_pipe(wake_write_fd)
+            }
+            .RestoreArtwork { generation, source, program_name, member_name, card_template, model_id, api_key } => {
+                match gemini_restore_artwork(source, program_name, member_name, card_template, model_id, api_key) {
+                    .Ok(gen) => {
+                        let rgba_opt = try_decode_rgba(gen.data)
+                        let prep_opt = try_prepare_image(gen.data)
+                        let _ = ev_sink.try_send(.ArtworkFinished {
+                            generation
+                            image: move rgba_opt
+                            prepared: move prep_opt
+                            caption: .Some("Restored with Gemini Artwork Studio")
+                            error: .None
+                        })
+                    }
+                    .Err(e) => {
+                        let _ = ev_sink.try_send(.ArtworkFinished {
+                            generation
+                            image: .None
+                            prepared: .None
+                            caption: .None
+                            error: e.user_summary()
+                        })
+                    }
+                }
+                notify_pipe(wake_write_fd)
+            }
+        }
+    }
+}
+
+priv fn release_job_slot(move slot: std.sync.Shared<std.sync.Mutex<Option<JobWorkerBundle>>>) {
+    std.sync.Shared.release_mutex_with(move slot) { move s =>
+        match move s {
+            .Some(b) => {
+                let JobWorkerBundle { rx, ev_sink, wake_write_fd: _ } = move b
+                std.sync.Channel.release(move rx)
+                std.sync.Sink.release(move ev_sink)
+            }
+            .None => ()
+        }
+    }
+}
+
+// --- Pure State Update Helpers (Testable Headlessly!) ---
+
+pub fn open_new_editor_state(mut s: AppState) {
+    let ed = EditorWindowState.new_empty()
+    ed.open = true
+    s.editor = move ed
+}
+
+pub fn open_edit_editor_state(mut s: AppState, card: loyaltybase_core.StoredCard, prep: Option<loyaltybase_core.PreparedImage>, rgba: Option<loyaltybase_core.RgbaImage>) {
+    let ed = EditorWindowState.new_empty()
+    ed.open = true
+    ed.replacing_id = .Some(card.id.clone())
+    ed.model.draft = loyaltybase_core.CardDraft {
+        program_name: card.program_name.clone()
+        member_name: card.member_name.clone()
+        card_number: card.card_number.clone()
+        expiry_month: card.expiry_month
+        expiry_year: card.expiry_year
+        note: card.note.clone()
+        template: card.template
+    }
+    ed.model.chosen = prep.clone()
+    ed.chosen_rgba = rgba.clone()
+    ed.chosen_preview_dirty = true
+    ed.program_field = make_field(card.program_name)
+    ed.member_field = make_field(card.member_name)
+    ed.number_field = make_field(card.card_number)
+    ed.month_field = make_field(if card.expiry_month is .Some(m) { "$m" } else { "" })
+    ed.year_field = make_field(if card.expiry_year is .Some(y) { "$y" } else { "" })
+    ed.note_field = make_field(card.note)
+    s.editor = move ed
+}
+
+pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
+    match move msg {
+        .SelectCard { id } => {
+            s.selected_ids = [id.clone()]
+            if s.detail_card_id != id {
+                s.detail_card_id = move id
+                s.detail_dirty = true
+            }
+            .None
+        }
+        .ToggleSelectCard { id } => {
+            if s.selected_ids.contains(id) {
+                let next: Vec<str> = []
+                for x in s.selected_ids {
+                    if x != id { next.push(x.clone()) }
+                }
+                s.selected_ids = move next
+            } else {
+                s.selected_ids.push(id.clone())
+            }
+            s.detail_dirty = true
+            .None
+        }
+        .RequestDeleteSelected => {
+            if !s.selected_ids.is_empty() {
+                s.confirm_delete = true
+            }
+            .None
+        }
+        .CancelDelete => {
+            s.confirm_delete = false
+            .None
+        }
+        .OpenNewCard => {
+            open_new_editor_state(mut s)
+            .None
+        }
+        .CloseEditor => {
+            s.editor.open = false
+            s.editor.search_gen += 1
+            s.editor.artwork_gen += 1
+            .None
+        }
+        .EditorProgramChanged { change } => {
+            s.editor.program_field.apply_change(change)
+            s.editor.model.draft.program_name = s.editor.program_field.value.clone()
+            .None
+        }
+        .EditorMemberChanged { change } => {
+            s.editor.member_field.apply_change(change)
+            s.editor.model.draft.member_name = s.editor.member_field.value.clone()
+            s.editor.chosen_preview_dirty = true
+            .None
+        }
+        .EditorNumberChanged { change } => {
+            s.editor.number_field.apply_change(change)
+            s.editor.model.draft.card_number = s.editor.number_field.value.clone()
+            s.editor.chosen_preview_dirty = true
+            .None
+        }
+        .EditorMonthChanged { change } => {
+            s.editor.month_field.apply_change(change)
+            s.editor.model.draft.expiry_month = parse_opt_i64(s.editor.month_field.value)
+            s.editor.chosen_preview_dirty = true
+            .None
+        }
+        .EditorYearChanged { change } => {
+            s.editor.year_field.apply_change(change)
+            s.editor.model.draft.expiry_year = parse_opt_i64(s.editor.year_field.value)
+            s.editor.chosen_preview_dirty = true
+            .None
+        }
+        .EditorNoteChanged { change } => {
+            s.editor.note_field.apply_change(change)
+            s.editor.model.draft.note = s.editor.note_field.value.clone()
+            .None
+        }
+        .EditorStyleChanged { change } => {
+            s.editor.style_field.apply_change(change)
+            .None
+        }
+        .EditorSetTemplate { template } => {
+            s.editor.model.draft.template = template
+            s.editor.chosen_preview_dirty = true
+            .None
+        }
+        .EditorCancelSearch => {
+            s.editor.search_gen += 1
+            s.editor.search_status = .None
+            .None
+        }
+        .EditorCancelArtwork => {
+            s.editor.artwork_gen += 1
+            s.editor.artwork_status = .None
+            .None
+        }
+        .EditorSelectSlot { url } => {
+            s.editor.model.choose(url)
+            for pair in s.editor.slot_rgbas {
+                if pair.0 == url {
+                    s.editor.chosen_rgba = .Some(pair.1.clone())
+                    s.editor.chosen_preview_dirty = true
+                    break
+                }
+            }
+            .None
+        }
+        .EditorRotate180 => {
+            if s.editor.chosen_rgba is .Some(img) {
+                let rot = img.rotated_180()
+                if rot.encode_png() is .Some(png) {
+                    s.editor.model.chosen = .Some(loyaltybase_core.PreparedImage { data: move png, file_extension: "png" })
+                }
+                s.editor.chosen_rgba = .Some(move rot)
+                s.editor.chosen_preview_dirty = true
+            }
+            .None
+        }
+        .SettingsSelectTab { tab } => {
+            s.settings.active_tab = tab
+            .None
+        }
+        .SettingsGeminiKeyChanged { change } => {
+            s.settings.gemini_key_field.apply_change(change)
+            s.settings.gemini_status = .None
+            .None
+        }
+        .SettingsToggleRevealGeminiKey => {
+            s.settings.reveal_gemini_key = !s.settings.reveal_gemini_key
+            .None
+        }
+        .SettingsHostnameChanged { change } => {
+            s.settings.hostname_field.apply_change(change)
+            .None
+        }
+        .SettingsControlUrlChanged { change } => {
+            s.settings.control_url_field.apply_change(change)
+            .None
+        }
+        .SettingsAuthKeyChanged { change } => {
+            s.settings.auth_key_field.apply_change(change)
+            s.settings.auth_key_status = .None
+            .None
+        }
+        .SettingsToggleRevealAuthKey => {
+            s.settings.reveal_auth_key = !s.settings.reveal_auth_key
+            .None
+        }
+        .SettingsToggleAdvanced => {
+            s.settings.show_advanced = !s.settings.show_advanced
+            .None
+        }
+        .SettingsRequestSignOut => {
+            s.settings.confirm_sign_out = true
+            .None
+        }
+        .SettingsCancelSignOut => {
+            s.settings.confirm_sign_out = false
+            .None
+        }
+        .SettingsRequestRevoke { id, name } => {
+            s.settings.pending_revoke_id = .Some(move id)
+            s.settings.pending_revoke_name = move name
+            .None
+        }
+        .SettingsCancelRevoke => {
+            s.settings.pending_revoke_id = .None
+            s.settings.pending_revoke_name = ""
+            .None
+        }
+        .CloseSettings => {
+            s.settings.open = false
+            .None
+        }
+        .WindowClosed { id } => {
+            match id {
+                .Main => s.main_open = false
+                .Editor => s.editor.open = false
+                .CameraScan => s.camera.open = false
+                .Settings => s.settings.open = false
+                .PairDevice => s.pairing.open = false
+            }
+            .None
+        }
+        other => .Some(move other)
+    }
+}
+
+priv fn sync_status_bar(s: AppState, wake_write_fd: i32) needs { loyaltybase_platform_macos.LbPlatformFfi } {
+    if !s.remote_access_enabled_build {
+        loyaltybase_platform_macos.set_status_bar(false, loyaltybase_platform_macos.StatusBarState {
+            symbol: "creditcard", summary: "", endpoint_url: "", is_running: false, needs_login: false, https_disabled: false, is_enabled: false, can_serve: false
+        }, wake_write_fd)
+        return
+    }
+    let (sym, sum, ep, is_run, need_l, https_d) = match s.edge_status {
+        .Running { info } => ("creditcard.fill", "LoyaltyBase Server: Online", info.base_url() ?? "", true, false, false)
+        .Starting => ("dot.radiowaves.left.and.right", "LoyaltyBase Server: Starting…", "", false, false, false)
+        .NeedsLogin { .. } => ("exclamationmark.triangle.fill", "Tailscale Sign-In Required", "", false, true, false)
+        .HttpsDisabled { .. } => ("exclamationmark.triangle.fill", "Enable Tailscale HTTPS", "", false, false, true)
+        .HelperMissing { .. } => ("exclamationmark.triangle.fill", "Tailscale Helper Missing", "", false, false, false)
+        .Failed { .. } => ("exclamationmark.triangle.fill", "LoyaltyBase Server: Error", "", false, false, false)
+        .Stopped => ("creditcard", "LoyaltyBase Server: Stopped", "", false, false, false)
+    }
+    loyaltybase_platform_macos.set_status_bar(s.prefs.show_menu_bar_extra, loyaltybase_platform_macos.StatusBarState {
+        symbol: sym
+        summary: sum
+        endpoint_url: move ep
+        is_running: is_run
+        needs_login: need_l
+        https_disabled: https_d
+        is_enabled: s.prefs.remote_access_enabled
+        can_serve: !s.store_failed
+    }, wake_write_fd)
+}
+
+priv fn sync_window_textures(
+    mut runner: ui.app.Runner<WinId, Msg>,
+    mut s: AppState,
+    store: loyaltybase_server.SharedCardStore
+) needs { ui.WindowHost, std.sys.Fs, loyaltybase_platform_macos.LbPlatformFfi } {
+    // 1. Main window thumbnails & detail preview
+    if s.main_open && (s.thumbs_dirty || s.detail_dirty) {
+        let cards_snap = s.cards.clone()
+        let need_thumbs = s.thumbs_dirty
+        let primary_opt = s.primary_selected_card()
+        let need_detail = s.detail_dirty
+        let tpl = s.selected_print_template()
+        let _ = runner.with_window(.Main) { mut w =>
+            if need_thumbs {
+                for c in cards_snap {
+                    if !s.thumb_imgs.contains(c.id) {
+                        let path = store.with { mut st => st.image_path(c.image_filename) }
+                        let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option.None }
+                        if raw_opt is .Some(raw) {
+                            if try_decode_rgba(raw) is .Some(rgba) {
+                                let thumb = rgba.resize_bilinear(104, 66, false)
+                                let id = w.upload_image(thumb.pixels, thumb.width, thumb.height)
+                                s.thumb_imgs.insert(c.id.clone(), id)
+                            }
+                        }
+                    }
+                }
+                s.thumbs_dirty = false
+            }
+            if need_detail {
+                if primary_opt is .Some(card) {
+                    let path = store.with { mut st => st.image_path(card.image_filename) }
+                    let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option.None }
+                    if raw_opt is .Some(raw) {
+                        if try_decode_rgba(raw) is .Some(art) {
+                            let face = loyaltybase_platform_macos.CardFace {
+                                artwork: move art
+                                member_name: card.member_name.clone()
+                                expiry_display: card.expiry_display()
+                                display_number: card.display_number()
+                                template: card.template
+                            }
+                            if try_render_card(face, 8.0, tpl) is .Some(rendered) {
+                                let next_id = match s.detail_img {
+                                    .Some(old) => w.replace_image(old, rendered.pixels, rendered.width, rendered.height)
+                                    .None => w.upload_image(rendered.pixels, rendered.width, rendered.height)
+                                }
+                                s.detail_img = .Some(next_id)
+                            }
+                        }
+                    }
+                }
+                s.detail_dirty = false
+            }
+        }
+    }
+
+    // 2. Editor window preview & candidate slots
+    if s.editor.open && (s.editor.chosen_preview_dirty || s.editor.slots_dirty) {
+        let tpl = s.selected_print_template()
+        let _ = runner.with_window(.Editor) { mut w =>
+            if s.editor.chosen_preview_dirty {
+                if s.editor.chosen_rgba is .Some(art) {
+                    let exp: Option<str> = if s.editor.model.draft.expiry_month is .Some(m) && s.editor.model.draft.expiry_year is .Some(y) {
+                        .Some(loyaltybase_core.expiry_display(m, y))
+                    } else { .None }
+                    let face = loyaltybase_platform_macos.CardFace {
+                        artwork: art.clone()
+                        member_name: s.editor.model.draft.member_name.clone()
+                        expiry_display: move exp
+                        display_number: s.editor.model.draft.card_number.trim()
+                        template: s.editor.model.draft.template
+                    }
+                    if try_render_card(face, 6.0, tpl) is .Some(rendered) {
+                        let next_id = match s.editor.chosen_preview_img {
+                            .Some(old) => w.replace_image(old, rendered.pixels, rendered.width, rendered.height)
+                            .None => w.upload_image(rendered.pixels, rendered.width, rendered.height)
+                        }
+                        s.editor.chosen_preview_img = .Some(next_id)
+                    }
+                }
+                s.editor.chosen_preview_dirty = false
+            }
+            if s.editor.slots_dirty {
+                for pair in s.editor.slot_rgbas {
+                    if !s.editor.slot_imgs.contains(pair.0) {
+                        let th = pair.1.resize_bilinear(188, 120, false)
+                        let img_id = w.upload_image(th.pixels, th.width, th.height)
+                        s.editor.slot_imgs.insert(pair.0.clone(), img_id)
+                    }
+                }
+                s.editor.slots_dirty = false
+            }
+        }
+    }
+
+    // 3. Camera live frame & review preview
+    if s.camera.open && (s.camera.live_dirty || s.camera.review_dirty) {
+        let _ = runner.with_window(.CameraScan) { mut w =>
+            if s.camera.live_dirty {
+                if s.camera.live_rgba is .Some(frame) {
+                    let preview = if frame.width > 960 { frame.resize_bilinear(960, (frame.height * 960) / frame.width, false) } else { frame.clone() }
+                    let next_id = match s.camera.live_img {
+                        .Some(old) => w.replace_image(old, preview.pixels, preview.width, preview.height)
+                        .None => w.upload_image(preview.pixels, preview.width, preview.height)
+                    }
+                    s.camera.live_img = .Some(next_id)
+                }
+                s.camera.live_dirty = false
+            }
+            if s.camera.review_dirty {
+                if s.camera.review_artwork is .Some(art) {
+                    let num = if !s.camera.review_barcodes.is_empty() { s.camera.review_barcodes[0].clone() } else { "" }
+                    let face = loyaltybase_platform_macos.CardFace {
+                        artwork: art.clone()
+                        member_name: ""
+                        expiry_display: .None
+                        display_number: move num
+                        template: s.camera.review_template
+                    }
+                    if try_render_card(face, 6.0, loyaltybase_core.PrintTemplate.default()) is .Some(rendered) {
+                        let next_id = match s.camera.review_img {
+                            .Some(old) => w.replace_image(old, rendered.pixels, rendered.width, rendered.height)
+                            .None => w.upload_image(rendered.pixels, rendered.width, rendered.height)
+                        }
+                        s.camera.review_img = .Some(next_id)
+                    }
+                }
+                s.camera.review_dirty = false
+            }
+        }
+    }
+
+    // 4. Pair iOS Device QR matrix
+    if s.pairing.open && s.pairing.qr_dirty {
+        let _ = runner.with_window(.PairDevice) { mut w =>
+            if render_qr_matrix_rgba(s.pairing.uri_string, 240) is .Some(qr) {
+                let next_id = match s.pairing.qr_img {
+                    .Some(old) => w.replace_image(old, qr.pixels, qr.width, qr.height)
+                    .None => w.upload_image(qr.pixels, qr.width, qr.height)
+                }
+                s.pairing.qr_img = .Some(next_id)
+            }
+            s.pairing.qr_dirty = false
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        http.DnsLookup,
+        http.tls.Live,
+        http.Client.Live,
+        ui.WindowHost,
+        ui.desktop.Host.Live,
+        ui.desktop.CredentialHost.Live,
+        loyaltybase_platform_macos.LbPlatformFfi,
+        loyaltybase_server.PosixServerFfi,
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let app_dir = app_support_directory()
+        let prefs = load_preferences(app_dir)
+        let helper_path = resolve_edge_helper_path()
+        let remote_build = detect_remote_access_build(helper_path)
+
+        let pair_res: Result<(std.os.Fd, std.os.Fd), std.os.Errno> = try { Result.Ok(std.os.unix_pair_nonblocking()?) } catch { e => Result.Err(e) }
+        let (wake_read_raw, wake_write_raw) = match move pair_res {
+            .Ok((r_fd, w_fd)) => (std.os.into_raw(move r_fd), std.os.into_raw(move w_fd))
+            .Err(_) => return 2
+        }
+        defer {
+            std.os.close_quiet(std.os.from_raw(wake_read_raw))
+            std.os.close_quiet(std.os.from_raw(wake_write_raw))
+        }
+
+        let open_res: Result<loyaltybase_core.CardStore, loyaltybase_core.CardStoreError> = try {
+            Result.Ok(loyaltybase_core.CardStore.open(app_dir)?)
+        } catch {
+            ce => Result.Err(move ce)
+        }
+
+        let raw_store = match move open_res {
+            .Ok(st) => st
+            .Err(ce) => {
+                // Fallback to an in-memory/temp store so we can still display the schema error message cleanly.
+                let fallback_dir = "/tmp/loyaltybase-fallback"
+                let fb_res: Result<loyaltybase_core.CardStore, loyaltybase_core.CardStoreError> = try {
+                    Result.Ok(loyaltybase_core.CardStore.open(fallback_dir)?)
+                } catch { e => Result.Err(move e) }
+                let .Ok(fb) = move fb_res else { return 1 }
+                let msg = match ce {
+                    .NewerDatabaseSchema { .. } => loyaltybase_core.COPY_STORE_NEWER_SCHEMA
+                    _ => loyaltybase_core.COPY_STORE_LOAD_FAILED
+                }
+                let _ = std.sys.Stdio.eprintln("LoyaltyBase store error: $msg")
+                fb
+            }
+        }
+        let store = loyaltybase_server.SharedCardStore.new(move raw_store)
+        defer store.release()
+
+        let pairing = loyaltybase_server.PairingManager.new()
+        defer pairing.release()
+        let broadcaster = loyaltybase_server.SyncEventBroadcaster.new()
+        defer broadcaster.release()
+
+        let sup = loyaltybase_server.EdgeSupervisor.new(store, pairing, broadcaster, wake_write_raw)
+        defer sup.release()
+        let sup_slot = std.sync.Shared.new_mutex(Option.Some(sup.share()))
+        defer loyaltybase_server.release_supervisor_slot(move sup_slot)
+
+        let job_ch = std.sync.Channel.new<JobRequest>(32)
+        let job_sink = job_ch.sink()
+        defer std.sync.Sink.release(move job_sink)
+        let ev_ch = std.sync.Channel.new<AppEvent>(64)
+        let ev_sink = ev_ch.sink()
+        let job_slot = std.sync.Shared.new_mutex(Option.Some(JobWorkerBundle {
+            rx: move job_ch
+            ev_sink: move ev_sink
+            wake_write_fd: wake_write_raw
+        }))
+        defer release_job_slot(move job_slot)
+        defer std.sync.Channel.release(move ev_ch)
+
+        let init_cards = try_all_cards(store) ?? []
+        let init_devices = try_paired_devices(store) ?? []
+        let init_owner = try_owner_login(store)
+        let init_sel: Vec<str> = if !init_cards.is_empty() { [init_cards[0].id.clone()] } else { [] }
+        let init_detail_id = if !init_cards.is_empty() { init_cards[0].id.clone() } else { "" }
+
+        let key_res = resolve_effective_gemini_key()
+        let has_key = key_res is .Some(_)
+        let key_src = match key_res {
+            .Some(k) => k.source
+            .None => ""
+        }
+
+        let state = AppState {
+            main_open: true
+            remote_access_enabled_build: remote_build
+            app_dir: app_dir.clone()
+            prefs: prefs.clone()
+            cards: move init_cards
+            selected_ids: move init_sel
+            has_gemini_key: has_key
+            gemini_key_source: move key_src
+            detail_card_id: move init_detail_id
+            paired_devices: move init_devices
+            owner_login: move init_owner
+            editor: EditorWindowState.new_empty()
+            camera: CameraWindowState {}
+            settings: SettingsWindowState {}
+            pairing: PairWindowState {}
+            wake_read_fd: wake_read_raw
+        }
+
+        scope {
+            let sup_task = fork {
+                let s = sup_slot.share()
+                loyaltybase_server.run_supervisor_slot(move s)
+            }
+            let job_task = fork {
+                let js = job_slot.share()
+                run_job_worker_slot(move js)
+            }
+
+            if remote_build && state.prefs.remote_access_enabled {
+                let ak = keychain_read(TAILSCALE_AUTHKEY_ACCOUNT)
+                let cfg = build_edge_config(state.prefs, app_dir, helper_path, ak)
+                sup.request_start(cfg)
+            }
+            sync_status_bar(state, wake_write_raw)
+
+            let runner = ui.app.Runner.open<WinId, Msg>()
+            defer runner.close()
+            if remote_build && state.prefs.remote_access_enabled {
+                runner.set_quit_policy(.Explicit)
+            } else {
+                runner.set_quit_policy(.LastWindowClosed)
+            }
+
+            while runner.next(
+                mut state,
+                declare_shell,
+                draw_window,
+                { mut s, move msg, mut cmds =>
+                    let remaining = apply_pure_ui_msg(mut s, move msg)
+                    let .Some(eff) = move remaining else { return }
+                    match move eff {
+                        .RequestQuit => {
+                            cmds.quit()
+                        }
+                        .ReloadLibrary => {
+                            if try_all_cards(store) is .Some(cs) {
+                                s.cards = move cs
+                                s.thumbs_dirty = true
+                                s.detail_dirty = true
+                            }
+                        }
+                        .OpenEditCard { id } => {
+                            let card_res: Result<Option<loyaltybase_core.StoredCard>, loyaltybase_core.CardStoreError> = try {
+                                Result.Ok(store.with { mut st => st.card_by_id(id)? }?)
+                            } catch { e => Result.Err(move e) }
+                            if card_res is .Ok(.Some(card)) {
+                                let path = store.with { mut st => st.image_path(card.image_filename) }
+                                let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+                                let prep_opt: Option<loyaltybase_core.PreparedImage> = if raw_opt is .Some(raw) {
+                                    try_prepare_image(raw)
+                                } else { .None }
+                                let rgba_opt: Option<loyaltybase_core.RgbaImage> = if prep_opt is .Some(p) {
+                                    try_decode_rgba(p.data)
+                                } else { .None }
+                                open_edit_editor_state(mut s, card, prep_opt, rgba_opt)
+                            }
+                        }
+                        .MoveCardUp { id } => {
+                            let idx_opt: Option<u64> = .None
+                            for i in 0..s.cards.len() {
+                                if s.cards[i].id == id { idx_opt = .Some(i); break }
+                            }
+                            if idx_opt is .Some(idx) && idx > 0 {
+                                let ids: Vec<str> = []
+                                for c in s.cards { ids.push(c.id.clone()) }
+                                let prev = ids[idx - 1].clone()
+                                ids[idx - 1] = ids[idx].clone()
+                                ids[idx] = move prev
+                                let rev_res: Result<Option<i64>, loyaltybase_core.CardStoreError> = try {
+                                    Result.Ok(store.with { mut st => st.reorder_cards(ids)? }?)
+                                } catch { e => Result.Err(move e) }
+                                if rev_res is .Ok(.Some(rev)) {
+                                    broadcaster.broadcast(rev)
+                                    if try_all_cards(store) is .Some(cs) {
+                                        s.cards = move cs
+                                    }
+                                }
+                            }
+                        }
+                        .MoveCardDown { id } => {
+                            let idx_opt: Option<u64> = .None
+                            for i in 0..s.cards.len() {
+                                if s.cards[i].id == id { idx_opt = .Some(i); break }
+                            }
+                            if idx_opt is .Some(idx) && idx + 1 < s.cards.len() {
+                                let ids: Vec<str> = []
+                                for c in s.cards { ids.push(c.id.clone()) }
+                                let next = ids[idx + 1].clone()
+                                ids[idx + 1] = ids[idx].clone()
+                                ids[idx] = move next
+                                let rev_res: Result<Option<i64>, loyaltybase_core.CardStoreError> = try {
+                                    Result.Ok(store.with { mut st => st.reorder_cards(ids)? }?)
+                                } catch { e => Result.Err(move e) }
+                                if rev_res is .Ok(.Some(rev)) {
+                                    broadcaster.broadcast(rev)
+                                    if try_all_cards(store) is .Some(cs) {
+                                        s.cards = move cs
+                                    }
+                                }
+                            }
+                        }
+                        .ConfirmDelete => {
+                            s.confirm_delete = false
+                            let ids = s.selected_ids.clone()
+                            let rev_res: Result<Option<i64>, loyaltybase_core.CardStoreError> = try {
+                                Result.Ok(store.with { mut st => st.delete_cards(ids)? }?)
+                            } catch { e => Result.Err(move e) }
+                            if rev_res is .Ok(.Some(rev)) {
+                                broadcaster.broadcast(rev)
+                                if try_all_cards(store) is .Some(cs) {
+                                    s.cards = move cs
+                                    s.selected_ids = if !s.cards.is_empty() { [s.cards[0].id.clone()] } else { [] }
+                                    s.detail_card_id = if !s.cards.is_empty() { s.cards[0].id.clone() } else { "" }
+                                    s.detail_dirty = true
+                                }
+                            }
+                        }
+                        .PrintSelected => {
+                            let sel = s.selected_cards()
+                            let faces: Vec<loyaltybase_platform_macos.CardFace> = []
+                            for c in sel {
+                                let path = store.with { mut st => st.image_path(c.image_filename) }
+                                let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+                                if raw_opt is .Some(raw) {
+                                    if try_decode_rgba(raw) is .Some(art) {
+                                        faces.push(loyaltybase_platform_macos.CardFace {
+                                            artwork: move art
+                                            member_name: c.member_name.clone()
+                                            expiry_display: c.expiry_display()
+                                            display_number: c.display_number()
+                                            template: c.template
+                                        })
+                                    }
+                                }
+                            }
+                            if !faces.is_empty() {
+                                let init_tpl = s.selected_print_template()
+                                let out_res: Result<loyaltybase_platform_macos.PrintPanelOutcome, loyaltybase_platform_macos.PlatformError> = try {
+                                    Result.Ok(loyaltybase_platform_macos.present_print_panel(faces, init_tpl)?)
+                                } catch { e => Result.Err(move e) }
+                                if out_res is .Ok(out) {
+                                    if !out.selected_template_id.is_empty() {
+                                        s.prefs.selected_print_template_id = out.selected_template_id
+                                        save_preferences(s.app_dir, s.prefs)
+                                        s.detail_dirty = true
+                                    }
+                                }
+                            }
+                        }
+                        .EditorPickFile => {
+                            let opts = ui.desktop.OpenFileOptions {
+                                title: .Some("Choose Card Image")
+                                allowed_extensions: ["png", "jpg", "jpeg", "webp", "heic", "tif", "tiff", "gif", "pdf"]
+                            }
+                            let paths_res: Result<Option<Vec<str>>, ui.desktop.Error> = try {
+                                Result.Ok(ui.desktop.open_files(opts)?)
+                            } catch { e => Result.Err(move e) }
+                            if paths_res is .Ok(.Some(paths)) {
+                                if !paths.is_empty() {
+                                    let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(paths[0])?) } catch { std.sys.IoError { .. } => .None }
+                                    if raw_opt is .Some(raw) {
+                                        if try_decode_rgba(raw) is .Some(img) {
+                                            if loyaltybase_platform_macos.extract_card_from_photo(img) is .Some(cap) {
+                                                if cap.artwork.encode_png() is .Some(png) {
+                                                    s.editor.model.chosen = .Some(loyaltybase_core.PreparedImage { data: move png, file_extension: "png" })
+                                                }
+                                                s.editor.chosen_rgba = .Some(cap.artwork.clone())
+                                                if !cap.barcodes.is_empty() && s.editor.model.draft.card_number.trim().is_empty() {
+                                                    s.editor.model.draft.card_number = cap.barcodes[0].clone()
+                                                    s.editor.number_field = make_field(cap.barcodes[0])
+                                                    s.editor.model.draft.template = cap.detected_template
+                                                }
+                                                s.editor.scan_status = .Some("Rectified physical card photo")
+                                                if resolve_effective_gemini_key() is .Some(kr) {
+                                                    s.editor.scan_gen += 1
+                                                    let _ = job_sink.try_send(.ExtractFields {
+                                                        generation: s.editor.scan_gen
+                                                        images: [cap.rectified_card]
+                                                        barcodes: cap.barcodes
+                                                        detected_template: .Some(cap.detected_template)
+                                                        model_id: s.prefs.gemini_vision_model_id.clone()
+                                                        api_key: kr.key
+                                                    })
+                                                }
+                                            } else {
+                                                if try_prepare_image(raw) is .Some(prep) {
+                                                    s.editor.model.chosen = .Some(move prep)
+                                                }
+                                                s.editor.chosen_rgba = .Some(move img)
+                                            }
+                                            s.editor.chosen_preview_dirty = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .EditorPasteImage => {
+                            let png_res: Result<Option<Vec<u8>>, ui.desktop.Error> = try {
+                                Result.Ok(ui.desktop.clipboard_read_png()?)
+                            } catch { e => Result.Err(move e) }
+                            if png_res is .Ok(.Some(png)) {
+                                if try_decode_rgba(png) is .Some(img) {
+                                    s.editor.model.chosen = .Some(loyaltybase_core.PreparedImage { data: move png, file_extension: "png" })
+                                    s.editor.chosen_rgba = .Some(move img)
+                                    s.editor.chosen_preview_dirty = true
+                                }
+                            }
+                        }
+                        .EditorOpenCamera => {
+                            s.camera = CameraWindowState {}
+                            s.camera.open = true
+                            s.camera.devices = loyaltybase_platform_macos.camera_list_devices()
+                            let pref: Option<str> = if s.prefs.camera_scanner_device_id.is_empty() { .None } else { .Some(s.prefs.camera_scanner_device_id.clone()) }
+                            loyaltybase_platform_macos.camera_start(pref, wake_write_raw)
+                        }
+                        .EditorStartSearch => {
+                            let kr_opt = resolve_effective_gemini_key()
+                            let .Some(kr) = move kr_opt else {
+                                s.editor.ai_notice = .Some(loyaltybase_core.COPY_TOKEN_MISSING)
+                                return
+                            }
+                            let prog = s.editor.model.draft.program_name.trim()
+                            if prog.is_empty() { return }
+                            s.editor.search_gen += 1
+                            s.editor.search_status = .Some("Searching web for $prog card graphics…")
+                            s.editor.ai_notice = .None
+                            let _ = job_sink.try_send(.WebImageSearch {
+                                generation: s.editor.search_gen
+                                program_name: move prog
+                                card_template: s.editor.model.draft.template
+                                model_id: s.prefs.gemini_vision_model_id.clone()
+                                api_key: kr.key
+                                use_decision_ranking: s.prefs.gemini_use_decision_ranking
+                            })
+                        }
+                        .EditorStartGenerate => {
+                            let kr_opt = resolve_effective_gemini_key()
+                            let .Some(kr) = move kr_opt else {
+                                s.editor.ai_notice = .Some(loyaltybase_core.COPY_GEMINI_KEY_MISSING_ARTWORK)
+                                return
+                            }
+                            let prog = s.editor.model.draft.program_name.trim()
+                            if prog.is_empty() { return }
+                            s.editor.artwork_gen += 1
+                            s.editor.artwork_status = .Some("Generating custom card artwork with Gemini…")
+                            s.editor.ai_notice = .None
+                            let _ = job_sink.try_send(.GenerateArtwork {
+                                generation: s.editor.artwork_gen
+                                program_name: move prog
+                                style_prompt: s.editor.style_field.value.clone()
+                                card_template: s.editor.model.draft.template
+                                model_id: s.prefs.gemini_image_model_id.clone()
+                                api_key: kr.key
+                            })
+                        }
+                        .EditorStartRestore => {
+                            let kr_opt = resolve_effective_gemini_key()
+                            let .Some(kr) = move kr_opt else {
+                                s.editor.ai_notice = .Some(loyaltybase_core.COPY_GEMINI_KEY_MISSING_ARTWORK)
+                                return
+                            }
+                            let .Some(src) = s.editor.chosen_rgba else { return }
+                            s.editor.artwork_gen += 1
+                            s.editor.artwork_status = .Some("Restoring card artwork with Gemini…")
+                            s.editor.ai_notice = .None
+                            let _ = job_sink.try_send(.RestoreArtwork {
+                                generation: s.editor.artwork_gen
+                                source: src.clone()
+                                program_name: s.editor.model.draft.program_name.clone()
+                                member_name: s.editor.model.draft.member_name.clone()
+                                card_template: s.editor.model.draft.template
+                                model_id: s.prefs.gemini_image_model_id.clone()
+                                api_key: kr.key
+                            })
+                        }
+                        .EditorOpenUrl { url } => {
+                            open_url_quiet(url)
+                        }
+                        .EditorSave => {
+                            if !s.editor.model.can_save() {
+                                s.editor.save_message = s.editor.model.validation_message()
+                                return
+                            }
+                            let draft = s.editor.model.draft.clone()
+                            let replacing_id = s.editor.replacing_id.clone()
+                            let chosen_opt = s.editor.model.chosen.clone()
+                            let save_res: Result<(str, i64), loyaltybase_core.CardStoreError> = if chosen_opt is .Some(prep) {
+                                try {
+                                    Result.Ok(store.with { mut st => st.save_with_prepared_image(draft, prep, replacing_id.clone())? }?)
+                                } catch { ce => Result.Err(move ce) }
+                            } else if replacing_id is .Some(rid) {
+                                try {
+                                    Result.Ok(store.with { mut st => st.save_keeping_existing_image(draft, rid, true)? }?)
+                                } catch { ce => Result.Err(move ce) }
+                            } else {
+                                Result.Err(.InvalidDraft { message: loyaltybase_core.COPY_NO_IMAGES })
+                            }
+                            match move save_res {
+                                .Ok((saved_id, rev)) => {
+                                    broadcaster.broadcast(rev)
+                                    s.editor.open = false
+                                    if try_all_cards(store) is .Some(cs) {
+                                        s.cards = move cs
+                                    }
+                                    s.selected_ids = [saved_id.clone()]
+                                    s.detail_card_id = move saved_id
+                                    s.thumbs_dirty = true
+                                    s.detail_dirty = true
+                                }
+                                .Err(.InvalidDraft { message }) => s.editor.save_message = .Some(move message)
+                                .Err(_) => s.editor.save_message = .Some(loyaltybase_core.COPY_SAVE_FAILED)
+                            }
+                        }
+                        .CloseCamera => {
+                            loyaltybase_platform_macos.camera_stop()
+                            s.camera.open = false
+                        }
+                        .CameraSelectDevice { id } => {
+                            s.prefs.camera_scanner_device_id = id.clone()
+                            save_preferences(s.app_dir, s.prefs)
+                            s.camera.active_device_id = id.clone()
+                            loyaltybase_platform_macos.camera_select_device(id)
+                        }
+                        .CameraManualCapture => {
+                            if s.camera.live_rgba is .Some(frame) {
+                                if loyaltybase_platform_macos.extract_card_from_photo(frame) is .Some(cap) {
+                                    s.camera.review_artwork = .Some(move cap.artwork)
+                                    s.camera.review_rectified = .Some(move cap.rectified_card)
+                                    if !s.camera.artwork_only {
+                                        s.camera.review_barcodes = move cap.barcodes
+                                        s.camera.review_template = cap.detected_template
+                                    } else {
+                                        s.camera.review_barcodes = s.camera.preserved_barcodes.clone()
+                                        s.camera.review_template = s.camera.preserved_template
+                                    }
+                                } else {
+                                    s.camera.review_artwork = .Some(frame.clone())
+                                    s.camera.review_rectified = .Some(frame.clone())
+                                    let codes = loyaltybase_platform_macos.vision_locate_barcodes(frame)
+                                    if !s.camera.artwork_only && !codes.is_empty() {
+                                        s.camera.review_barcodes = [codes[0].payload.clone()]
+                                        s.camera.review_template = codes[0].template
+                                    }
+                                }
+                                s.camera.review_dirty = true
+                            }
+                        }
+                        .CameraRetake => {
+                            s.camera.review_artwork = .None
+                            s.camera.review_rectified = .None
+                            s.camera.review_dirty = false
+                        }
+                        .CameraRotateReview180 => {
+                            if s.camera.review_artwork is .Some(art) {
+                                s.camera.review_artwork = .Some(art.rotated_180())
+                                s.camera.review_dirty = true
+                            }
+                        }
+                        .CameraScanFrontSide => {
+                            s.camera.preserved_barcodes = s.camera.review_barcodes.clone()
+                            s.camera.preserved_template = s.camera.review_template
+                            s.camera.artwork_only = true
+                            s.camera.review_artwork = .None
+                            s.camera.review_rectified = .None
+                        }
+                        .CameraUseCapture => {
+                            if s.camera.review_artwork is .Some(art) {
+                                if art.encode_png() is .Some(png) {
+                                    s.editor.model.chosen = .Some(loyaltybase_core.PreparedImage { data: move png, file_extension: "png" })
+                                }
+                                s.editor.chosen_rgba = .Some(art.clone())
+                                if !s.camera.review_barcodes.is_empty() {
+                                    s.editor.model.draft.card_number = s.camera.review_barcodes[0].clone()
+                                    s.editor.number_field = make_field(s.camera.review_barcodes[0])
+                                    s.editor.model.draft.template = s.camera.review_template
+                                }
+                                if resolve_effective_gemini_key() is .Some(kr) {
+                                    if s.camera.review_rectified is .Some(rect_card) {
+                                        s.editor.scan_gen += 1
+                                        let _ = job_sink.try_send(.ExtractFields {
+                                            generation: s.editor.scan_gen
+                                            images: [rect_card.clone()]
+                                            barcodes: s.camera.review_barcodes.clone()
+                                            detected_template: .Some(s.camera.review_template)
+                                            model_id: s.prefs.gemini_vision_model_id.clone()
+                                            api_key: kr.key
+                                        })
+                                    }
+                                }
+                                s.editor.chosen_preview_dirty = true
+                            }
+                            loyaltybase_platform_macos.camera_stop()
+                            s.camera.open = false
+                        }
+                        .CameraTick => {
+                            if s.camera.open && s.camera.review_artwork is .None {
+                                let cs = loyaltybase_platform_macos.camera_poll_state()
+                                s.camera.availability = cs.availability
+                                if cs.active_device is .Some(d) {
+                                    s.camera.active_device_id = d.id
+                                }
+                                if loyaltybase_platform_macos.camera_copy_latest_frame(s.camera.last_seq) is .Some(fr) {
+                                    s.camera.last_seq = fr.sequence
+                                    s.camera.live_rgba = .Some(move fr.image)
+                                    s.camera.live_dirty = true
+                                }
+                            }
+                        }
+                        .OpenSettings => {
+                            s.settings.open = true
+                            s.settings.gemini_key_field = make_field(keychain_read(GEMINI_KEY_ACCOUNT) ?? "")
+                            s.settings.hostname_field = make_field(s.prefs.remote_access_hostname)
+                            s.settings.control_url_field = make_field(s.prefs.remote_access_control_url)
+                            s.settings.auth_key_field = make_field(keychain_read(TAILSCALE_AUTHKEY_ACCOUNT) ?? "")
+                            if try_paired_devices(store) is .Some(ds) {
+                                s.paired_devices = move ds
+                            }
+                        }
+                        .SettingsSaveGeminiKey => {
+                            let err = keychain_save(GEMINI_KEY_ACCOUNT, s.settings.gemini_key_field.value)
+                            let kr = resolve_effective_gemini_key()
+                            s.has_gemini_key = kr is .Some(_)
+                            s.settings.gemini_status = match move err {
+                                .Some(e) => .Some(move e)
+                                .None => .Some(if s.settings.gemini_key_field.value.trim().is_empty() { "Key removed." } else { "Saved to Keychain." })
+                            }
+                        }
+                        .SettingsPickVisionModel { idx } => {
+                            let ms = loyaltybase_core.gemini_vision_models()
+                            if idx < ms.len() {
+                                s.prefs.gemini_vision_model_id = ms[idx].id.clone()
+                                save_preferences(s.app_dir, s.prefs)
+                            }
+                        }
+                        .SettingsPickImageModel { idx } => {
+                            let ms = loyaltybase_core.gemini_image_models()
+                            if idx < ms.len() {
+                                s.prefs.gemini_image_model_id = ms[idx].id.clone()
+                                save_preferences(s.app_dir, s.prefs)
+                            }
+                        }
+                        .SettingsToggleDecisionRanking => {
+                            s.prefs.gemini_use_decision_ranking = !s.prefs.gemini_use_decision_ranking
+                            save_preferences(s.app_dir, s.prefs)
+                        }
+                        .SettingsToggleRemoteAccess => {
+                            s.prefs.remote_access_enabled = !s.prefs.remote_access_enabled
+                            if s.prefs.remote_access_enabled && !s.prefs.has_explicit_menu_bar_pref {
+                                s.prefs.show_menu_bar_extra = true
+                            }
+                            save_preferences(s.app_dir, s.prefs)
+                            if s.prefs.remote_access_enabled {
+                                let ak = keychain_read(TAILSCALE_AUTHKEY_ACCOUNT)
+                                sup.request_start(build_edge_config(s.prefs, s.app_dir, helper_path, ak))
+                            } else {
+                                sup.request_stop()
+                            }
+                            sync_status_bar(s, wake_write_raw)
+                        }
+                        .SettingsToggleMenuBar => {
+                            s.prefs.show_menu_bar_extra = !s.prefs.show_menu_bar_extra
+                            s.prefs.has_explicit_menu_bar_pref = true
+                            save_preferences(s.app_dir, s.prefs)
+                            sync_status_bar(s, wake_write_raw)
+                        }
+                        .SettingsApplyRemoteConnection => {
+                            let h = s.settings.hostname_field.value.trim()
+                            s.prefs.remote_access_hostname = if h.is_empty() { "loyaltybase" } else { h }
+                            s.prefs.remote_access_control_url = s.settings.control_url_field.value.trim()
+                            save_preferences(s.app_dir, s.prefs)
+                            if s.prefs.remote_access_enabled {
+                                let ak = keychain_read(TAILSCALE_AUTHKEY_ACCOUNT)
+                                sup.request_start(build_edge_config(s.prefs, s.app_dir, helper_path, ak))
+                            }
+                        }
+                        .SettingsSaveAuthKey => {
+                            let err = keychain_save(TAILSCALE_AUTHKEY_ACCOUNT, s.settings.auth_key_field.value)
+                            s.settings.auth_key_status = match move err {
+                                .Some(e) => .Some(move e)
+                                .None => .Some(if s.settings.auth_key_field.value.trim().is_empty() { "Auth key removed." } else { "Auth key saved to Keychain." })
+                            }
+                        }
+                        .SettingsRestartServer => {
+                            if s.prefs.remote_access_enabled {
+                                let ak = keychain_read(TAILSCALE_AUTHKEY_ACCOUNT)
+                                sup.request_start(build_edge_config(s.prefs, s.app_dir, helper_path, ak))
+                            }
+                        }
+                        .SettingsConfirmSignOut => {
+                            s.settings.confirm_sign_out = false
+                            let ak = keychain_read(TAILSCALE_AUTHKEY_ACCOUNT)
+                            let cfg = build_edge_config(s.prefs, s.app_dir, helper_path, ak)
+                            let _: Result<(), loyaltybase_server.EdgeSupervisorError> = try { Result.Ok(sup.logout(cfg)?) } catch { e => Result.Err(move e) }
+                            let _ = keychain_save(TAILSCALE_AUTHKEY_ACCOUNT, "")
+                            s.prefs.remote_access_enabled = false
+                            save_preferences(s.app_dir, s.prefs)
+                            s.owner_login = .None
+                            sync_status_bar(s, wake_write_raw)
+                        }
+                        .SettingsConfirmRevoke => {
+                            if s.settings.pending_revoke_id is .Some(did) {
+                                let _: Result<(), loyaltybase_core.CardStoreError> = try {
+                                    Result.Ok(store.with { mut st => st.revoke_device(did)? }?)
+                                } catch { e => Result.Err(move e) }
+                                broadcaster.revoke_device(did)
+                                if try_paired_devices(store) is .Some(ds) {
+                                    s.paired_devices = move ds
+                                }
+                            }
+                            s.settings.pending_revoke_id = .None
+                            s.settings.pending_revoke_name = ""
+                        }
+                        .SettingsOpenUrl { url } => {
+                            open_url_quiet(url)
+                        }
+                        .OpenPairDevice | .PairGenerateNew => {
+                            s.pairing.open = true
+                            s.pairing.claimed_device_name = .None
+                            s.pairing.error = .None
+                            let pair_uri_res: Result<(loyaltybase_server.PairingSession, loyaltybase_core.PairingUri), loyaltybase_server.EdgeSupervisorError> = try { Result.Ok(sup.create_pairing_uri()?) } catch { e => Result.Err(move e) }
+                            match move pair_uri_res {
+                                .Ok((sess, uri)) => {
+                                    s.pairing.code = sess.code
+                                    s.pairing.expires_at_ns = sess.expires_at_ns
+                                    s.pairing.uri_string = uri.raw_string()
+                                    s.pairing.server_url = uri.server_url
+                                    let now = std.sys.Clock.wall().ns
+                                    s.pairing.remaining_secs = (sess.expires_at_ns - now) / 1_000_000_000
+                                    s.pairing.qr_dirty = true
+                                }
+                                .Err(_) => {
+                                    s.pairing.error = .Some("Start Remote Access and sign in to Tailscale before pairing an iOS device.")
+                                }
+                            }
+                        }
+                        .ClosePairDevice => {
+                            pairing.cancel_session()
+                            s.pairing.open = false
+                        }
+                        .PairTick => {
+                            if s.pairing.open && s.pairing.expires_at_ns > 0 {
+                                let now = std.sys.Clock.wall().ns
+                                let rem = (s.pairing.expires_at_ns - now) / 1_000_000_000
+                                s.pairing.remaining_secs = if rem < 0 { 0i64 } else { rem }
+                            }
+                        }
+                        .WakeInbox => {
+                            drain_pipe(wake_read_raw)
+                            // 1. Drain status bar menu clicks
+                            while true {
+                                match loyaltybase_platform_macos.pop_status_bar_action() {
+                                    .None => break
+                                    .OpenMain => {
+                                        s.main_open = true
+                                        loyaltybase_platform_macos.activate_app()
+                                    }
+                                    .OpenSettings => {
+                                        s.settings.open = true
+                                        loyaltybase_platform_macos.activate_app()
+                                    }
+                                    .PairDevice => {
+                                        cmds.send(Msg.OpenPairDevice)
+                                        loyaltybase_platform_macos.activate_app()
+                                    }
+                                    .ToggleServe => cmds.send(Msg.SettingsToggleRemoteAccess)
+                                    .OpenLoginUrl => {
+                                        if s.edge_status is .NeedsLogin { auth_url } {
+                                            open_url_quiet(auth_url)
+                                        }
+                                    }
+                                    .OpenDnsUrl => {
+                                        open_url_quiet("https://login.tailscale.com/admin/dns")
+                                    }
+                                    .Quit => cmds.quit()
+                                }
+                            }
+
+                            // 2. Refresh EdgeSupervisor status
+                            let next_es = sup.status()
+                            if next_es != s.edge_status {
+                                s.edge_status = move next_es
+                                s.edge_error = sup.last_error()
+                                if try_paired_devices(store) is .Some(ds) {
+                                    s.paired_devices = move ds
+                                }
+                                sync_status_bar(s, wake_write_raw)
+                            }
+
+                            // 3. Drain background AI job events
+                            while true {
+                                match ev_ch.try_recv() {
+                                    .Ok(ev) => match move ev {
+                                        .SearchFinished { generation, candidates, grounding_links, ranking, error } => {
+                                            if generation == s.editor.search_gen {
+                                                s.editor.search_status = .None
+                                                s.editor.grounding_links = move grounding_links
+                                                if error is .Some(e) {
+                                                    s.editor.ai_notice = .Some(move e)
+                                                } else {
+                                                    let results: Vec<loyaltybase_core.ImageSearchResult> = []
+                                                    let rgbas: Vec<(str, loyaltybase_core.RgbaImage)> = []
+                                                    for c in candidates {
+                                                        results.push(loyaltybase_core.ImageSearchResult {
+                                                            image_url: c.url.clone()
+                                                            title: c.caption.clone() ?? ""
+                                                            source_page_url: .Some(c.url.clone())
+                                                        })
+                                                        rgbas.push((c.url.clone(), c.rgba.clone()))
+                                                    }
+                                                    s.editor.model.apply_search(.Success { results: move results, message: .None })
+                                                    for c in candidates {
+                                                        s.editor.model.note_download(c.url, .Some(c.prepared.clone()))
+                                                    }
+                                                    s.editor.slot_rgbas = move rgbas
+                                                    let dl_indices: Vec<u64> = []
+                                                    for i in 0..s.editor.model.slots.len() { dl_indices.push(i) }
+                                                    if !ranking.is_empty() {
+                                                        if s.editor.model.apply_ai_ranking(ranking, dl_indices) is .Some(best_url) {
+                                                            for pair in s.editor.slot_rgbas {
+                                                                if pair.0 == best_url {
+                                                                    s.editor.chosen_rgba = .Some(pair.1.clone())
+                                                                    s.editor.chosen_preview_dirty = true
+                                                                    break
+                                                                }
+                                                            }
+                                                        }
+                                                    } else if !s.editor.slot_rgbas.is_empty() && s.editor.chosen_rgba is .None {
+                                                        s.editor.model.choose(s.editor.slot_rgbas[0].0)
+                                                        s.editor.chosen_rgba = .Some(s.editor.slot_rgbas[0].1.clone())
+                                                        s.editor.chosen_preview_dirty = true
+                                                    }
+                                                    s.editor.slots_dirty = true
+                                                }
+                                            }
+                                        }
+                                        .ExtractionFinished { generation, fields, error } => {
+                                            if generation == s.editor.scan_gen {
+                                                if fields is .Some(f) {
+                                                    s.editor.model.apply_extracted_fields(f)
+                                                    s.editor.program_field = make_field(s.editor.model.draft.program_name)
+                                                    s.editor.member_field = make_field(s.editor.model.draft.member_name)
+                                                    s.editor.number_field = make_field(s.editor.model.draft.card_number)
+                                                    if s.editor.model.draft.expiry_month is .Some(m) {
+                                                        s.editor.month_field = make_field("$m")
+                                                    }
+                                                    if s.editor.model.draft.expiry_year is .Some(y) {
+                                                        s.editor.year_field = make_field("$y")
+                                                    }
+                                                    s.editor.scan_status = .Some("Extracted card details with Gemini")
+                                                    s.editor.chosen_preview_dirty = true
+                                                } else if error is .Some(e) {
+                                                    s.editor.ai_notice = .Some(move e)
+                                                }
+                                            }
+                                        }
+                                        .ArtworkFinished { generation, image, prepared, caption, error } => {
+                                            if generation == s.editor.artwork_gen {
+                                                s.editor.artwork_status = .None
+                                                if error is .Some(e) {
+                                                    s.editor.ai_notice = .Some(move e)
+                                                } else if image is .Some(img) && prepared is .Some(prep) {
+                                                    s.editor.chosen_rgba = .Some(move img)
+                                                    s.editor.model.chosen = .Some(move prep)
+                                                    s.editor.scan_status = move caption
+                                                    s.editor.chosen_preview_dirty = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .Err(_) => break
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            ) {
+                sync_window_textures(mut runner, mut state, store)
+                if remote_build && state.prefs.remote_access_enabled {
+                    runner.set_quit_policy(.Explicit)
+                } else {
+                    runner.set_quit_policy(.LastWindowClosed)
+                }
+            }
+
+            loyaltybase_platform_macos.camera_stop()
+            sup.terminate_child_now()
+            sup.request_shutdown()
+            let _ = job_sink.try_send(.Shutdown)
+            std.sync.Sink.close(job_sink)
+            std.tasks.Task.join_ok(move sup_task)
+            std.tasks.Task.join_ok(move job_task)
+        }
+        0
+    }
+}

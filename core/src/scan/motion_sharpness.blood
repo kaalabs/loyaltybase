@@ -1,0 +1,326 @@
+namespace loyaltybase_core
+
+pub const STILLNESS_ANALYSIS_WIDTH: u64 = 480
+pub const STILLNESS_MIN_LAPLACIAN_VARIANCE: f64 = 45.0
+pub const STILLNESS_MAX_MAD: f64 = 8.0
+pub const STILLNESS_REQUIRED_FRAMES: u64 = 4
+
+@derive(Eq)
+pub struct GuideLuma {
+    pub width: u64
+    pub height: u64
+    pub samples: Vec<u8>
+}
+
+pub fn GuideLuma.new(width: u64, height: u64, move samples: Vec<u8>) -> Option<GuideLuma> {
+    if width < 3 || height < 3 || width > 4096 || height > 4096 || samples.len() != width * height {
+        return .None
+    }
+    .Some(GuideLuma { width, height, samples: move samples })
+}
+
+pub fn guide_luma_from_image(img: RgbaImage, analysis_width: u64 = STILLNESS_ANALYSIS_WIDTH) -> Option<GuideLuma> {
+    if img.width < 3 || img.height < 3 || analysis_width < 3 {
+        return .None
+    }
+    let tw = if img.width < analysis_width { img.width } else { analysis_width }
+    let th = std.f64.round(img.height.to_f64() * tw.to_f64() / img.width.to_f64()).to_u64()
+    if tw < 3 || th < 3 || th > 4096 {
+        return .None
+    }
+    let resized = img.resize_bilinear(tw, th, false)
+    let samples = Vec.with_capacity<u8>(tw * th)
+    for i in 0..(tw * th) {
+        let off = i * 4
+        let luma = 0.2126 * resized.pixels[off].to_f64()
+            + 0.7152 * resized.pixels[off + 1].to_f64()
+            + 0.0722 * resized.pixels[off + 2].to_f64()
+        samples.push(std.f64.clamp(std.f64.round(luma), 0.0, 255.0).to_u8())
+    }
+    .Some(GuideLuma { width: tw, height: th, samples: move samples })
+}
+
+pub fn laplacian_variance(luma: GuideLuma) -> f64 {
+    let w = luma.width
+    let h = luma.height
+    if w < 3 || h < 3 { return 0.0 }
+    let sum: f64 = 0.0
+    let sum_sq: f64 = 0.0
+    let count: f64 = 0.0
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let idx = y * w + x
+            let resp = luma.samples[idx - w].to_f64()
+                + luma.samples[idx + w].to_f64()
+                + luma.samples[idx - 1].to_f64()
+                + luma.samples[idx + 1].to_f64()
+                - 4.0 * luma.samples[idx].to_f64()
+            sum += resp
+            sum_sq += resp * resp
+            count += 1.0
+        }
+    }
+    if count <= 0.0 { return 0.0 }
+    let mean = sum / count
+    std.f64.max(0.0, sum_sq / count - mean * mean)
+}
+
+pub fn tenengrad_sharpness(luma: GuideLuma) -> f64 {
+    let w = luma.width
+    let h = luma.height
+    if w < 5 || h < 5 { return 0.0 }
+    let smooth = Vec.with_capacity<f64>(w * h)
+    for _i in 0..(w * h) { smooth.push(0.0) }
+    for y in 1..(h - 1) {
+        let row = y * w
+        for x in 1..(w - 1) {
+            let idx = row + x
+            let v = luma.samples[idx - w - 1].to_f64() + 2.0 * luma.samples[idx - w].to_f64() + luma.samples[idx - w + 1].to_f64()
+                + 2.0 * luma.samples[idx - 1].to_f64() + 4.0 * luma.samples[idx].to_f64() + 2.0 * luma.samples[idx + 1].to_f64()
+                + luma.samples[idx + w - 1].to_f64() + 2.0 * luma.samples[idx + w].to_f64() + luma.samples[idx + w + 1].to_f64()
+            smooth[idx] = v / 16.0
+        }
+    }
+    let gx_raw = (w - 4) / 8
+    let gy_raw = (h - 4) / 8
+    let grid_x = if gx_raw < 1 { 1u64 } else if gx_raw > 8 { 8u64 } else { gx_raw }
+    let grid_y = if gy_raw < 1 { 1u64 } else if gy_raw > 8 { 8u64 } else { gy_raw }
+    let blocks = grid_x * grid_y
+    let b_sums = Vec.with_capacity<f64>(blocks)
+    let b_cnts = Vec.with_capacity<u64>(blocks)
+    for _i in 0..blocks { b_sums.push(0.0); b_cnts.push(0) }
+
+    let inner_w = if w > 4 { w - 4 } else { 1 }
+    let inner_h = if h > 4 { h - 4 } else { 1 }
+    for y in 2..(h - 2) {
+        let by_raw = ((y - 2) * grid_y) / inner_h
+        let by = if by_raw >= grid_y { grid_y - 1 } else { by_raw }
+        let row = y * w
+        for x in 2..(w - 2) {
+            let bx_raw = ((x - 2) * grid_x) / inner_w
+            let bx = if bx_raw >= grid_x { grid_x - 1 } else { bx_raw }
+            let idx = row + x
+            let gx = -smooth[idx - w - 1] + smooth[idx - w + 1]
+                - 2.0 * smooth[idx - 1] + 2.0 * smooth[idx + 1]
+                - smooth[idx + w - 1] + smooth[idx + w + 1]
+            let gy = -smooth[idx - w - 1] - 2.0 * smooth[idx - w] - smooth[idx - w + 1]
+                + smooth[idx + w - 1] + 2.0 * smooth[idx + w] + smooth[idx + w + 1]
+            let bi = by * grid_x + bx
+            b_sums[bi] = b_sums[bi] + (gx * gx + gy * gy) / 16.0
+            b_cnts[bi] = b_cnts[bi] + 1
+        }
+    }
+    let means: Vec<f64> = []
+    for i in 0..blocks {
+        if b_cnts[i] > 0 {
+            means.push(b_sums[i] / b_cnts[i].to_f64())
+        }
+    }
+    if means.is_empty() { return 0.0 }
+    means.sort_by { a, b =>
+        if a > b { Ordering.Less } else if a < b { Ordering.Greater } else { Ordering.Equal }
+    }
+    let top_n = (means.len() + 3) / 4
+    let top_count = if top_n < 1 { 1u64 } else { top_n }
+    let top_sum = 0.0
+    for i in 0..top_count { top_sum += means[i] }
+    top_sum / top_count.to_f64()
+}
+
+pub fn artwork_glare_fraction(img: RgbaImage, excluded_rects: [Rect2]) -> f64 {
+    if img.width < 8 || img.height < 8 { return 0.0 }
+    let tw = if img.width < 240 { img.width } else { 240 }
+    let th_raw = std.f64.round(img.height.to_f64() * tw.to_f64() / img.width.to_f64()).to_u64()
+    let th = if th_raw < 8 { 8u64 } else { th_raw }
+    let sx = tw.to_f64() / img.width.to_f64()
+    let sy = th.to_f64() / img.height.to_f64()
+    let small = img.resize_bilinear(tw, th, false)
+
+    let scaled_ex = Vec.with_capacity<Rect2>(excluded_rects.len)
+    for r in excluded_rects {
+        scaled_ex.push(Rect2 { x: r.x * sx, y: r.y * sy, width: r.width * sx, height: r.height * sy })
+    }
+
+    let clipped = Vec.with_capacity<bool>(tw * th)
+    for _i in 0..(tw * th) { clipped.push(false) }
+    let eligible: u64 = 0
+
+    for y in 0..th {
+        for x in 0..tw {
+            let pt = Point2 { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5 }
+            let skip = false
+            for er in scaled_ex {
+                if er.contains_point(pt) { skip = true; break }
+            }
+            if skip { continue }
+            eligible += 1
+            let idx = y * tw + x
+            let off = idx * 4
+            let r = small.pixels[off].to_f64() / 255.0
+            let g = small.pixels[off + 1].to_f64() / 255.0
+            let b = small.pixels[off + 2].to_f64() / 255.0
+            let max_c = std.f64.max(r, std.f64.max(g, b))
+            let min_c = std.f64.min(r, std.f64.min(g, b))
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            let sat = if max_c > 1e-4 { (max_c - min_c) / max_c } else { 0.0 }
+            if luma > 0.94 && sat < 0.08 {
+                clipped[idx] = true
+            }
+        }
+    }
+    if eligible == 0 { return 0.0 }
+    let glare: u64 = 0
+    for y in 1..(th - 1) {
+        for x in 1..(tw - 1) {
+            let idx = y * tw + x
+            if !clipped[idx] { continue }
+            let nb: u64 = 0
+            for dy in -1i64..=1i64 {
+                for dx in -1i64..=1i64 {
+                    if dx == 0 && dy == 0 { continue }
+                    let ny = (y.to_i64() + dy).to_u64()
+                    let nx = (x.to_i64() + dx).to_u64()
+                    if clipped[ny * tw + nx] { nb += 1 }
+                }
+            }
+            if nb >= 4 { glare += 1 }
+        }
+    }
+    glare.to_f64() / eligible.to_f64()
+}
+
+pub fn mean_absolute_difference(cur: GuideLuma, prev: GuideLuma) -> Option<f64> {
+    if cur.width != prev.width || cur.height != prev.height || cur.samples.len() != prev.samples.len() || cur.samples.is_empty() {
+        return .None
+    }
+    let sum: u64 = 0
+    for i in 0..cur.samples.len() {
+        let a = cur.samples[i]
+        let b = prev.samples[i]
+        sum += (if a >= b { a - b } else { b - a }).to_u64()
+    }
+    .Some(sum.to_f64() / cur.samples.len().to_f64())
+}
+
+@derive(Copy, Eq)
+pub enum CardFrameGate {
+    Waiting
+    Unsteady { pub motion: f64, pub sharpness: f64 }
+    Settling { pub frames_held: u64, pub motion: f64, pub sharpness: f64 }
+    Still { pub motion: f64, pub sharpness: f64 }
+}
+
+pub fn CardFrameGate.capture_allowed(g: CardFrameGate) -> bool {
+    g is .Still { .. }
+}
+
+pub struct CardStillnessGate {
+    pub min_laplacian_variance: f64 = STILLNESS_MIN_LAPLACIAN_VARIANCE
+    pub max_mad: f64 = STILLNESS_MAX_MAD
+    pub required_stable_frames: u64 = STILLNESS_REQUIRED_FRAMES
+    pub frames_held: u64 = 0
+    priv previous: Option<GuideLuma> = .None
+}
+
+pub fn CardStillnessGate.new() -> CardStillnessGate {
+    CardStillnessGate {}
+}
+
+pub fn CardStillnessGate.reset(mut g: CardStillnessGate) {
+    g.frames_held = 0
+    g.previous = .None
+}
+
+pub fn CardStillnessGate.observe(mut g: CardStillnessGate, move luma: GuideLuma) -> CardFrameGate {
+    let sharpness = laplacian_variance(luma)
+    let prev_opt = std.mem.replace(mut g.previous, .None)
+    let .Some(prev) = prev_opt else {
+        g.previous = .Some(move luma)
+        g.frames_held = 0
+        return .Waiting
+    }
+    if prev.width != luma.width || prev.height != luma.height {
+        g.previous = .Some(move luma)
+        g.frames_held = 0
+        return .Waiting
+    }
+    let motion = mean_absolute_difference(luma, prev) ?? std.f64.MAX
+    g.previous = .Some(move luma)
+    if motion <= g.max_mad && sharpness >= g.min_laplacian_variance {
+        g.frames_held += 1
+    } else {
+        g.frames_held = 0
+    }
+    let req = if g.required_stable_frames < 1 { 1u64 } else { g.required_stable_frames }
+    if g.frames_held >= req {
+        return .Still { motion, sharpness }
+    }
+    if g.frames_held > 0 {
+        return .Settling { frames_held: g.frames_held, motion, sharpness }
+    }
+    .Unsteady { motion, sharpness }
+}
+
+pub fn card_hold_still_prompt(gate: CardFrameGate, max_motion: f64 = STILLNESS_MAX_MAD) -> bool {
+    match gate {
+        .Waiting => false
+        .Unsteady { motion, .. } => motion > max_motion
+        .Settling { .. } | .Still { .. } => true
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CardScanCue {
+    Align
+    MoveCloser
+    HoldFlatter
+    ReduceGlare
+    HoldStill
+    Capturing
+}
+
+pub fn card_scan_cue(
+    selected_outline: Option<CardOutline>,
+    raw_candidates: [CardOutline],
+    guide_rect: Rect2,
+    glare_fraction: f64 = 0.0,
+    is_moving: bool = false,
+    is_sharp: bool = true,
+    burst_progress: f64 = 0.0,
+    min_guide_area_fraction: f64 = 0.35,
+    max_skew_degrees: f64 = 24.0,
+    max_glare_fraction: f64 = 0.055
+) -> CardScanCue {
+    if selected_outline is .Some(_) {
+        if glare_fraction > max_glare_fraction { return .ReduceGlare }
+        if burst_progress >= 1.0 { return .Capturing }
+        if is_moving || burst_progress > 0.0 { return .HoldStill }
+        return if is_sharp { .HoldStill } else { .Align }
+    }
+    let guide_area = guide_rect.width * guide_rect.height
+    if guide_area <= 1.0 { return .Align }
+    let expanded = guide_rect.inset_by(-guide_rect.width * 0.2, -guide_rect.height * 0.2)
+    let in_guide: Vec<CardOutline> = []
+    for raw in raw_candidates {
+        let c = raw.canonicalized()
+        if expanded.contains_point(c.top_left)
+            && expanded.contains_point(c.top_right)
+            && expanded.contains_point(c.bottom_right)
+            && expanded.contains_point(c.bottom_left)
+        {
+            in_guide.push(c)
+        }
+    }
+    for c in in_guide {
+        if outline_area(c) >= guide_area * min_guide_area_fraction && outline_max_skew_degrees(c) > max_skew_degrees {
+            return .HoldFlatter
+        }
+    }
+    for c in in_guide {
+        let a = outline_area(c)
+        if a >= guide_area * 0.12 && a < guide_area * min_guide_area_fraction {
+            return .MoveCloser
+        }
+    }
+    .Align
+}

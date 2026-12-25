@@ -1,0 +1,18 @@
+Package {
+    name: "loyaltybase_app"
+    entry: "loyaltybase_app.main"
+    src: "src"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "loyaltybase_core", source: .Path { path: "../core" }, caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+        Dep { name: "loyaltybase_platform_macos", source: .Path { path: "../platform-macos" }, caps: [.Fs, .Clock, .Random, .Env, .Stdio], allow_ffi: true }
+        Dep { name: "loyaltybase_server", source: .Path { path: "../server" }, caps: [.Fs, .Clock, .Random, .Env, .Stdio, .Net, .Process, .Scheduler], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+    ]
+}

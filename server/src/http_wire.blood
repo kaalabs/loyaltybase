@@ -1,0 +1,293 @@
+namespace loyaltybase_server;
+
+pub const HTTP_MAX_HEADER_BYTES: u64 = 32_768
+pub const HTTP_MAX_BODY_BYTES: u64 = 1_048_576
+
+pub struct HttpRequest {
+    pub method: str
+    pub target: str
+    pub path: str
+    pub query: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+pub fn HttpRequest.header(req: HttpRequest, name_lower: str) -> Option<str> {
+    let needle = std.text.ascii_lower_str(name_lower)
+    for pair in req.headers {
+        if pair.0 == needle {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+pub fn HttpRequest.query_value(req: HttpRequest, key: str) -> Option<str> {
+    if req.query.is_empty() { return .None }
+    for part in req.query.split("&") {
+        if part.is_empty() { continue }
+        let eq: Option<u64> = try { Option.Some(part.find("=")?) } catch { NotFound => Option.None }
+        if eq is .Some(idx) {
+            let k_v: view str = part[0..idx]
+            let val_v: view str = part[(idx + 1)..part.len()]
+            if percent_decode(k_v.to_owned()) == key {
+                return .Some(percent_decode(val_v.to_owned()))
+            }
+        } else if percent_decode(part) == key {
+            return .Some("")
+        }
+    }
+    .None
+}
+
+pub struct HttpResponse {
+    pub status: u16
+    pub reason: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+pub fn reason_phrase(status: u16) -> str {
+    match status {
+        200 => "OK"
+        304 => "Not Modified"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        413 => "Payload Too Large"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        _ => "OK"
+    }
+}
+
+pub fn HttpResponse.json(status: u16, json_text: str, extra_headers: Vec<(str, str)> = []) -> HttpResponse {
+    let hdrs: Vec<(str, str)> = [("Content-Type", "application/json; charset=utf-8")]
+    for h in extra_headers {
+        hdrs.push((h.0.clone(), h.1.clone()))
+    }
+    HttpResponse {
+        status
+        reason: reason_phrase(status)
+        headers: move hdrs
+        body: std.bytes.of_str(json_text)
+    }
+}
+
+pub fn HttpResponse.binary(status: u16, content_type: str, move body: Vec<u8>, extra_headers: Vec<(str, str)> = []) -> HttpResponse {
+    let hdrs: Vec<(str, str)> = [("Content-Type", content_type.clone())]
+    for h in extra_headers {
+        hdrs.push((h.0.clone(), h.1.clone()))
+    }
+    HttpResponse {
+        status
+        reason: reason_phrase(status)
+        headers: move hdrs
+        body: move body
+    }
+}
+
+pub fn HttpResponse.not_modified(etag: str, cache_control: str) -> HttpResponse {
+    HttpResponse {
+        status: 304
+        reason: "Not Modified"
+        headers: [
+            ("ETag", etag.clone()),
+            ("Cache-Control", cache_control.clone()),
+        ]
+        body: []
+    }
+}
+
+pub fn HttpResponse.error(status: u16, code: str, message: str) -> HttpResponse {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":{\"code\":")
+    std.json.push_str_with(mut out, code, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+    out.push_str(",\"message\":")
+    std.json.push_str_with(mut out, message, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+    out.push_str("}}")
+    let text = try { out.to_str()? } catch { std.Malformed { .. } => "{\"error\":{\"code\":\"internal_error\",\"message\":\"Error\"}}" }
+    HttpResponse.json(status, text, [("Cache-Control", "no-store")])
+}
+
+pub fn serialize_http_response(resp: HttpResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256 + resp.body.len())
+    out.push_str("HTTP/1.1 ${resp.status} ${resp.reason}\r\n")
+    for h in resp.headers {
+        out.push_str("${h.0}: ${h.1}\r\n")
+    }
+    if resp.status != 304 {
+        out.push_str("Content-Length: ${resp.body.len()}\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    if resp.status != 304 && !resp.body.is_empty() {
+        out.push_bytes(resp.body)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub enum ParseRequestOutcome {
+    Incomplete
+    Complete { request: HttpRequest }
+    Invalid { status: u16, code: str, message: str }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4 { return .None }
+    for i in 0..(buf.len - 3) {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn parse_http_request(buf: [u8], max_body_bytes: u64 = HTTP_MAX_BODY_BYTES) -> ParseRequestOutcome {
+    let header_end = match find_header_end(buf) {
+        .Some(pos) => pos
+        .None => {
+            if buf.len > HTTP_MAX_HEADER_BYTES {
+                return .Invalid { status: 400, code: "headers_too_large", message: "Request headers too large." }
+            }
+            return .Incomplete
+        }
+    }
+    if header_end > HTTP_MAX_HEADER_BYTES {
+        return .Invalid { status: 400, code: "headers_too_large", message: "Request headers too large." }
+    }
+
+    let head_slice = buf[0..header_end]
+    let head_str = try { std.text.from_utf8_slice(head_slice)? } catch {
+        std.Malformed { .. } => return .Invalid { status: 400, code: "invalid_request", message: "Invalid UTF-8 in headers." }
+    }
+    let lines = head_str.split("\r\n")
+    if lines.is_empty() {
+        return .Invalid { status: 400, code: "invalid_request", message: "Empty request." }
+    }
+
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() < 3 {
+        return .Invalid { status: 400, code: "invalid_request", message: "Malformed request line." }
+    }
+    let method = std.text.ascii_upper_str(req_parts[0].trim())
+    let target = req_parts[1].trim()
+    let version = req_parts[2].trim()
+    if method.is_empty() || !target.starts_with("/") || !version.starts_with("HTTP/1.") {
+        return .Invalid { status: 400, code: "invalid_request", message: "Malformed request line." }
+    }
+
+    let (path, query) = {
+        let qpos: Option<u64> = try { Option.Some(target.find("?")?) } catch { NotFound => Option.None }
+        if qpos is .Some(qi) {
+            let pv: view str = target[0..qi]
+            let qv: view str = target[(qi + 1)..target.len()]
+            (pv.to_owned(), qv.to_owned())
+        } else {
+            (target.clone(), "")
+        }
+    }
+
+    let headers: Vec<(str, str)> = []
+    let content_length: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let colon: Option<u64> = try { Option.Some(line.find(":")?) } catch { NotFound => Option.None }
+        let .Some(ci) = colon else {
+            return .Invalid { status: 400, code: "invalid_header", message: "Malformed header." }
+        }
+        let kv: view str = line[0..ci]
+        let vv: view str = line[(ci + 1)..line.len()]
+        let k = std.text.ascii_lower_str(kv.to_owned().trim())
+        let v = vv.to_owned().trim()
+        if k == "content-length" {
+            let parsed = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } => return .Invalid { status: 400, code: "invalid_content_length", message: "Invalid Content-Length." }
+                std.Overflow { .. } => return .Invalid { status: 413, code: "payload_too_large", message: "Payload too large." }
+            }
+            content_length = parsed
+        }
+        headers.push((move k, move v))
+    }
+
+    if content_length > max_body_bytes {
+        return .Invalid { status: 413, code: "payload_too_large", message: "Request body too large." }
+    }
+
+    let body_start = header_end + 4
+    if buf.len < body_start + content_length {
+        return .Incomplete
+    }
+
+    let body: Vec<u8> = Vec.with_capacity(content_length)
+    for i in body_start..(body_start + content_length) {
+        body.push(buf[i])
+    }
+
+    .Complete {
+        request: HttpRequest {
+            method: move method
+            target: move target
+            path: move path
+            query: move query
+            headers: move headers
+            body: move body
+        }
+    }
+}
+
+pub fn content_type_for_image_ext(ext: str) -> str {
+    let lower = std.text.ascii_lower_str(ext.trim())
+    match lower {
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "tif" | "tiff" => "image/tiff"
+        "heic" => "image/heic"
+        _ => "application/octet-stream"
+    }
+}
+
+pub fn matches_if_none_match(header: Option<str>, etag: str) -> bool {
+    let .Some(h) = header else { return false }
+    let weak = "W/$etag"
+    for part in h.split(",") {
+        let c = part.trim()
+        if c == "*" || c == etag || c == weak {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn percent_decode(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 2 < bytes.len() {
+            if hex_val(bytes[i + 1]) is .Some(hi) && hex_val(bytes[i + 2]) is .Some(lo) {
+                out.push_byte((hi << 4) | lo)
+                i += 3
+                continue
+            }
+        } else if bytes[i] == '+' {
+            out.push_byte(' ')
+            i += 1
+            continue
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}

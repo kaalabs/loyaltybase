@@ -1,0 +1,82 @@
+namespace loyaltybase_core
+
+test "ean13 detection and 95-module encoding" {
+    assert ean13_check_digit("2621100000004") == .Some(4u8)
+    assert ean13_check_digit("2621100000005") is .None
+
+    let m1 = barcode_metrics_for_width("2621 1000 0000 4", 85.60)
+    assert m1.kind == .Ean13
+    assert m1.payload == "2621100000004"
+    assert m1.module_count == 113
+    assert m1.is_printable
+
+    let m2 = barcode_metrics_for_width("2621100000005", 85.60)
+    assert m2.kind == .Code128
+
+    let m3 = barcode_metrics_for_width("262110000000-4", 85.60)
+    assert m3.kind == .Code128
+    assert m3.payload == "262110000000-4"
+
+    let .Some(mods) = ean13_modules("2621100000004") else { assert false; return }
+    assert mods.len() == 95
+    // Start guard 101, center guard 01010 at 45..50, end guard 101 at 92..95
+    assert mods[0] && !mods[1] && mods[2]
+    assert !mods[45] && mods[46] && !mods[47] && mods[48] && !mods[49]
+    assert mods[92] && !mods[93] && mods[94]
+}
+
+test "code128 optimal subset B+C encoding and printability threshold" {
+    let .Some(syms_digits) = code128_symbol_values("12345678") else { assert false; return }
+    // Start C + 4 digit pairs + checksum + stop = 7 symbols -> 6*11 + 13 = 79 modules
+    assert syms_digits.len() == 7
+    assert syms_digits[0] == 105
+    let .Some(mods_digits) = code128_modules("12345678") else { assert false; return }
+    assert mods_digits.len() == 79
+
+    // 26 non-digit ASCII chars on 85.60mm -> 11*26 + 55 = 341 -> 85.60/341 = 0.251 >= 0.25 (printable)
+    let alpha26 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    assert barcode_metrics_for_width(alpha26, 85.60).is_printable
+    // 27 non-digit ASCII chars -> 11*27 + 55 = 352 -> 85.60/352 = 0.243 < 0.25 (not printable)
+    let alpha27 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!"
+    assert !barcode_metrics_for_width(alpha27, 85.60).is_printable
+}
+
+test "pure blood qr code matrix finder patterns and sizing" {
+    let .Some(q1) = qr_code_matrix("453922180041") else { assert false; return }
+    assert q1.size == 21
+    // Top-left finder corners and center must be dark
+    assert q1.is_dark(0, 0) && q1.is_dark(0, 6) && q1.is_dark(6, 0) && q1.is_dark(3, 3)
+    assert !q1.is_dark(1, 1) && !q1.is_dark(7, 0)
+    // Dark module at (size - 8, 8)
+    assert q1.is_dark((q1.size - 8).to_i64(), 8)
+
+    // Larger payload (URL + token) fits cleanly up to 512 bytes
+    let long_payload = "loyaltybase://pair?v=1&url=https%3A%2F%2Floyaltybase.tail1234.ts.net&code=abcdefghijklmnopqrstuvwxyz0123456789ABCDEF&fp=11111111-2222-4333-8444-555555555555"
+    let .Some(q2) = qr_code_matrix(long_payload) else { assert false; return }
+    assert q2.size >= 45
+    assert q2.modules.len() == q2.size * q2.size
+
+    let qm = barcode_metrics_for_template("https://example.com/member/42", .QrCode, PrintTemplate.standard_id1())
+    assert qm.kind == .QrCode
+    assert qm.is_printable
+}
+
+test "property: code128 modules length always matches 11*(syms-1)+13" {
+    verify.property(seed: 42, trials: 100) { mut t =>
+        let len = t.uint_span(1, 32)
+        let s = ""
+        for _i in 0..len {
+            let b = t.uint_span(32, 126).to_u8()
+            let tmp = std.bytes.Bytes.new()
+            tmp.push_byte(b)
+            s.push(tmp.to_str() ?? "A")
+        }
+        let syms_opt = code128_symbol_values(s)
+        let mods_opt = code128_modules(s)
+        if syms_opt is .Some(syms) && mods_opt is .Some(mods) {
+            mods.len() == (syms.len() - 1) * 11 + 13
+        } else {
+            false
+        }
+    }
+}

@@ -1,0 +1,101 @@
+namespace loyaltybase_platform_macos;
+
+pub struct LegacyUserDefaults {
+    pub selected_print_template_id: Option<str>
+    pub camera_scanner_device_id: Option<str>
+    pub gemini_model: Option<str>
+    pub remote_access_enabled: Option<bool>
+    pub remote_access_hostname: Option<str>
+    pub remote_access_control_url: Option<str>
+    pub show_menu_bar_extra: Option<bool>
+}
+
+pub struct StatusBarState {
+    pub symbol: str
+    pub summary: str
+    pub endpoint_url: str
+    pub is_running: bool
+    pub needs_login: bool
+    pub https_disabled: bool
+    pub is_enabled: bool
+    pub can_serve: bool
+}
+
+@derive(Copy, Eq)
+pub enum StatusBarAction {
+    None
+    OpenMain
+    OpenSettings
+    PairDevice
+    ToggleServe
+    OpenLoginUrl
+    OpenDnsUrl
+    Quit
+}
+
+priv fn ud_opt_str(cur: std.json.Cursor, k: str) -> Option<str> {
+    try { Option.Some(cur.field(k)?.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn ud_opt_bool(cur: std.json.Cursor, k: str) -> Option<bool> {
+    try { Option.Some(cur.field(k)?.as_bool()?) } catch { std.json.Bad { .. } => Option.None }
+}
+
+pub fn read_legacy_user_defaults() -> LegacyUserDefaults needs { LbPlatformFfi } {
+    let meta: Vec<u64> = [0, 0]
+    let rc = LbPlatformFfi.read_legacy_user_defaults(mut meta)
+    if rc != 0 || meta[0] == 0 {
+        return LegacyUserDefaults {
+            selected_print_template_id: .None
+            camera_scanner_device_id: .None
+            gemini_model: .None
+            remote_access_enabled: .None
+            remote_access_hostname: .None
+            remote_access_control_url: .None
+            show_menu_bar_extra: .None
+        }
+    }
+    let json = take_c_str(meta[0], meta[1])
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    LegacyUserDefaults {
+        selected_print_template_id: ud_opt_str(cur, "selectedPrintTemplateID")
+        camera_scanner_device_id: ud_opt_str(cur, "cameraScannerDeviceID")
+        gemini_model: ud_opt_str(cur, "geminiModel")
+        remote_access_enabled: ud_opt_bool(cur, "remoteAccessEnabled")
+        remote_access_hostname: ud_opt_str(cur, "remoteAccessHostname")
+        remote_access_control_url: ud_opt_str(cur, "remoteAccessControlURL")
+        show_menu_bar_extra: ud_opt_bool(cur, "showMenuBarExtra")
+    }
+}
+
+pub fn set_status_bar(visible: bool, state: StatusBarState, wake_fd: i32) needs { LbPlatformFfi } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    out.push_str("\"symbol\":"); push_json_str(mut out, state.symbol)
+    out.push_str(",\"summary\":"); push_json_str(mut out, state.summary)
+    out.push_str(",\"endpointUrl\":"); push_json_str(mut out, state.endpoint_url)
+    out.push_str(",\"isRunning\":"); out.push_str(if state.is_running { "true" } else { "false" })
+    out.push_str(",\"needsLogin\":"); out.push_str(if state.needs_login { "true" } else { "false" })
+    out.push_str(",\"httpsDisabled\":"); out.push_str(if state.https_disabled { "true" } else { "false" })
+    out.push_str(",\"isEnabled\":"); out.push_str(if state.is_enabled { "true" } else { "false" })
+    out.push_str(",\"canServe\":"); out.push_str(if state.can_serve { "true" } else { "false" })
+    out.push_str("}")
+    let _ = LbPlatformFfi.statusbar_set(if visible { 1 } else { 0 }, out.view_of(), wake_fd)
+}
+
+pub fn pop_status_bar_action() -> StatusBarAction needs { LbPlatformFfi } {
+    match LbPlatformFfi.statusbar_pop_action() {
+        1 => .OpenMain
+        2 => .OpenSettings
+        3 => .PairDevice
+        4 => .ToggleServe
+        5 => .OpenLoginUrl
+        6 => .OpenDnsUrl
+        7 => .Quit
+        _ => .None
+    }
+}
+
+pub fn activate_app() needs { LbPlatformFfi } {
+    LbPlatformFfi.app_activate()
+}

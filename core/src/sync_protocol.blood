@@ -1,0 +1,542 @@
+namespace loyaltybase_core
+
+pub const SYNC_PROTOCOL_VERSION: i64 = 1
+pub const PAIRING_SCHEME: str = "loyaltybase"
+pub const PAIRING_HOST: str = "pair"
+
+pub fn sync_default_capabilities() -> Vec<str> {
+    ["cards.read"]
+}
+
+pub fn sync_read_write_capabilities() -> Vec<str> {
+    ["cards.read", "cards.write"]
+}
+
+pub fn sha256_hex_bytes(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_32(digest)
+}
+
+pub fn sha256_hex_str(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    sha256_hex_bytes(bytes.view_of())
+}
+
+pub fn uuid_v4_upper() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let u = std.Uuid.v4()?
+    std.text.ascii_upper_str(u.text())
+}
+
+pub fn normalize_uuid_upper(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    try {
+        let u = std.Uuid.parse(trimmed)?
+        .Some(std.text.ascii_upper_str(u.text()))
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn uuid_from_raw_bytes(bytes: [u8]) -> Option<str> {
+    if bytes.len != 16 {
+        return .None
+    }
+    let hex = std.enc.hex_str_in(bytes, .Upper)
+    let p1: view str = hex[0..8]
+    let p2: view str = hex[8..12]
+    let p3: view str = hex[12..16]
+    let p4: view str = hex[16..20]
+    let p5: view str = hex[20..32]
+    .Some("$p1-$p2-$p3-$p4-$p5")
+}
+
+pub fn format_iso8601_ns(ns: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+pub fn parse_iso8601_ns(s: str) -> Option<i64> {
+    try {
+        let ts = std.time.parse_rfc3339(s.trim())?
+        .Some(ts.ns)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+@derive(Eq)
+pub struct CardSyncDto {
+    pub id: str
+    pub program_name: str
+    pub member_name: str
+    pub card_number: str
+    pub expiry_month: Option<i64>
+    pub expiry_year: Option<i64>
+    pub note: str
+    pub template: CardTemplate = .Barcode
+    pub image_sha256: str
+    pub image_extension: str
+    pub image_byte_count: i64
+    pub created_at_ns: i64
+    pub updated_at_ns: i64
+    pub revision: i64
+    pub sort_order: Option<i64> = .None
+}
+
+pub fn CardSyncDto.display_number(c: CardSyncDto) -> str {
+    c.card_number.trim()
+}
+
+pub fn CardSyncDto.payload(c: CardSyncDto) -> str {
+    let dn = c.display_number()
+    match c.template {
+        .Barcode => barcode_payload(dn)
+        .QrCode => qr_code_payload(dn)
+    }
+}
+
+pub fn CardSyncDto.expiry_display(c: CardSyncDto) -> Option<str> {
+    if c.expiry_month is .Some(m) && c.expiry_year is .Some(y) {
+        .Some(loyaltybase_core.expiry_display(m, y))
+    } else {
+        .None
+    }
+}
+
+@derive(Eq)
+pub struct TombstoneSyncDto {
+    pub id: str
+    pub deleted_at_ns: i64
+    pub revision: i64
+}
+
+@derive(Eq)
+pub struct ChangesResponseDto {
+    pub server_id: str
+    pub latest_revision: i64
+    pub upserted: Vec<CardSyncDto>
+    pub deleted: Vec<TombstoneSyncDto>
+}
+
+@derive(Eq)
+pub struct CardsListResponseDto {
+    pub server_id: str
+    pub latest_revision: i64
+    pub cards: Vec<CardSyncDto>
+}
+
+@derive(Eq)
+pub struct ServerInfoDto {
+    pub server_id: str
+    pub server_version: str
+    pub protocol_version: i64 = SYNC_PROTOCOL_VERSION
+    pub latest_revision: i64
+    pub capabilities: Vec<str>
+}
+
+@derive(Eq)
+pub struct PairClaimRequestDto {
+    pub code: str
+    pub device_name: str
+    pub platform: str
+}
+
+@derive(Eq)
+pub struct PairClaimResponseDto {
+    pub device_id: str
+    pub device_token: str
+    pub server_id: str
+    pub server_version: str
+    pub protocol_version: i64 = SYNC_PROTOCOL_VERSION
+    pub latest_revision: i64
+    pub capabilities: Vec<str>
+}
+
+@derive(Eq)
+pub struct PairedDeviceSummaryDto {
+    pub id: str
+    pub name: str
+    pub platform: str
+    pub tailscale_login: str
+    pub tailscale_node_id: str
+    pub created_at_ns: i64
+    pub last_seen_at_ns: i64
+    pub revoked_at_ns: Option<i64> = .None
+}
+
+pub fn PairedDeviceSummaryDto.is_revoked(d: PairedDeviceSummaryDto) -> bool {
+    d.revoked_at_ns is .Some(_)
+}
+
+@derive(Copy, Eq)
+pub struct RevisionEventDto {
+    pub revision: i64
+}
+
+// --- Exact camelCase SyncProtocol JSON wire encoding & decoding ---
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+priv fn push_json_kv_str(mut out: std.bytes.Bytes, key: str, val: str, comma: bool) {
+    if comma { out.push_byte(',') }
+    push_json_str(mut out, key)
+    out.push_byte(':')
+    push_json_str(mut out, val)
+}
+
+priv fn push_json_kv_i64(mut out: std.bytes.Bytes, key: str, val: i64, comma: bool) {
+    if comma { out.push_byte(',') }
+    push_json_str(mut out, key)
+    out.push_byte(':')
+    out.push_i64(val)
+}
+
+priv fn push_json_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0..items.len {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_card_sync_json(mut out: std.bytes.Bytes, c: CardSyncDto) {
+    // Sorted keys matching Swift's `.sortedKeys` JSONEncoder for exact wire parity.
+    out.push_byte('{')
+    push_json_kv_str(mut out, "cardNumber", c.card_number, false)
+    push_json_kv_str(mut out, "createdAt", format_iso8601_ns(c.created_at_ns), true)
+    if c.expiry_month is .Some(m) {
+        push_json_kv_i64(mut out, "expiryMonth", m, true)
+    }
+    if c.expiry_year is .Some(y) {
+        push_json_kv_i64(mut out, "expiryYear", y, true)
+    }
+    push_json_kv_str(mut out, "id", c.id, true)
+    push_json_kv_i64(mut out, "imageByteCount", c.image_byte_count, true)
+    push_json_kv_str(mut out, "imageExtension", c.image_extension, true)
+    push_json_kv_str(mut out, "imageSha256", c.image_sha256, true)
+    push_json_kv_str(mut out, "memberName", c.member_name, true)
+    push_json_kv_str(mut out, "note", c.note, true)
+    push_json_kv_str(mut out, "programName", c.program_name, true)
+    push_json_kv_i64(mut out, "revision", c.revision, true)
+    if c.sort_order is .Some(so) {
+        push_json_kv_i64(mut out, "sortOrder", so, true)
+    }
+    push_json_kv_str(mut out, "template", c.template.raw_value(), true)
+    push_json_kv_str(mut out, "updatedAt", format_iso8601_ns(c.updated_at_ns), true)
+    out.push_byte('}')
+}
+
+priv fn push_tombstone_json(mut out: std.bytes.Bytes, t: TombstoneSyncDto) {
+    out.push_byte('{')
+    push_json_kv_str(mut out, "deletedAt", format_iso8601_ns(t.deleted_at_ns), false)
+    push_json_kv_str(mut out, "id", t.id, true)
+    push_json_kv_i64(mut out, "revision", t.revision, true)
+    out.push_byte('}')
+}
+
+pub fn encode_card_sync_json(c: CardSyncDto) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    push_card_sync_json(mut out, c)
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_server_info_json(info: ServerInfoDto) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    push_json_str(mut out, "capabilities")
+    out.push_byte(':')
+    push_json_str_array(mut out, info.capabilities.view_of())
+    push_json_kv_i64(mut out, "latestRevision", info.latest_revision, true)
+    push_json_kv_i64(mut out, "protocolVersion", info.protocol_version, true)
+    push_json_kv_str(mut out, "serverID", info.server_id, true)
+    push_json_kv_str(mut out, "serverVersion", info.server_version, true)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_cards_list_json(list: CardsListResponseDto) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('{')
+    push_json_str(mut out, "cards")
+    out.push_str(":[")
+    for i in 0..list.cards.len() {
+        if i > 0 { out.push_byte(',') }
+        push_card_sync_json(mut out, list.cards[i])
+    }
+    out.push_byte(']')
+    push_json_kv_i64(mut out, "latestRevision", list.latest_revision, true)
+    push_json_kv_str(mut out, "serverID", list.server_id, true)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_changes_json(ch: ChangesResponseDto) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('{')
+    push_json_str(mut out, "deleted")
+    out.push_str(":[")
+    for i in 0..ch.deleted.len() {
+        if i > 0 { out.push_byte(',') }
+        push_tombstone_json(mut out, ch.deleted[i])
+    }
+    out.push_byte(']')
+    push_json_kv_i64(mut out, "latestRevision", ch.latest_revision, true)
+    push_json_kv_str(mut out, "serverID", ch.server_id, true)
+    out.push_str(",\"upserted\":[")
+    for i in 0..ch.upserted.len() {
+        if i > 0 { out.push_byte(',') }
+        push_card_sync_json(mut out, ch.upserted[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_pair_claim_response_json(resp: PairClaimResponseDto) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    push_json_str(mut out, "capabilities")
+    out.push_byte(':')
+    push_json_str_array(mut out, resp.capabilities.view_of())
+    push_json_kv_str(mut out, "deviceID", resp.device_id, true)
+    push_json_kv_str(mut out, "deviceToken", resp.device_token, true)
+    push_json_kv_i64(mut out, "latestRevision", resp.latest_revision, true)
+    push_json_kv_i64(mut out, "protocolVersion", resp.protocol_version, true)
+    push_json_kv_str(mut out, "serverID", resp.server_id, true)
+    push_json_kv_str(mut out, "serverVersion", resp.server_version, true)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_revision_event_json(rev: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("{\"revision\":")
+    out.push_i64(rev)
+    out.push_byte('}')
+    out.to_str() ?? "{\"revision\":0}"
+}
+
+pub fn decode_pair_claim_request(bytes: [u8]) -> PairClaimRequestDto fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    let code = cur.field("code")?.as_str()?
+    let device_name = cur.field("deviceName")?.as_str()?
+    let platform = cur.field("platform")?.as_str()?
+    PairClaimRequestDto { code: move code, device_name: move device_name, platform: move platform }
+}
+
+// --- Pairing URI (`loyaltybase://pair?v=1&url=...&code=...&fp=...[&control=...]`) ---
+
+@derive(Copy, Eq)
+pub enum PairingUriError {
+    InvalidUrl
+    UnsupportedScheme
+    UnsupportedHost
+    UnsupportedVersion { pub found: Option<i64> }
+    InvalidServerUrl
+    MissingCode
+    InvalidServerId
+    InvalidControlUrl
+}
+
+@derive(Eq)
+pub struct PairingUri {
+    pub version: i64
+    pub server_url: str
+    pub code: str
+    pub server_id: str
+    pub control_url: Option<str>
+}
+
+priv fn is_unreserved_query_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+pub fn percent_encode_query_value(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        if is_unreserved_query_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 0x0F).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn percent_decode_query_value(s: str) -> Option<str> {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '%' {
+            if i + 2 >= bytes.len() {
+                return .None
+            }
+            let .Some(hi) = std.enc.hex_nibble(bytes[i + 1]) else { return .None }
+            let .Some(lo) = std.enc.hex_nibble(bytes[i + 2]) else { return .None }
+            out.push_byte((hi << 4) | lo)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn validate_https_url(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    if !lower.starts_with("https://") {
+        return .None
+    }
+    // Strip fragment if any
+    let frag_pos: Option<u64> = try { .Some(trimmed.find("#")?) } catch { NotFound { .. } => .None }
+    let no_frag: str = match frag_pos {
+        .Some(pos) => {
+            let v: view str = trimmed[0..pos]
+            v.to_owned()
+        }
+        .None => trimmed.clone()
+    }
+    let after_scheme: view str = no_frag[8..no_frag.len()]
+    if after_scheme.is_empty() {
+        return .None
+    }
+    // Host must be non-empty before first '/' or '?'
+    let host_end = after_scheme.len()
+    for i in 0..after_scheme.len() {
+        let b = after_scheme.byte(i)
+        if b == '/' || b == '?' {
+            host_end = i
+            break
+        }
+        if b <= 32 || b == 127 {
+            return .None
+        }
+    }
+    if host_end == 0 {
+        return .None
+    }
+    let host: view str = after_scheme[0..host_end]
+    let rest: view str = after_scheme[host_end..after_scheme.len()]
+    if rest == "/" {
+        return .Some("https://$host")
+    }
+    .Some("https://$host$rest")
+}
+
+pub fn PairingUri.new(
+    server_url: str,
+    code: str,
+    server_id: str,
+    control_url: Option<str> = .None,
+    version: i64 = SYNC_PROTOCOL_VERSION
+) -> PairingUri fails { PairingUriError } {
+    if version != SYNC_PROTOCOL_VERSION {
+        fail .UnsupportedVersion { found: .Some(version) }
+    }
+    let .Some(norm_server) = validate_https_url(server_url) else {
+        fail .InvalidServerUrl
+    }
+    let trimmed_code = code.trim()
+    if trimmed_code.is_empty() {
+        fail .MissingCode
+    }
+    let .Some(norm_id) = normalize_uuid_upper(server_id) else {
+        fail .InvalidServerId
+    }
+    let norm_control: Option<str> = if control_url is .Some(raw_c) {
+        let .Some(vc) = validate_https_url(raw_c) else {
+            fail .InvalidControlUrl
+        }
+        .Some(move vc)
+    } else {
+        .None
+    }
+    PairingUri {
+        version
+        server_url: move norm_server
+        code: move trimmed_code
+        server_id: move norm_id
+        control_url: move norm_control
+    }
+}
+
+pub fn PairingUri.parse(raw: str) -> PairingUri fails { PairingUriError } {
+    let trimmed = raw.trim()
+    let sep = try { trimmed.find("://")? } catch { NotFound { .. } => fail .InvalidUrl }
+    let scheme_v: view str = trimmed[0..sep]
+    if std.text.ascii_lower_str(scheme_v.to_owned()) != PAIRING_SCHEME {
+        fail .UnsupportedScheme
+    }
+    let after: view str = trimmed[(sep + 3)..trimmed.len()]
+    let q_pos = try { after.find("?")? } catch { NotFound { .. } => after.len() }
+    let host_v: view str = after[0..q_pos]
+    let host_clean: str = if host_v.ends_with("/") {
+        let hv: view str = host_v[0..(host_v.len() - 1)]
+        hv.to_owned()
+    } else {
+        host_v.to_owned()
+    }
+    if std.text.ascii_lower_str(host_clean) != PAIRING_HOST {
+        fail .UnsupportedHost
+    }
+
+    let query_map: Map<str, str> = Map.new()
+    if q_pos < after.len() {
+        let q_str: view str = after[(q_pos + 1)..after.len()]
+        let parts = q_str.to_owned().split("&")
+        for part in parts {
+            if part.is_empty() { continue }
+            let eq: Option<u64> = try { .Some(part.find("=")?) } catch { NotFound { .. } => .None }
+            if eq is .Some(ep) {
+                let k_v: view str = part[0..ep]
+                let v_v: view str = part[(ep + 1)..part.len()]
+                let k = k_v.to_owned()
+                if !query_map.contains(k) {
+                    let .Some(decoded) = percent_decode_query_value(v_v.to_owned()) else { fail .InvalidUrl }
+                    query_map.insert(move k, move decoded)
+                }
+            }
+        }
+    }
+
+    let raw_v: Option<i64> = if query_map.get_view("v") is .Some(vs) {
+        try { .Some(std.num.parse_i64(vs.clone())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    } else {
+        .None
+    }
+    if !(raw_v is .Some(v) && v == SYNC_PROTOCOL_VERSION) {
+        fail .UnsupportedVersion { found: raw_v }
+    }
+    let .Some(srv) = query_map.get_cloned("url") else { fail .InvalidServerUrl }
+    let .Some(code) = query_map.get_cloned("code") else { fail .MissingCode }
+    let .Some(fp) = query_map.get_cloned("fp") else { fail .InvalidServerId }
+    let control: Option<str> = if query_map.get_cloned("control") is .Some(c) && !c.trim().is_empty() {
+        .Some(move c)
+    } else {
+        .None
+    }
+    PairingUri.new(srv, code, fp, control, SYNC_PROTOCOL_VERSION)?
+}
+
+pub fn PairingUri.raw_string(uri: PairingUri) -> str {
+    let enc_url = percent_encode_query_value(uri.server_url)
+    let enc_code = percent_encode_query_value(uri.code)
+    let enc_fp = percent_encode_query_value(uri.server_id)
+    let out = "loyaltybase://pair?v=${uri.version}&url=$enc_url&code=$enc_code&fp=$enc_fp"
+    if uri.control_url is .Some(ctrl) {
+        let enc_ctrl = percent_encode_query_value(ctrl)
+        out.push("&control=$enc_ctrl")
+    }
+    out
+}

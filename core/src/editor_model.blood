@@ -1,0 +1,161 @@
+namespace loyaltybase_core
+
+@derive(Eq)
+pub struct DownloadSlot {
+    pub result: ImageSearchResult
+    pub prepared: Option<PreparedImage> = .None
+    pub failed: bool = false
+    pub ai_score: Option<i64> = .None
+    pub ai_reason: Option<str> = .None
+    pub is_ai_pick: bool = false
+}
+
+@derive(Eq)
+pub struct EditorModel {
+    pub draft: CardDraft
+    pub chosen: Option<PreparedImage> = .None
+    pub slots: Vec<DownloadSlot> = []
+    pub search_message: Option<str> = .None
+}
+
+pub fn EditorModel.new() -> EditorModel {
+    EditorModel {
+        draft: CardDraft {
+            program_name: ""
+            member_name: ""
+            card_number: ""
+            expiry_month: .None
+            expiry_year: .None
+            note: ""
+            template: .Barcode
+        }
+    }
+}
+
+pub fn EditorModel.validation(m: EditorModel) -> CardValidation {
+    validate_draft(m.draft, m.chosen is .Some(_))
+}
+
+pub fn EditorModel.validation_message(m: EditorModel) -> Option<str> {
+    m.validation().message
+}
+
+pub fn EditorModel.can_save(m: EditorModel) -> bool {
+    m.validation().is_valid()
+}
+
+pub fn EditorModel.begin_search(mut m: EditorModel, api_key: str) -> Option<str> {
+    if api_key.trim().is_empty() {
+        m.search_message = .Some(COPY_TOKEN_MISSING)
+        return .None
+    }
+    let prog = m.draft.program_name.trim()
+    if prog.is_empty() {
+        return .None
+    }
+    m.search_message = .None
+    .Some(move prog)
+}
+
+pub fn EditorModel.apply_search(mut m: EditorModel, move interp: ImageSearchInterpretation) {
+    match move interp {
+        .Failure { message } => m.search_message = .Some(move message)
+        .Success { results, message } => {
+            let next_slots = Vec.with_capacity<DownloadSlot>(results.len())
+            for r in move results {
+                next_slots.push(DownloadSlot { result: move r })
+            }
+            m.slots = move next_slots
+            m.search_message = move message
+        }
+    }
+}
+
+pub fn EditorModel.note_download(mut m: EditorModel, url: str, move prepared: Option<PreparedImage>) {
+    for slot in mut m.slots {
+        if slot.result.image_url == url {
+            if prepared is .Some(p) {
+                slot.prepared = .Some(p.clone())
+                slot.failed = false
+            } else {
+                slot.prepared = .None
+                slot.failed = true
+            }
+        }
+    }
+}
+
+pub fn EditorModel.choose(mut m: EditorModel, url: str) {
+    for slot in m.slots {
+        if slot.result.image_url == url {
+            if slot.prepared is .Some(p) {
+                m.chosen = .Some(p.clone())
+                return
+            }
+        }
+    }
+}
+
+pub fn EditorModel.apply_ai_ranking(mut m: EditorModel, ranking: [RankedCandidate], downloaded_indices: [u64]) -> Option<str> {
+    let score_by_slot: Map<u64, (i64, str)> = Map.new()
+    let rank_order: Vec<u64> = []
+    for entry in ranking {
+        if entry.index >= downloaded_indices.len { continue }
+        let slot_idx = downloaded_indices[entry.index]
+        if slot_idx >= m.slots.len() { continue }
+        if !(m.slots[slot_idx].prepared is .Some(_)) { continue }
+        if !score_by_slot.contains(slot_idx) {
+            score_by_slot.insert(slot_idx, (entry.score, entry.reason.clone()))
+            rank_order.push(slot_idx)
+        }
+    }
+    if rank_order.is_empty() {
+        return .None
+    }
+    let ranked_set: Set<u64> = Set.new()
+    for idx in rank_order { let _ = ranked_set.insert(idx) }
+    let ordered: Vec<u64> = []
+    for idx in rank_order { ordered.push(idx) }
+    for idx in 0..m.slots.len() {
+        if !ranked_set.contains(idx) && m.slots[idx].prepared is .Some(_) {
+            ordered.push(idx)
+        }
+    }
+    for idx in 0..m.slots.len() {
+        if !ranked_set.contains(idx) && !(m.slots[idx].prepared is .Some(_)) {
+            ordered.push(idx)
+        }
+    }
+    let top_idx = rank_order[0]
+    let reordered = Vec.with_capacity<DownloadSlot>(m.slots.len())
+    for idx in ordered {
+        let s = m.slots[idx].clone()
+        if score_by_slot.get_view(idx) is .Some(meta) {
+            s.ai_score = .Some(meta.0)
+            s.ai_reason = .Some(meta.1.clone())
+            s.is_ai_pick = idx == top_idx
+        } else {
+            s.ai_score = .None
+            s.ai_reason = .None
+            s.is_ai_pick = false
+        }
+        reordered.push(move s)
+    }
+    m.slots = move reordered
+    if !m.slots.is_empty() && m.slots[0].prepared is .Some(best) {
+        m.chosen = .Some(best.clone())
+        return .Some(m.slots[0].result.image_url.clone())
+    }
+    .None
+}
+
+pub fn EditorModel.apply_extracted_fields(mut m: EditorModel, extracted: ExtractedCardFields) {
+    if extracted.program_name is .Some(v) { m.draft.program_name = v.clone() }
+    if extracted.member_name is .Some(v) { m.draft.member_name = v.clone() }
+    if extracted.card_number is .Some(v) { m.draft.card_number = v.clone() }
+    if extracted.expiry_month is .Some(mo) && extracted.expiry_year is .Some(yr) {
+        m.draft.expiry_month = .Some(mo)
+        m.draft.expiry_year = .Some(yr)
+    }
+    if extracted.detected_template is .Some(t) { m.draft.template = t }
+}

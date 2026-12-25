@@ -1,0 +1,96 @@
+namespace loyaltybase_app;
+
+pub const APP_THEME: ui.tokens.Theme = ui.tokens.Theme.Dark
+
+pub fn color_bg_canvas() -> ui.Color { ui.Color.srgb(24, 24, 28, 1.0) }
+pub fn color_bg_sidebar() -> ui.Color { ui.Color.srgb(30, 30, 36, 1.0) }
+pub fn color_bg_surface() -> ui.Color { ui.Color.srgb(40, 40, 48, 1.0) }
+pub fn color_bg_selected() -> ui.Color { ui.Color.srgb(42, 92, 178, 1.0) }
+pub fn color_bg_hover() -> ui.Color { ui.Color.srgb(52, 52, 62, 1.0) }
+pub fn color_border_subtle() -> ui.Color { ui.Color.srgb(68, 68, 80, 1.0) }
+pub fn color_text_primary() -> ui.Color { ui.Color.srgb(242, 242, 247, 1.0) }
+pub fn color_text_secondary() -> ui.Color { ui.Color.srgb(162, 162, 174, 1.0) }
+pub fn color_accent() -> ui.Color { ui.Color.srgb(64, 140, 255, 1.0) }
+pub fn color_warn() -> ui.Color { ui.Color.srgb(255, 178, 64, 1.0) }
+pub fn color_danger() -> ui.Color { ui.Color.srgb(255, 92, 92, 1.0) }
+pub fn color_ok() -> ui.Color { ui.Color.srgb(72, 208, 122, 1.0) }
+
+pub fn style_title(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
+        color: .Some(color_text_primary())
+    })
+}
+
+pub fn style_heading(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        color: .Some(color_text_primary())
+    })
+}
+
+pub fn style_body(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(color_text_primary())
+    })
+}
+
+pub fn style_secondary(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(color_text_secondary())
+    })
+}
+
+pub fn style_mono(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        color: .Some(color_text_primary())
+    })
+}
+
+pub fn style_warn(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(color_warn())
+    })
+}
+
+pub fn style_danger(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(color_danger())
+    })
+}
+
+pub fn style_ok(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(color_ok())
+    })
+}
+
+pub fn style_panel(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(color_bg_surface())
+        border: .Some(color_border_subtle())
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(12.0)
+    })
+}
+
+pub fn draw_chip_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        bg: .Some(ui.Color.srgb(48, 62, 86, 1.0))
+        hover_bg: .Some(ui.Color.srgb(60, 78, 108, 1.0))
+        color: .Some(ui.Color.srgb(160, 206, 255, 1.0))
+        border: .Some(ui.Color.srgb(72, 102, 148, 1.0))
+        border_w: 1.0
+        radius: 12.0
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: 24.0 }, st, move msg)
+}

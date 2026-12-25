@@ -1,0 +1,95 @@
+namespace loyaltybase_core
+
+pub fn ean13_check_digit(payload: str) -> Option<u8> {
+    if payload.len() != 13 {
+        return .None
+    }
+    let digits: [u8; 13] = [0; 13]
+    for i in 0..13 {
+        let b = payload.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        digits[i] = b - '0'
+    }
+    let sum: u64 = 0
+    for i in 0..12 {
+        let weight: u64 = if i % 2 == 0 { 1 } else { 3 }
+        sum += digits[i].to_u64() * weight
+    }
+    let expected = ((10 - (sum % 10)) % 10).to_u8()
+    if digits[12] == expected {
+        .Some(expected)
+    } else {
+        .None
+    }
+}
+
+pub fn ean13_modules(payload: str) -> Option<Vec<bool>> {
+    if payload.len() != 13 {
+        return .None
+    }
+    let digits: [u8; 13] = [0; 13]
+    for i in 0..13 {
+        let b = payload.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        digits[i] = b - '0'
+    }
+
+    let l_codes: [u8; 10] = [
+        0b0001101u8, 0b0011001u8, 0b0010011u8, 0b0111101u8, 0b0100011u8,
+        0b0110001u8, 0b0101111u8, 0b0111011u8, 0b0110111u8, 0b0001011u8,
+    ]
+    let parity_patterns: [u8; 10] = [
+        0b000000u8, 0b001011u8, 0b001101u8, 0b001110u8, 0b010011u8,
+        0b011001u8, 0b011100u8, 0b010101u8, 0b010110u8, 0b011010u8,
+    ]
+
+    let modules = Vec.with_capacity<bool>(95)
+    // Start guard: 101
+    modules.push(true)
+    modules.push(false)
+    modules.push(true)
+
+    let parity = parity_patterns[digits[0].to_u64()]
+    for pos in 0..6 {
+        let digit = digits[pos + 1].to_u64()
+        let shift = (5 - pos).to_u8()
+        let use_g = ((parity >> shift) & 1) == 1
+        let l_code = l_codes[digit]
+        if use_g {
+            for bit in 0..7 {
+                modules.push(((l_code >> bit.to_u8()) & 1) == 0)
+            }
+        } else {
+            for step in 0..7 {
+                let bit = (6 - step).to_u8()
+                modules.push(((l_code >> bit) & 1) == 1)
+            }
+        }
+    }
+
+    // Center guard: 01010
+    modules.push(false)
+    modules.push(true)
+    modules.push(false)
+    modules.push(true)
+    modules.push(false)
+
+    // Right digits 7..13 use R-code (bitwise invert of L-code)
+    for idx in 7..13 {
+        let l_code = l_codes[digits[idx].to_u64()]
+        for step in 0..7 {
+            let bit = (6 - step).to_u8()
+            modules.push(((l_code >> bit) & 1) == 0)
+        }
+    }
+
+    // End guard: 101
+    modules.push(true)
+    modules.push(false)
+    modules.push(true)
+    .Some(move modules)
+}

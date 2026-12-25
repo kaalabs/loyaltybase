@@ -1,0 +1,66 @@
+namespace loyaltybase_core
+
+@derive(Eq)
+pub struct PrintCandidate {
+    pub program_name: str
+    pub member_name: str
+    pub image_available: bool
+    pub display_number: str
+    pub template: CardTemplate = .Barcode
+}
+
+@derive(Eq)
+pub struct PrintBlock {
+    pub program_name: str
+    pub member_name: str
+    pub image_missing: bool
+    pub barcode_too_long: bool
+}
+
+pub fn print_blocks(cards: [PrintCandidate], template: PrintTemplate) -> Vec<PrintBlock> {
+    let out: Vec<PrintBlock> = []
+    for card in cards {
+        let m = barcode_metrics_for_template(card.display_number, card.template, template)
+        let too_long = !m.is_printable
+        let missing = !card.image_available
+        if missing || too_long {
+            out.push(PrintBlock {
+                program_name: card.program_name.clone()
+                member_name: card.member_name.clone()
+                image_missing: missing
+                barcode_too_long: too_long
+            })
+        }
+    }
+    out
+}
+
+pub fn is_print_eligible(cards: [PrintCandidate], template: PrintTemplate) -> bool {
+    cards.len > 0 && print_blocks(cards, template).is_empty()
+}
+
+pub fn compatible_templates(cards: [PrintCandidate], templates: [PrintTemplate]) -> Vec<PrintTemplate> {
+    if cards.len == 0 {
+        return []
+    }
+    let out: Vec<PrintTemplate> = []
+    for t in templates {
+        if is_print_eligible(cards, t) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn is_print_action_available(cards: [PrintCandidate], templates: [PrintTemplate]) -> bool {
+    !compatible_templates(cards, templates).is_empty()
+}
+
+pub fn delete_confirmation(program_names: [str]) -> str {
+    if program_names.len == 1 {
+        let first = program_names[0]
+        return "Delete $first?"
+    }
+    let n = program_names.len
+    "Delete $n cards?"
+}

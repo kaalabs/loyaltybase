@@ -1,0 +1,331 @@
+namespace loyaltybase_app;
+
+@derive(Copy, Eq)
+pub enum WinId {
+    Main
+    Editor
+    CameraScan
+    Settings
+    PairDevice
+}
+
+pub enum Msg {
+    // Library
+    SelectCard { id: str }
+    ToggleSelectCard { id: str }
+    MoveCardUp { id: str }
+    MoveCardDown { id: str }
+    OpenNewCard
+    OpenEditCard { id: str }
+    RequestDeleteSelected
+    ConfirmDelete
+    CancelDelete
+    PrintSelected
+    ReloadLibrary
+
+    // Editor
+    CloseEditor
+    EditorProgramChanged { change: ui.FieldChange }
+    EditorMemberChanged { change: ui.FieldChange }
+    EditorNumberChanged { change: ui.FieldChange }
+    EditorMonthChanged { change: ui.FieldChange }
+    EditorYearChanged { change: ui.FieldChange }
+    EditorNoteChanged { change: ui.FieldChange }
+    EditorStyleChanged { change: ui.FieldChange }
+    EditorSetTemplate { template: loyaltybase_core.CardTemplate }
+    EditorPickFile
+    EditorPasteImage
+    EditorOpenCamera
+    EditorStartSearch
+    EditorCancelSearch
+    EditorSelectSlot { url: str }
+    EditorOpenUrl { url: str }
+    EditorStartGenerate
+    EditorStartRestore
+    EditorCancelArtwork
+    EditorRotate180
+    EditorSave
+
+    // Camera scanner
+    CloseCamera
+    CameraSelectDevice { id: str }
+    CameraManualCapture
+    CameraRetake
+    CameraRotateReview180
+    CameraScanFrontSide
+    CameraUseCapture
+    CameraTick
+
+    // Settings
+    OpenSettings
+    CloseSettings
+    SettingsSelectTab { tab: u64 }
+    SettingsGeminiKeyChanged { change: ui.FieldChange }
+    SettingsToggleRevealGeminiKey
+    SettingsSaveGeminiKey
+    SettingsPickVisionModel { idx: u64 }
+    SettingsPickImageModel { idx: u64 }
+    SettingsToggleDecisionRanking
+    SettingsToggleRemoteAccess
+    SettingsToggleMenuBar
+    SettingsHostnameChanged { change: ui.FieldChange }
+    SettingsControlUrlChanged { change: ui.FieldChange }
+    SettingsApplyRemoteConnection
+    SettingsAuthKeyChanged { change: ui.FieldChange }
+    SettingsToggleRevealAuthKey
+    SettingsSaveAuthKey
+    SettingsToggleAdvanced
+    SettingsRestartServer
+    SettingsRequestSignOut
+    SettingsConfirmSignOut
+    SettingsCancelSignOut
+    SettingsRequestRevoke { id: str, name: str }
+    SettingsConfirmRevoke
+    SettingsCancelRevoke
+    SettingsOpenUrl { url: str }
+
+    // Pair iOS Device
+    OpenPairDevice
+    ClosePairDevice
+    PairGenerateNew
+    PairCopyLink
+    PairTick
+
+    // System / Inbox
+    WakeInbox
+    WindowClosed { id: WinId }
+    RequestQuit
+}
+
+pub enum JobRequest {
+    WebImageSearch {
+        generation: u64
+        program_name: str
+        card_template: loyaltybase_core.CardTemplate
+        model_id: str
+        api_key: str
+        use_decision_ranking: bool
+    }
+    ExtractFields {
+        generation: u64
+        images: Vec<loyaltybase_core.RgbaImage>
+        barcodes: Vec<str>
+        detected_template: Option<loyaltybase_core.CardTemplate>
+        model_id: str
+        api_key: str
+    }
+    GenerateArtwork {
+        generation: u64
+        program_name: str
+        style_prompt: str
+        card_template: loyaltybase_core.CardTemplate
+        model_id: str
+        api_key: str
+    }
+    RestoreArtwork {
+        generation: u64
+        source: loyaltybase_core.RgbaImage
+        program_name: str
+        member_name: str
+        card_template: loyaltybase_core.CardTemplate
+        model_id: str
+        api_key: str
+    }
+    Shutdown
+}
+
+pub enum AppEvent {
+    SearchFinished {
+        generation: u64
+        candidates: Vec<DownloadedCandidate>
+        grounding_links: Vec<(str, str)>
+        ranking: Vec<loyaltybase_core.RankedCandidate>
+        error: Option<str>
+    }
+    ExtractionFinished {
+        generation: u64
+        fields: Option<loyaltybase_core.ExtractedCardFields>
+        error: Option<str>
+    }
+    ArtworkFinished {
+        generation: u64
+        image: Option<loyaltybase_core.RgbaImage>
+        prepared: Option<loyaltybase_core.PreparedImage>
+        caption: Option<str>
+        error: Option<str>
+    }
+}
+
+pub struct EditorWindowState {
+    pub open: bool = false
+    pub replacing_id: Option<str> = .None
+    pub model: loyaltybase_core.EditorModel
+    pub program_field: ui.TextField = ui.TextField {}
+    pub member_field: ui.TextField = ui.TextField {}
+    pub number_field: ui.TextField = ui.TextField {}
+    pub month_field: ui.TextField = ui.TextField {}
+    pub year_field: ui.TextField = ui.TextField {}
+    pub note_field: ui.TextField = ui.TextField {}
+    pub style_field: ui.TextField = ui.TextField {}
+    pub search_gen: u64 = 0
+    pub artwork_gen: u64 = 0
+    pub scan_gen: u64 = 0
+    pub search_status: Option<str> = .None
+    pub artwork_status: Option<str> = .None
+    pub scan_status: Option<str> = .None
+    pub save_message: Option<str> = .None
+    pub ai_notice: Option<str> = .None
+    pub grounding_links: Vec<(str, str)> = []
+    pub chosen_rgba: Option<loyaltybase_core.RgbaImage> = .None
+    pub chosen_preview_img: Option<ui.ImageId> = .None
+    pub chosen_preview_dirty: bool = false
+    pub slot_rgbas: Vec<(str, loyaltybase_core.RgbaImage)> = []
+    pub slot_imgs: Map<str, ui.ImageId> = Map.new()
+    pub slots_dirty: bool = false
+}
+
+pub fn EditorWindowState.new_empty() -> EditorWindowState {
+    EditorWindowState { model: loyaltybase_core.EditorModel.new() }
+}
+
+pub struct CameraWindowState {
+    pub open: bool = false
+    pub availability: loyaltybase_platform_macos.CameraAvailability = .Starting
+    pub devices: Vec<loyaltybase_platform_macos.CameraDeviceOption> = []
+    pub active_device_id: str = ""
+    pub artwork_only: bool = false
+    pub last_seq: u64 = 0
+    pub live_rgba: Option<loyaltybase_core.RgbaImage> = .None
+    pub live_img: Option<ui.ImageId> = .None
+    pub live_dirty: bool = false
+    pub cue_text: str = "Hold your loyalty card inside the frame"
+    pub hold_progress: f64 = 0.0
+    pub review_artwork: Option<loyaltybase_core.RgbaImage> = .None
+    pub review_rectified: Option<loyaltybase_core.RgbaImage> = .None
+    pub review_barcodes: Vec<str> = []
+    pub review_template: loyaltybase_core.CardTemplate = .Barcode
+    pub review_img: Option<ui.ImageId> = .None
+    pub review_dirty: bool = false
+    pub preserved_barcodes: Vec<str> = []
+    pub preserved_template: loyaltybase_core.CardTemplate = .Barcode
+}
+
+pub struct SettingsWindowState {
+    pub open: bool = false
+    pub active_tab: u64 = 0
+    pub gemini_key_field: ui.TextField = ui.TextField {}
+    pub reveal_gemini_key: bool = false
+    pub gemini_status: Option<str> = .None
+    pub hostname_field: ui.TextField = ui.TextField {}
+    pub control_url_field: ui.TextField = ui.TextField {}
+    pub auth_key_field: ui.TextField = ui.TextField {}
+    pub reveal_auth_key: bool = false
+    pub auth_key_status: Option<str> = .None
+    pub show_advanced: bool = false
+    pub confirm_sign_out: bool = false
+    pub pending_revoke_id: Option<str> = .None
+    pub pending_revoke_name: str = ""
+    pub copied_endpoint: bool = false
+}
+
+pub struct PairWindowState {
+    pub open: bool = false
+    pub code: str = ""
+    pub uri_string: str = ""
+    pub server_url: str = ""
+    pub expires_at_ns: i64 = 0
+    pub remaining_secs: i64 = 0
+    pub claimed_device_name: Option<str> = .None
+    pub error: Option<str> = .None
+    pub copied_link: bool = false
+    pub qr_img: Option<ui.ImageId> = .None
+    pub qr_dirty: bool = false
+}
+
+pub struct AppState {
+    pub main_open: bool = true
+    pub remote_access_enabled_build: bool = false
+    pub app_dir: str = ""
+    pub prefs: AppPreferences
+    pub cards: Vec<loyaltybase_core.StoredCard> = []
+    pub selected_ids: Vec<str> = []
+    pub store_failed: bool = false
+    pub store_failure_message: Option<str> = .None
+    pub error_message: Option<str> = .None
+    pub confirm_delete: bool = false
+    pub has_gemini_key: bool = false
+    pub gemini_key_source: str = ""
+
+    // GPU image caches for Main window
+    pub thumb_imgs: Map<str, ui.ImageId> = Map.new()
+    pub detail_card_id: str = ""
+    pub detail_img: Option<ui.ImageId> = .None
+    pub detail_dirty: bool = true
+    pub thumbs_dirty: bool = true
+
+    // Remote Access live status
+    pub edge_status: loyaltybase_server.EdgeStatus = .Stopped
+    pub edge_error: Option<str> = .None
+    pub paired_devices: Vec<loyaltybase_core.PairedDeviceSummaryDto> = []
+    pub owner_login: Option<str> = .None
+
+    // Secondary windows
+    pub editor: EditorWindowState
+    pub camera: CameraWindowState
+    pub settings: SettingsWindowState
+    pub pairing: PairWindowState
+
+    // Wake fd for Shell.fd
+    pub wake_read_fd: i32 = -1
+}
+
+pub fn AppState.selected_cards(s: AppState) -> Vec<loyaltybase_core.StoredCard> {
+    let out: Vec<loyaltybase_core.StoredCard> = []
+    for c in s.cards {
+        if s.selected_ids.contains(c.id) {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+pub fn AppState.primary_selected_card(s: AppState) -> Option<loyaltybase_core.StoredCard> {
+    for c in s.cards {
+        if s.selected_ids.contains(c.id) {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+pub fn AppState.selected_print_template(s: AppState) -> loyaltybase_core.PrintTemplate {
+    loyaltybase_core.PrintTemplate.resolve(.Some(s.prefs.selected_print_template_id.clone()), loyaltybase_core.PrintTemplate.built_in())
+}
+
+/// Renders a crisp pure-Blood QR matrix into an RGBA image for the Pair iOS Device window.
+pub fn render_qr_matrix_rgba(payload: str, target_px: u64 = 240) -> Option<loyaltybase_core.RgbaImage> {
+    let .Some(mat) = loyaltybase_core.qr_code_matrix(payload) else { return .None }
+    let quiet: u64 = 4
+    let total_mods = mat.size + quiet * 2
+    let scale = if target_px / total_mods < 2 { 2u64 } else { target_px / total_mods }
+    let side = total_mods * scale
+    let img = loyaltybase_core.RgbaImage.solid(side, side, 255, 255, 255, 255)
+    for r in 0..mat.size {
+        for c in 0..mat.size {
+            if mat.is_dark(r.to_i64(), c.to_i64()) {
+                let y0 = (r + quiet) * scale
+                let x0 = (c + quiet) * scale
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let off = ((y0 + dy) * side + (x0 + dx)) * 4
+                        img.pixels[off] = 0
+                        img.pixels[off + 1] = 0
+                        img.pixels[off + 2] = 0
+                        img.pixels[off + 3] = 255
+                    }
+                }
+            }
+        }
+    }
+    .Some(move img)
+}

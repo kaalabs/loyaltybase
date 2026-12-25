@@ -1,0 +1,51 @@
+namespace loyaltybase_app;
+
+pub const KEYCHAIN_SERVICE: str = "app.loyaltybase.LoyaltyBase"
+pub const GEMINI_KEY_ACCOUNT: str = "gemini-api-key"
+pub const TAILSCALE_AUTHKEY_ACCOUNT: str = "tailscale-auth-key"
+
+pub fn keychain_read(account: str) -> Option<str> needs { ui.desktop.CredentialHost } {
+    let res: Result<Vec<u8>, ui.desktop.CredentialError> = try {
+        Result.Ok(ui.desktop.CredentialHost.get(KEYCHAIN_SERVICE, account)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match move res {
+        .Ok(bytes) => {
+            let opt: Option<str> = try { .Some(std.text.from_utf8(bytes)?) } catch { std.Malformed { .. } => .None }
+            let s = opt ?? ""
+            let t = s.trim()
+            if t.is_empty() { Option.None } else { Option.Some(move t) }
+        }
+        .Err(_) => Option.None
+    }
+}
+
+pub fn keychain_save(account: str, raw_value: str) -> Option<str> needs { ui.desktop.CredentialHost } {
+    let trimmed = raw_value.trim()
+    if trimmed.is_empty() {
+        let _: Result<(), ui.desktop.CredentialError> = try {
+            Result.Ok(ui.desktop.CredentialHost.delete(KEYCHAIN_SERVICE, account)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        return .None
+    }
+    let res: Result<(), ui.desktop.CredentialError> = try {
+        ui.desktop.CredentialHost.set(KEYCHAIN_SERVICE, account, std.bytes.of_str(trimmed))?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Ok(_) => .None
+        .Err(_) => .Some("Could not save secret to macOS Keychain.")
+    }
+}
+
+pub fn resolve_effective_gemini_key() -> Option<loyaltybase_core.GeminiApiKeyResolution> needs { ui.desktop.CredentialHost, std.sys.Env } {
+    let kc = keychain_read(GEMINI_KEY_ACCOUNT)
+    let env_gem = std.sys.Env.var("GEMINI_API_KEY")
+    let env_goog = std.sys.Env.var("GOOGLE_API_KEY")
+    loyaltybase_core.resolve_gemini_api_key(kc, env_gem, env_goog)
+}

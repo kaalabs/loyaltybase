@@ -1,0 +1,155 @@
+namespace loyaltybase_app;
+
+test "preferences JSON roundtrip and atomic persistence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lb-prefs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let p = AppPreferences.default()
+        p.selected_print_template_id = "standard-id1"
+        p.gemini_use_decision_ranking = false
+        p.remote_access_enabled = true
+        p.remote_access_hostname = "my-mac"
+        p.remote_access_control_url = "https://hs.example.com"
+        p.show_menu_bar_extra = true
+        p.has_explicit_menu_bar_pref = true
+
+        save_preferences(tmp.path(), p)
+        let raw = std.sys.Fs.read_text(preferences_path(tmp.path()))?
+        let decoded = decode_preferences_json(raw)
+        assert decoded == p
+    }
+}
+
+test "keychain adapter save, read, and delete with Memory credential host" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory } {
+        assert keychain_read(GEMINI_KEY_ACCOUNT) is .None
+        assert keychain_save(GEMINI_KEY_ACCOUNT, "AIza-test-key-123") is .None
+        assert keychain_read(GEMINI_KEY_ACCOUNT) == .Some("AIza-test-key-123")
+        let resolved = resolve_effective_gemini_key()
+        assert resolved is .Some(_)
+        assert keychain_save(GEMINI_KEY_ACCOUNT, "") is .None
+        assert keychain_read(GEMINI_KEY_ACCOUNT) is .None
+    }
+}
+
+test "render_qr_matrix_rgba generates crisp scannable square QR bitmap" {
+    let qr_opt = render_qr_matrix_rgba("loyaltybase://pair?v=1&url=https%3A%2F%2Fcard.ts.net&code=abc&fp=11111111-2222-4333-8444-555555555555", 240)
+    assert qr_opt is .Some(_)
+    let .Some(qr) = move qr_opt else { return }
+    assert qr.width == qr.height
+    assert qr.width >= 100
+    // Top-left quiet zone pixel is pure white
+    assert qr.pixels[0] == 255 && qr.pixels[1] == 255 && qr.pixels[2] == 255
+}
+
+test "headless UI state transitions across Library, Editor, and Settings" {
+    let state = AppState {
+        prefs: AppPreferences.default()
+        remote_access_enabled_build: true
+        editor: EditorWindowState.new_empty()
+        camera: CameraWindowState {}
+        settings: SettingsWindowState {}
+        pairing: PairWindowState {}
+    }
+
+    assert apply_pure_ui_msg(mut state, .OpenNewCard) is .None
+    assert state.editor.open
+    assert !state.editor.model.can_save()
+
+    assert apply_pure_ui_msg(mut state, .EditorSetTemplate { template: .QrCode }) is .None
+    assert state.editor.model.draft.template == .QrCode
+
+    assert apply_pure_ui_msg(mut state, .CloseEditor) is .None
+    assert !state.editor.open
+
+    assert apply_pure_ui_msg(mut state, .SettingsSelectTab { tab: 1 }) is .None
+    assert state.settings.active_tab == 1
+
+    assert apply_pure_ui_msg(mut state, .SettingsRequestRevoke { id: "dev-1", name: "iPhone" }) is .None
+    assert state.settings.pending_revoke_id == .Some("dev-1")
+    assert apply_pure_ui_msg(mut state, .SettingsCancelRevoke) is .None
+    assert state.settings.pending_revoke_id is .None
+}
+
+test "headless UI layout and render pass across all 5 macOS windows" {
+    let card = loyaltybase_core.StoredCard {
+        id: "card-1"
+        program_name: "Albert Heijn"
+        member_name: "Jane Doe"
+        card_number: "2621234567893"
+        expiry_month: .Some(12)
+        expiry_year: .Some(2028)
+        note: "Main family card"
+        template: .Barcode
+        image_filename: "card-1.png"
+        created_at_ns: 1_700_000_000_000_000_000
+        updated_at_ns: 1_700_000_000_000_000_000
+        sort_order: .Some(0)
+    }
+    let state = AppState {
+        prefs: AppPreferences.default()
+        remote_access_enabled_build: true
+        cards: [card]
+        selected_ids: ["card-1"]
+        detail_card_id: "card-1"
+        has_gemini_key: true
+        edge_status: .Running {
+            info: loyaltybase_server.EdgeEndpointInfo {
+                fqdn: "loyaltybase.tailnet.ts.net"
+                owner_login: "jane@example.com"
+                https_enabled: true
+                tailscale_ips: ["100.64.0.1"]
+            }
+        }
+        editor: EditorWindowState.new_empty()
+        camera: CameraWindowState { open: true, availability: .Ready }
+        settings: SettingsWindowState { open: true, active_tab: 0 }
+        pairing: PairWindowState {
+            open: true
+            uri_string: "loyaltybase://pair?v=1&url=https%3A%2F%2Floyaltybase.tailnet.ts.net&code=abc&fp=11111111-2222-4333-8444-555555555555"
+            server_url: "https://loyaltybase.tailnet.ts.net"
+            remaining_secs: 280
+        }
+    }
+    state.editor.open = true
+    state.editor.grounding_links = [("Google Search", "https://google.com")]
+
+    // 1. Main Library window
+    let lib_scene = ui.Scene.new<Msg>(1020.0, 680.0)
+    let lib_shell = ui.FakeShell {}
+    let _ = lib_scene.step_outline_with(state, mut lib_shell, ui.OutlineText {}, draw_library_window)
+    assert lib_scene.node_count() > 10
+    assert lib_shell.quads > 0
+    assert lib_shell.runs > 0
+
+    // 2. Card Editor window
+    let ed_scene = ui.Scene.new<Msg>(820.0, 660.0)
+    let ed_shell = ui.FakeShell {}
+    let _ = ed_scene.step_outline_with(state, mut ed_shell, ui.OutlineText {}, draw_editor_window)
+    assert ed_scene.node_count() > 10
+    assert ed_shell.quads > 0
+
+    // 3. Camera Scanner window
+    let cam_scene = ui.Scene.new<Msg>(760.0, 560.0)
+    let cam_shell = ui.FakeShell {}
+    let _ = cam_scene.step_outline_with(state, mut cam_shell, ui.OutlineText {}, draw_camera_window)
+    assert cam_scene.node_count() > 5
+    assert cam_shell.quads > 0
+
+    // 4. Settings window (both Remote Access and Google AI tabs)
+    let set_scene = ui.Scene.new<Msg>(580.0, 640.0)
+    let set_shell = ui.FakeShell {}
+    let _ = set_scene.step_outline_with(state, mut set_shell, ui.OutlineText {}, draw_settings_window)
+    assert set_scene.node_count() > 10
+    state.settings.active_tab = 1
+    let _ = set_scene.step_outline_with(state, mut set_shell, ui.OutlineText {}, draw_settings_window)
+    assert set_scene.node_count() > 10
+
+    // 5. Pair iOS Device window
+    let pair_scene = ui.Scene.new<Msg>(460.0, 500.0)
+    let pair_shell = ui.FakeShell {}
+    let _ = pair_scene.step_outline_with(state, mut pair_shell, ui.OutlineText {}, draw_pair_device_window)
+    assert pair_scene.node_count() > 5
+    assert pair_shell.runs > 0
+}

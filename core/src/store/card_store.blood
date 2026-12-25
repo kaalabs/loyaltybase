@@ -1,0 +1,1255 @@
+namespace loyaltybase_core
+
+pub const CARD_STORE_SCHEMA_VERSION: i64 = 4
+pub const CARD_STORE_MAX_BACKUPS: u64 = 5
+
+priv const APPLE_REF_EPOCH_SECONDS: f64 = 978_307_200.0
+
+@derive(Eq)
+pub struct StoredCard {
+    pub id: str
+    pub program_name: str
+    pub member_name: str
+    pub card_number: str
+    pub expiry_month: Option<i64> = .None
+    pub expiry_year: Option<i64> = .None
+    pub note: str = ""
+    pub template: CardTemplate = .Barcode
+    pub image_filename: str
+    pub created_at_ns: i64
+    pub updated_at_ns: i64
+    pub revision: i64 = 0
+    pub image_sha256: str = ""
+    pub image_byte_count: i64 = 0
+    pub sort_order: Option<i64> = .None
+}
+
+pub fn StoredCard.display_number(c: StoredCard) -> str {
+    c.card_number.trim()
+}
+
+pub fn StoredCard.payload(c: StoredCard) -> str {
+    let dn = c.display_number()
+    match c.template {
+        .Barcode => barcode_payload(dn)
+        .QrCode => qr_code_payload(dn)
+    }
+}
+
+pub fn StoredCard.expiry_display(c: StoredCard) -> Option<str> {
+    if c.expiry_month is .Some(m) && c.expiry_year is .Some(y) {
+        .Some(loyaltybase_core.expiry_display(m, y))
+    } else {
+        .None
+    }
+}
+
+pub fn file_extension_for_image_filename(filename: str) -> str {
+    let last_dot: Option<u64> = .None
+    for i in 0..filename.len() {
+        if filename.byte(i) == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    if last_dot is .Some(pos) && pos + 1 < filename.len() {
+        let v: view str = filename[(pos + 1)..filename.len()]
+        let ext = std.text.ascii_lower_str(v.to_owned())
+        if !ext.is_empty() { return move ext }
+    }
+    "png"
+}
+
+pub fn StoredCard.image_extension(c: StoredCard) -> str {
+    file_extension_for_image_filename(c.image_filename)
+}
+
+pub fn StoredCard.sync_dto(c: StoredCard) -> CardSyncDto {
+    CardSyncDto {
+        id: c.id.clone()
+        program_name: c.program_name.clone()
+        member_name: c.member_name.clone()
+        card_number: c.card_number.clone()
+        expiry_month: c.expiry_month
+        expiry_year: c.expiry_year
+        note: c.note.clone()
+        template: c.template
+        image_sha256: c.image_sha256.clone()
+        image_extension: c.image_extension()
+        image_byte_count: c.image_byte_count
+        created_at_ns: c.created_at_ns
+        updated_at_ns: c.updated_at_ns
+        revision: c.revision
+        sort_order: c.sort_order
+    }
+}
+
+@derive(Eq)
+pub enum CardStoreError {
+    InvalidDraft { pub message: str }
+    MissingCard
+    MissingDevice
+    InvalidPairingData { pub message: str }
+    NewerDatabaseSchema { pub found: i64, pub supported: i64 }
+    Storage { pub message: str }
+}
+
+// --- SQLite value helpers ---
+
+priv fn val_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn val_opt_text(opt: Option<str>) -> bsqlite.OwnedVal {
+    if opt is .Some(s) {
+        val_text(s)
+    } else {
+        bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn val_opt_int(opt: Option<i64>) -> bsqlite.OwnedVal {
+    match opt {
+        .Some(i) => bsqlite.OwnedVal.Int(i)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.remove(path)?) } catch { e => Result.Err(move e) }
+}
+
+priv fn rename_file_quiet(src: str, dst: str) needs { std.sys.Fs } {
+    let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.rename(src, dst)?) } catch { e => Result.Err(move e) }
+}
+
+priv fn cell_str(row: view bsqlite.OutRow, col: u64) -> str {
+    if col >= row.vals.len() { return "" }
+    match row.vals[col] {
+        .Text(bytes) => {
+            let opt: Option<str> = try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+            opt ?? ""
+        }
+        .Int(i) => "$i"
+        _ => ""
+    }
+}
+
+priv fn cell_opt_str(row: view bsqlite.OutRow, col: u64) -> Option<str> {
+    if col >= row.vals.len() { return .None }
+    match row.vals[col] {
+        .Null => .None
+        .Text(bytes) => try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+        _ => .None
+    }
+}
+
+priv fn cell_i64(row: view bsqlite.OutRow, col: u64) -> i64 {
+    if col >= row.vals.len() { return 0 }
+    match row.vals[col] {
+        .Int(i) => i
+        .Real(f) => f.to_i64()
+        _ => 0
+    }
+}
+
+priv fn cell_opt_i64(row: view bsqlite.OutRow, col: u64) -> Option<i64> {
+    if col >= row.vals.len() { return .None }
+    match row.vals[col] {
+        .Null => .None
+        .Int(i) => .Some(i)
+        .Real(f) => .Some(f.to_i64())
+        _ => .None
+    }
+}
+
+priv fn cell_uuid_str(row: view bsqlite.OutRow, col: u64) -> Option<str> {
+    if col >= row.vals.len() { return .None }
+    match row.vals[col] {
+        .Blob(bytes) => uuid_from_raw_bytes(bytes)
+        .Text(bytes) => {
+            let s: Option<str> = try { .Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => .None }
+            if s is .Some(raw) { normalize_uuid_upper(raw) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn cell_coredata_date_ns(row: view bsqlite.OutRow, col: u64) -> Option<i64> {
+    if col >= row.vals.len() { return .None }
+    match row.vals[col] {
+        .Null => .None
+        .Real(secs) => .Some(std.f64.round((secs + APPLE_REF_EPOCH_SECONDS) * 1_000_000_000.0).to_i64())
+        .Int(secs) => .Some(((secs.to_f64() + APPLE_REF_EPOCH_SECONDS) * 1_000_000_000.0).to_i64())
+        _ => .None
+    }
+}
+
+priv fn map_db_err(e: bsqlite.Error) -> CardStoreError {
+    CardStoreError.Storage { message: bsqlite.error_text(e) }
+}
+
+priv fn map_io_err(e: std.sys.IoError) -> CardStoreError {
+    CardStoreError.Storage { message: "I/O error at ${e.path}" }
+}
+
+// --- Natural / localized-standard string comparison (case-insensitive, numeric-aware) ---
+
+priv fn natural_compare(a: str, b: str) -> Ordering {
+    let la = std.text.lower(a)
+    let lb = std.text.lower(b)
+    let ba = std.bytes.of_str(la)
+    let bb = std.bytes.of_str(lb)
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while ia < ba.len() && ib < bb.len() {
+        let ca = ba[ia]
+        let cb = bb[ib]
+        if ca >= '0' && ca <= '9' && cb >= '0' && cb <= '9' {
+            let sa = ia
+            while ia < ba.len() && ba[ia] >= '0' && ba[ia] <= '9' { ia += 1 }
+            let sb = ib
+            while ib < bb.len() && bb[ib] >= '0' && bb[ib] <= '9' { ib += 1 }
+            // Skip leading zeros for numeric comparison
+            let na = sa
+            while na < ia && ba[na] == '0' { na += 1 }
+            let nb = sb
+            while nb < ib && bb[nb] == '0' { nb += 1 }
+            let len_a = ia - na
+            let len_b = ib - nb
+            if len_a != len_b {
+                return if len_a < len_b { Ordering.Less } else { Ordering.Greater }
+            }
+            for k in 0..len_a {
+                if ba[na + k] != bb[nb + k] {
+                    return if ba[na + k] < bb[nb + k] { Ordering.Less } else { Ordering.Greater }
+                }
+            }
+            if (ia - sa) != (ib - sb) {
+                return if (ia - sa) < (ib - sb) { Ordering.Less } else { Ordering.Greater }
+            }
+        } else {
+            if ca != cb {
+                return if ca < cb { Ordering.Less } else { Ordering.Greater }
+            }
+            ia += 1
+            ib += 1
+        }
+    }
+    if ia < ba.len() {
+        Ordering.Greater
+    } else if ib < bb.len() {
+        Ordering.Less
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn card_sort_compare(a: StoredCard, b: StoredCard) -> Ordering {
+    match (a.sort_order, b.sort_order) {
+        (.Some(l), .Some(r)) if l != r => return if l < r { Ordering.Less } else { Ordering.Greater }
+        (.Some(_), .None) => return Ordering.Less
+        (.None, .Some(_)) => return Ordering.Greater
+        _ => ()
+    }
+    let pc = natural_compare(a.program_name, b.program_name)
+    if !(pc is .Equal) { return pc }
+    let mc = natural_compare(a.member_name, b.member_name)
+    if !(mc is .Equal) { return mc }
+    if a.id < b.id { Ordering.Less } else if a.id > b.id { Ordering.Greater } else { Ordering.Equal }
+}
+
+// --- Schema creation & legacy SwiftData migration ---
+
+priv fn create_blood_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS cards (
+            id TEXT PRIMARY KEY NOT NULL,
+            program_name TEXT NOT NULL,
+            member_name TEXT NOT NULL,
+            card_number TEXT NOT NULL,
+            expiry_month INTEGER,
+            expiry_year INTEGER,
+            note TEXT NOT NULL DEFAULT '',
+            template TEXT NOT NULL DEFAULT 'barcode',
+            image_filename TEXT NOT NULL,
+            created_at_ns INTEGER NOT NULL,
+            updated_at_ns INTEGER NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 0,
+            image_sha256 TEXT NOT NULL DEFAULT '',
+            image_byte_count INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER
+        )
+        """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS deleted_cards (
+            id TEXT PRIMARY KEY NOT NULL,
+            deleted_at_ns INTEGER NOT NULL,
+            revision INTEGER NOT NULL
+        )
+        """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS paired_devices (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            tailscale_login TEXT NOT NULL,
+            tailscale_node_id TEXT NOT NULL DEFAULT '',
+            token_hash TEXT NOT NULL,
+            created_at_ns INTEGER NOT NULL,
+            last_seen_at_ns INTEGER NOT NULL,
+            revoked_at_ns INTEGER
+        )
+        """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS server_state (
+            key TEXT PRIMARY KEY NOT NULL,
+            server_id TEXT NOT NULL,
+            latest_revision INTEGER NOT NULL DEFAULT 0,
+            owner_tailscale_login TEXT
+        )
+        """)?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_cards_revision ON cards(revision)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_cards_sha256 ON cards(image_sha256)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_deleted_cards_revision ON deleted_cards(revision)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_paired_devices_token_hash ON paired_devices(token_hash)")?
+}
+
+priv fn read_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.returning("PRAGMA user_version")?
+    if rs.get(0) is .Some(row) {
+        return cell_i64(row, 0)
+    }
+    0
+}
+
+priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1", [val_text(name)])?
+    !rs.is_empty()
+}
+
+priv fn table_has_column(mut db: bsqlite.Database, table: str, col_upper: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.returning("PRAGMA table_info($table)")?
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            if std.text.ascii_upper_str(cell_str(row, 1)) == col_upper {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn backup_store_file(store_path: str, backups_dir: str, label: str, now_ns: i64) needs { std.sys.Fs, std.sys.Random } fails { CardStoreError } {
+    try { std.sys.Fs.make_dir_all(backups_dir)? } catch { e => fail map_io_err(e) }
+    let short_id = try {
+        let u = std.Uuid.v4()?
+        let txt = u.text()
+        let v: view str = txt[0..8]
+        v.to_owned()
+    } catch {
+        std.os.Errno { .. } => "00000000"
+    }
+    let ts_sec = now_ns / 1_000_000_000
+    let dest = std.path.join(backups_dir, "store-$label-$ts_sec-$short_id.sqlite")
+    let staging = std.path.join(backups_dir, ".$short_id.sqlite.tmp")
+    try {
+        let _ = std.sys.Fs.copy_file(store_path, staging)?
+        std.sys.Fs.rename(staging, dest)?
+    } catch {
+        e => {
+            remove_file_quiet(staging)
+            fail map_io_err(e)
+        }
+    }
+    prune_old_backups(backups_dir, CARD_STORE_MAX_BACKUPS)
+}
+
+priv fn prune_old_backups(backups_dir: str, max_backups: u64) needs { std.sys.Fs } {
+    if max_backups == 0 { return }
+    let entries = try { std.sys.Fs.list(backups_dir)? } catch { std.sys.IoError { .. } => return }
+    let backups: Vec<(i64, str)> = []
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        if !std.text.ascii_lower_str(entry.name).ends_with(".sqlite") { continue }
+        let full = std.path.join(backups_dir, entry.name)
+        let mtime = try { std.sys.Fs.stat(full)?.modified.ns } catch { std.sys.IoError { .. } => 0i64 }
+        backups.push((mtime, move full))
+    }
+    if backups.len() <= max_backups { return }
+    backups.sort_by { a, b =>
+        if a.0 != b.0 {
+            if a.0 > b.0 { Ordering.Less } else { Ordering.Greater }
+        } else if a.1 > b.1 {
+            Ordering.Less
+        } else if a.1 < b.1 {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    for i in max_backups..backups.len() {
+        remove_file_quiet(backups[i].1)
+    }
+}
+
+priv fn migrate_swiftdata_to_blood(
+    store_path: str,
+    directory: str,
+    backups_dir: str,
+    stored_version: i64,
+    supported_version: i64,
+    now_ns: i64
+) needs { std.sys.Fs, std.sys.Random } fails { CardStoreError } {
+    // 1. Always take a single-file backup first.
+    backup_store_file(store_path, backups_dir, "swiftdata-v$stored_version", now_ns)?
+
+    // 2. Read all legacy SwiftData entities from the original DB.
+    let legacy = try { bsqlite.Database.open(store_path)? } catch { e => fail map_db_err(e) }
+    defer legacy.close()
+
+    let cards: Vec<StoredCard> = []
+    if (try { table_exists(mut legacy, "ZCARDENTITY")? } catch { e => fail map_db_err(e) }) {
+        let has_tpl = try { table_has_column(mut legacy, "ZCARDENTITY", "ZTEMPLATERAWVALUE")? } catch { e => fail map_db_err(e) }
+        let has_rev = try { table_has_column(mut legacy, "ZCARDENTITY", "ZREVISION")? } catch { e => fail map_db_err(e) }
+        let has_sha = try { table_has_column(mut legacy, "ZCARDENTITY", "ZIMAGESHA256")? } catch { e => fail map_db_err(e) }
+        let has_bc = try { table_has_column(mut legacy, "ZCARDENTITY", "ZIMAGEBYTECOUNT")? } catch { e => fail map_db_err(e) }
+        let has_so = try { table_has_column(mut legacy, "ZCARDENTITY", "ZSORTORDER")? } catch { e => fail map_db_err(e) }
+
+        let tpl_expr = if has_tpl { "ZTEMPLATERAWVALUE" } else { "'barcode'" }
+        let rev_expr = if has_rev { "ZREVISION" } else { "0" }
+        let sha_expr = if has_sha { "ZIMAGESHA256" } else { "''" }
+        let bc_expr = if has_bc { "ZIMAGEBYTECOUNT" } else { "0" }
+        let so_expr = if has_so { "ZSORTORDER" } else { "NULL" }
+
+        let sql = "SELECT ZID, ZPROGRAMNAME, ZMEMBERNAME, ZCARDNUMBER, ZEXPIRYMONTH, ZEXPIRYYEAR, ZNOTE, $tpl_expr, ZIMAGEFILENAME, ZCREATEDAT, ZUPDATEDAT, $rev_expr, $sha_expr, $bc_expr, $so_expr FROM ZCARDENTITY"
+        let rs = try { legacy.query(sql)? } catch { e => fail map_db_err(e) }
+        for i in 0..rs.len() {
+            let .Some(row) = rs.get(i) else { continue }
+            let id = cell_uuid_str(row, 0) ?? (try { uuid_v4_upper()? } catch { std.os.Errno { .. } => "00000000-0000-4000-8000-000000000000" })
+            let tpl = CardTemplate.from_raw(cell_str(row, 7)) ?? .Barcode
+            cards.push(StoredCard {
+                id: move id
+                program_name: cell_str(row, 1)
+                member_name: cell_str(row, 2)
+                card_number: cell_str(row, 3)
+                expiry_month: cell_opt_i64(row, 4)
+                expiry_year: cell_opt_i64(row, 5)
+                note: cell_str(row, 6)
+                template: tpl
+                image_filename: cell_str(row, 8)
+                created_at_ns: cell_coredata_date_ns(row, 9) ?? now_ns
+                updated_at_ns: cell_coredata_date_ns(row, 10) ?? now_ns
+                revision: cell_i64(row, 11)
+                image_sha256: cell_str(row, 12)
+                image_byte_count: cell_i64(row, 13)
+                sort_order: cell_opt_i64(row, 14)
+            })
+        }
+    }
+
+    let tombstones: Vec<TombstoneSyncDto> = []
+    if (try { table_exists(mut legacy, "ZDELETEDCARDENTITY")? } catch { e => fail map_db_err(e) }) {
+        let rs = try { legacy.query("SELECT ZID, ZDELETEDAT, ZREVISION FROM ZDELETEDCARDENTITY")? } catch { e => fail map_db_err(e) }
+        for i in 0..rs.len() {
+            let .Some(row) = rs.get(i) else { continue }
+            let .Some(id) = cell_uuid_str(row, 0) else { continue }
+            tombstones.push(TombstoneSyncDto {
+                id: move id
+                deleted_at_ns: cell_coredata_date_ns(row, 1) ?? now_ns
+                revision: cell_i64(row, 2)
+            })
+        }
+    }
+
+    let devices: Vec<(PairedDeviceSummaryDto, str)> = []
+    if (try { table_exists(mut legacy, "ZPAIREDDEVICEENTITY")? } catch { e => fail map_db_err(e) }) {
+        let rs = try { legacy.query("SELECT ZID, ZNAME, ZPLATFORM, ZTAILSCALELOGIN, ZTAILSCALENODEID, ZTOKENHASH, ZCREATEDAT, ZLASTSEENAT, ZREVOKEDAT FROM ZPAIREDDEVICEENTITY")? } catch { e => fail map_db_err(e) }
+        for i in 0..rs.len() {
+            let .Some(row) = rs.get(i) else { continue }
+            let .Some(id) = cell_uuid_str(row, 0) else { continue }
+            let dto = PairedDeviceSummaryDto {
+                id: move id
+                name: cell_str(row, 1)
+                platform: cell_str(row, 2)
+                tailscale_login: cell_str(row, 3)
+                tailscale_node_id: cell_str(row, 4)
+                created_at_ns: cell_coredata_date_ns(row, 6) ?? now_ns
+                last_seen_at_ns: cell_coredata_date_ns(row, 7) ?? now_ns
+                revoked_at_ns: cell_coredata_date_ns(row, 8)
+            }
+            devices.push((move dto, cell_str(row, 5)))
+        }
+    }
+
+    let state_server_id: Option<str> = .None
+    let state_latest_rev: i64 = 0
+    let state_owner: Option<str> = .None
+    if (try { table_exists(mut legacy, "ZSERVERSTATEENTITY")? } catch { e => fail map_db_err(e) }) {
+        let rs = try { legacy.query("SELECT ZKEY, ZSERVERID, ZLATESTREVISION, ZOWNERTAILSCALELOGIN FROM ZSERVERSTATEENTITY")? } catch { e => fail map_db_err(e) }
+        for i in 0..rs.len() {
+            let .Some(row) = rs.get(i) else { continue }
+            let key = cell_str(row, 0)
+            if key == "primary" || state_server_id is .None {
+                state_server_id = cell_uuid_str(row, 1)
+                state_latest_rev = cell_i64(row, 2)
+                state_owner = cell_opt_str(row, 3)
+                if key == "primary" { break }
+            }
+        }
+    }
+
+    // 3. Build clean Blood-schema staging DB and swap atomically.
+    let staging = std.path.join(directory, ".store.migrating.sqlite")
+    remove_file_quiet(staging)
+    let dst = try { bsqlite.Database.open_rw(staging)? } catch { e => fail map_db_err(e) }
+    let write_res: Result<(), CardStoreError> = try {
+        try {
+            create_blood_schema(mut dst)?
+            let _ = dst.exec("BEGIN IMMEDIATE")?
+            for c in cards {
+                let _ = dst.exec_params(
+                    "INSERT INTO cards (id, program_name, member_name, card_number, expiry_month, expiry_year, note, template, image_filename, created_at_ns, updated_at_ns, revision, image_sha256, image_byte_count, sort_order) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                    [
+                        val_text(c.id), val_text(c.program_name), val_text(c.member_name), val_text(c.card_number),
+                        val_opt_int(c.expiry_month), val_opt_int(c.expiry_year), val_text(c.note), val_text(c.template.raw_value()),
+                        val_text(c.image_filename), bsqlite.OwnedVal.Int(c.created_at_ns), bsqlite.OwnedVal.Int(c.updated_at_ns),
+                        bsqlite.OwnedVal.Int(c.revision), val_text(c.image_sha256), bsqlite.OwnedVal.Int(c.image_byte_count),
+                        val_opt_int(c.sort_order),
+                    ]
+                )?
+            }
+            for t in tombstones {
+                let _ = dst.exec_params(
+                    "INSERT OR REPLACE INTO deleted_cards (id, deleted_at_ns, revision) VALUES (?1,?2,?3)",
+                    [val_text(t.id), bsqlite.OwnedVal.Int(t.deleted_at_ns), bsqlite.OwnedVal.Int(t.revision)]
+                )?
+            }
+            for pair in devices {
+                let d = pair.0
+                let _ = dst.exec_params(
+                    "INSERT INTO paired_devices (id, name, platform, tailscale_login, tailscale_node_id, token_hash, created_at_ns, last_seen_at_ns, revoked_at_ns) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    [
+                        val_text(d.id), val_text(d.name), val_text(d.platform), val_text(d.tailscale_login),
+                        val_text(d.tailscale_node_id), val_text(pair.1), bsqlite.OwnedVal.Int(d.created_at_ns),
+                        bsqlite.OwnedVal.Int(d.last_seen_at_ns), val_opt_int(d.revoked_at_ns),
+                    ]
+                )?
+            }
+            if state_server_id is .Some(sid) {
+                let _ = dst.exec_params(
+                    "INSERT OR REPLACE INTO server_state (key, server_id, latest_revision, owner_tailscale_login) VALUES ('primary', ?1, ?2, ?3)",
+                    [val_text(sid), bsqlite.OwnedVal.Int(state_latest_rev), val_opt_text(state_owner)]
+                )?
+            }
+            let _ = dst.exec("COMMIT")?
+            let _ = dst.exec("PRAGMA user_version = $supported_version")?
+        } catch {
+            e => fail map_db_err(e)
+        }
+        Result.Ok(())
+    } catch {
+        ce => Result.Err(move ce)
+    }
+    dst.close()
+    match move write_res {
+        .Ok(_) => ()
+        .Err(ce) => {
+            remove_file_quiet(staging)
+            fail ce
+        }
+    }
+
+    // Remove legacy WAL/SHM sidecars before swapping the new store into place.
+    remove_file_quiet("$store_path-wal")
+    remove_file_quiet("$store_path-shm")
+    try { std.sys.Fs.rename(staging, store_path)? } catch { e => fail map_io_err(e) }
+}
+
+// --- CardStore ---
+
+pub linear struct CardStore {
+    pub directory: str
+    priv db: bsqlite.Database
+}
+
+pub fn CardStore.open(directory: str) -> CardStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CardStoreError } {
+    CardStore.open_with_version(directory, CARD_STORE_SCHEMA_VERSION)?
+}
+
+pub fn CardStore.open_with_version(directory: str, supported_version: i64) -> CardStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CardStoreError } {
+    let images_dir = std.path.join(directory, "images")
+    let tmp_dir = std.path.join(directory, "tmp")
+    let backups_dir = std.path.join(directory, "backups")
+    try {
+        std.sys.Fs.make_dir_all(directory)?
+        std.sys.Fs.make_dir_all(images_dir)?
+        std.sys.Fs.make_dir_all(tmp_dir)?
+    } catch {
+        e => fail map_io_err(e)
+    }
+
+    // Clean stale tmp files on launch
+    let stale_entries = try { std.sys.Fs.list(tmp_dir)? } catch { std.sys.IoError { .. } => [] }
+    for entry in stale_entries {
+        remove_file_quiet(std.path.join(tmp_dir, entry.name))
+    }
+
+    let store_path = std.path.join(directory, "store.sqlite")
+    let now_ns = std.sys.Clock.wall().ns
+    let file_exists = try { std.sys.Fs.exists(store_path)? } catch { std.sys.IoError { .. } => false }
+    let file_size: u64 = if file_exists {
+        try { std.sys.Fs.stat(store_path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    } else {
+        0u64
+    }
+
+    if file_exists && file_size > 0 {
+        let probe = try { bsqlite.Database.open(store_path)? } catch { e => fail map_db_err(e) }
+        let probe_res: Result<(i64, bool), CardStoreError> = try {
+            let ver = try { read_user_version(mut probe)? } catch { e => fail map_db_err(e) }
+            let is_legacy = try { table_exists(mut probe, "ZCARDENTITY")? } catch { e => fail map_db_err(e) }
+            Result.Ok((ver, is_legacy))
+        } catch {
+            ce => Result.Err(move ce)
+        }
+        probe.close()
+        let (stored_ver, is_legacy) = match move probe_res {
+            .Ok(pair) => pair
+            .Err(ce) => fail ce
+        }
+        if stored_ver > supported_version {
+            fail .NewerDatabaseSchema { found: stored_ver, supported: supported_version }
+        }
+        if is_legacy {
+            migrate_swiftdata_to_blood(store_path, directory, backups_dir, stored_ver, supported_version, now_ns)?
+        } else if stored_ver < supported_version {
+            backup_store_file(store_path, backups_dir, "v$stored_ver", now_ns)?
+        }
+    }
+
+    let db = try { bsqlite.Database.open_rw(store_path)? } catch { e => fail map_db_err(e) }
+    let store = CardStore { directory: directory.clone(), db: move db }
+    let init_res: Result<(), CardStoreError> = try {
+        create_blood_schema(mut store.db)?
+        let _ = store.db.exec("PRAGMA user_version = $supported_version")?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(map_db_err(e))
+    }
+    if init_res is .Err(ce) {
+        store.close()
+        fail ce
+    }
+    let backfill_res: Result<(), CardStoreError> = try {
+        ensure_sync_state_and_backfill(mut store)?
+        Result.Ok(())
+    } catch {
+        ce => Result.Err(move ce)
+    }
+    if backfill_res is .Err(ce) {
+        store.close()
+        fail ce
+    }
+    store
+}
+
+pub fn CardStore.close(move s: CardStore) needs { std.sys.Fs } {
+    let CardStore { db, directory: _ } = move s
+    db.close()
+}
+
+pub fn CardStore.backups_directory(s: CardStore) -> str {
+    std.path.join(s.directory, "backups")
+}
+
+pub fn CardStore.temp_directory(s: CardStore) -> str {
+    std.path.join(s.directory, "tmp")
+}
+
+pub fn CardStore.image_path(s: CardStore, filename: str) -> str {
+    std.path.join(std.path.join(s.directory, "images"), filename)
+}
+
+pub fn CardStore.image_is_readable_native(s: CardStore, filename: str) -> bool needs { std.sys.Fs } {
+    let path = s.image_path(filename)
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return false }
+    decode_image_native(bytes) is .Some(_)
+}
+
+priv fn card_from_row(row: view bsqlite.OutRow) -> StoredCard {
+    StoredCard {
+        id: cell_str(row, 0)
+        program_name: cell_str(row, 1)
+        member_name: cell_str(row, 2)
+        card_number: cell_str(row, 3)
+        expiry_month: cell_opt_i64(row, 4)
+        expiry_year: cell_opt_i64(row, 5)
+        note: cell_str(row, 6)
+        template: CardTemplate.from_raw(cell_str(row, 7)) ?? .Barcode
+        image_filename: cell_str(row, 8)
+        created_at_ns: cell_i64(row, 9)
+        updated_at_ns: cell_i64(row, 10)
+        revision: cell_i64(row, 11)
+        image_sha256: cell_str(row, 12)
+        image_byte_count: cell_i64(row, 13)
+        sort_order: cell_opt_i64(row, 14)
+    }
+}
+
+priv fn device_from_row(row: view bsqlite.OutRow) -> PairedDeviceSummaryDto {
+    PairedDeviceSummaryDto {
+        id: cell_str(row, 0)
+        name: cell_str(row, 1)
+        platform: cell_str(row, 2)
+        tailscale_login: cell_str(row, 3)
+        tailscale_node_id: cell_str(row, 4)
+        created_at_ns: cell_i64(row, 5)
+        last_seen_at_ns: cell_i64(row, 6)
+        revoked_at_ns: cell_opt_i64(row, 7)
+    }
+}
+
+priv fn ensure_sync_state_and_backfill(mut s: CardStore) needs { std.sys.Fs, std.sys.Random } fails { CardStoreError } {
+    let rs = try { s.db.query("SELECT server_id, latest_revision FROM server_state WHERE key = 'primary' LIMIT 1")? } catch { e => fail map_db_err(e) }
+    let latest_rev: i64 = if rs.get(0) is .Some(row) {
+        cell_i64(row, 1)
+    } else {
+        let sid = try { uuid_v4_upper()? } catch { std.os.Errno { .. } => fail .Storage { message: "Random UUID failed" } }
+        try {
+            let _ = s.db.exec_params(
+                "INSERT INTO server_state (key, server_id, latest_revision, owner_tailscale_login) VALUES ('primary', ?1, 0, NULL)",
+                [val_text(sid)]
+            )?
+        } catch { e => fail map_db_err(e) }
+        0
+    }
+
+    let cards = s.all_cards()?
+    let max_rev = latest_rev
+    for c in cards {
+        if c.revision > max_rev { max_rev = c.revision }
+    }
+    let trs = try { s.db.query("SELECT MAX(revision) FROM deleted_cards")? } catch { e => fail map_db_err(e) }
+    if trs.get(0) is .Some(row) {
+        let tr = cell_i64(row, 0)
+        if tr > max_rev { max_rev = tr }
+    }
+
+    let next_rev = max_rev
+    let mutated = max_rev != latest_rev
+    for c in cards {
+        let sha = c.image_sha256.clone()
+        let bcount = c.image_byte_count
+        let rev = c.revision
+        let changed = false
+        if sha.is_empty() || bcount == 0 {
+            let img_bytes: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(s.image_path(c.image_filename))?) } catch { std.sys.IoError { .. } => Option.None }
+            if img_bytes is .Some(bytes) {
+                sha = sha256_hex_bytes(bytes)
+                bcount = bytes.len().to_i64()
+                changed = true
+            }
+        }
+        if rev == 0 {
+            next_rev += 1
+            rev = next_rev
+            changed = true
+        }
+        if changed {
+            mutated = true
+            try {
+                let _ = s.db.exec_params(
+                    "UPDATE cards SET revision = ?1, image_sha256 = ?2, image_byte_count = ?3 WHERE id = ?4",
+                    [bsqlite.OwnedVal.Int(rev), val_text(sha), bsqlite.OwnedVal.Int(bcount), val_text(c.id)]
+                )?
+            } catch { e => fail map_db_err(e) }
+        }
+    }
+    if mutated {
+        try {
+            let _ = s.db.exec_params("UPDATE server_state SET latest_revision = ?1 WHERE key = 'primary'", [bsqlite.OwnedVal.Int(next_rev)])?
+        } catch { e => fail map_db_err(e) }
+    }
+}
+
+priv fn bump_revision(mut s: CardStore) -> i64 needs { std.sys.Fs } fails { CardStoreError } {
+    let cur = s.latest_revision()?
+    let next = cur + 1
+    try {
+        let _ = s.db.exec_params("UPDATE server_state SET latest_revision = ?1 WHERE key = 'primary'", [bsqlite.OwnedVal.Int(next)])?
+    } catch { e => fail map_db_err(e) }
+    next
+}
+
+pub fn CardStore.all_cards(mut s: CardStore) -> Vec<StoredCard> needs { std.sys.Fs } fails { CardStoreError } {
+    let rs = try {
+        s.db.query("SELECT id, program_name, member_name, card_number, expiry_month, expiry_year, note, template, image_filename, created_at_ns, updated_at_ns, revision, image_sha256, image_byte_count, sort_order FROM cards")?
+    } catch { e => fail map_db_err(e) }
+    let out = Vec.with_capacity<StoredCard>(rs.len())
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            out.push(card_from_row(row))
+        }
+    }
+    out.sort_by { a, b => card_sort_compare(a, b) }
+    out
+}
+
+pub fn CardStore.card_by_id(mut s: CardStore, id: str) -> Option<StoredCard> needs { std.sys.Fs } fails { CardStoreError } {
+    let rs = try {
+        s.db.query_params(
+            "SELECT id, program_name, member_name, card_number, expiry_month, expiry_year, note, template, image_filename, created_at_ns, updated_at_ns, revision, image_sha256, image_byte_count, sort_order FROM cards WHERE id = ?1 LIMIT 1",
+            [val_text(id)]
+        )?
+    } catch { e => fail map_db_err(e) }
+    if rs.get(0) is .Some(row) {
+        .Some(card_from_row(row))
+    } else {
+        .None
+    }
+}
+
+pub fn CardStore.server_id(mut s: CardStore) -> str needs { std.sys.Fs } fails { CardStoreError } {
+    let rs = try { s.db.query("SELECT server_id FROM server_state WHERE key = 'primary' LIMIT 1")? } catch { e => fail map_db_err(e) }
+    if rs.get(0) is .Some(row) { cell_str(row, 0) } else { "" }
+}
+
+pub fn CardStore.latest_revision(mut s: CardStore) -> i64 needs { std.sys.Fs } fails { CardStoreError } {
+    let rs = try { s.db.query("SELECT latest_revision FROM server_state WHERE key = 'primary' LIMIT 1")? } catch { e => fail map_db_err(e) }
+    if rs.get(0) is .Some(row) { cell_i64(row, 0) } else { 0 }
+}
+
+pub fn CardStore.owner_tailscale_login(mut s: CardStore) -> Option<str> needs { std.sys.Fs } fails { CardStoreError } {
+    let rs = try { s.db.query("SELECT owner_tailscale_login FROM server_state WHERE key = 'primary' LIMIT 1")? } catch { e => fail map_db_err(e) }
+    if rs.get(0) is .Some(row) { cell_opt_str(row, 0) } else { .None }
+}
+
+pub fn CardStore.set_owner_tailscale_login(mut s: CardStore, login: Option<str>) needs { std.sys.Fs } fails { CardStoreError } {
+    let norm: Option<str> = if login is .Some(raw) {
+        let t = raw.trim()
+        if t.is_empty() { .None } else { .Some(move t) }
+    } else {
+        .None
+    }
+    try {
+        let _ = s.db.exec_params("UPDATE server_state SET owner_tailscale_login = ?1 WHERE key = 'primary'", [val_opt_text(norm)])?
+    } catch { e => fail map_db_err(e) }
+}
+
+pub fn CardStore.server_info(mut s: CardStore, server_version: str, capabilities: Vec<str>) -> ServerInfoDto needs { std.sys.Fs } fails { CardStoreError } {
+    ServerInfoDto {
+        server_id: s.server_id()?
+        server_version: server_version.clone()
+        protocol_version: SYNC_PROTOCOL_VERSION
+        latest_revision: s.latest_revision()?
+        capabilities: capabilities.clone()
+    }
+}
+
+pub fn CardStore.cards_for_sync(mut s: CardStore) -> CardsListResponseDto needs { std.sys.Fs } fails { CardStoreError } {
+    let all = s.all_cards()?
+    let dtos = Vec.with_capacity<CardSyncDto>(all.len())
+    for c in all { dtos.push(c.sync_dto()) }
+    CardsListResponseDto {
+        server_id: s.server_id()?
+        latest_revision: s.latest_revision()?
+        cards: move dtos
+    }
+}
+
+pub fn CardStore.changes_since(mut s: CardStore, revision: i64) -> ChangesResponseDto needs { std.sys.Fs } fails { CardStoreError } {
+    let rs = try {
+        s.db.query_params(
+            "SELECT id, program_name, member_name, card_number, expiry_month, expiry_year, note, template, image_filename, created_at_ns, updated_at_ns, revision, image_sha256, image_byte_count, sort_order FROM cards WHERE revision > ?1 ORDER BY revision ASC, id ASC",
+            [bsqlite.OwnedVal.Int(revision)]
+        )?
+    } catch { e => fail map_db_err(e) }
+    let upserted = Vec.with_capacity<CardSyncDto>(rs.len())
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            upserted.push(card_from_row(row).sync_dto())
+        }
+    }
+    let trs = try {
+        s.db.query_params(
+            "SELECT id, deleted_at_ns, revision FROM deleted_cards WHERE revision > ?1 ORDER BY revision ASC, id ASC",
+            [bsqlite.OwnedVal.Int(revision)]
+        )?
+    } catch { e => fail map_db_err(e) }
+    let deleted = Vec.with_capacity<TombstoneSyncDto>(trs.len())
+    for i in 0..trs.len() {
+        if trs.get(i) is .Some(row) {
+            deleted.push(TombstoneSyncDto {
+                id: cell_str(row, 0)
+                deleted_at_ns: cell_i64(row, 1)
+                revision: cell_i64(row, 2)
+            })
+        }
+    }
+    ChangesResponseDto {
+        server_id: s.server_id()?
+        latest_revision: s.latest_revision()?
+        upserted: move upserted
+        deleted: move deleted
+    }
+}
+
+pub fn CardStore.image_data_for_sha256(mut s: CardStore, hash: str) -> Option<(Vec<u8>, str)> needs { std.sys.Fs } fails { CardStoreError } {
+    let norm = std.text.ascii_lower_str(hash.trim())
+    if norm.len() != 64 || !std.enc.is_lower_hex(norm) {
+        return .None
+    }
+    let rs = try {
+        s.db.query_params("SELECT image_filename FROM cards WHERE image_sha256 = ?1 LIMIT 1", [val_text(norm.clone())])?
+    } catch { e => fail map_db_err(e) }
+    let .Some(row) = rs.get(0) else { return .None }
+    let fname = cell_str(row, 0)
+    let path = s.image_path(fname)
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    if sha256_hex_bytes(data) != norm {
+        return .None
+    }
+    .Some((move data, file_extension_for_image_filename(fname)))
+}
+
+pub fn CardStore.register_paired_device(
+    mut s: CardStore,
+    name: str,
+    platform: str,
+    tailscale_login: str,
+    tailscale_node_id: str,
+    raw_bearer_token: str
+) -> PairedDeviceSummaryDto needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CardStoreError } {
+    let tn = name.trim()
+    let tp = platform.trim()
+    let tl = tailscale_login.trim()
+    let tnode = tailscale_node_id.trim()
+    let ttok = raw_bearer_token.trim()
+    if tn.is_empty() { fail .InvalidPairingData { message: "Device name must not be empty." } }
+    if tp.is_empty() { fail .InvalidPairingData { message: "Device platform must not be empty." } }
+    if tl.is_empty() { fail .InvalidPairingData { message: "Tailscale login must not be empty." } }
+    if ttok.is_empty() { fail .InvalidPairingData { message: "Bearer token must not be empty." } }
+
+    let id = try { uuid_v4_upper()? } catch { std.os.Errno { .. } => fail .Storage { message: "UUID generation failed" } }
+    let now_ns = std.sys.Clock.wall().ns
+    let hash = sha256_hex_str(ttok)
+    try {
+        let _ = s.db.exec_params(
+            "INSERT INTO paired_devices (id, name, platform, tailscale_login, tailscale_node_id, token_hash, created_at_ns, last_seen_at_ns, revoked_at_ns) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL)",
+            [
+                val_text(id.clone()), val_text(tn.clone()), val_text(tp.clone()), val_text(tl.clone()),
+                val_text(tnode.clone()), val_text(hash), bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(now_ns),
+            ]
+        )?
+    } catch { e => fail map_db_err(e) }
+    PairedDeviceSummaryDto {
+        id: move id
+        name: move tn
+        platform: move tp
+        tailscale_login: move tl
+        tailscale_node_id: move tnode
+        created_at_ns: now_ns
+        last_seen_at_ns: now_ns
+        revoked_at_ns: .None
+    }
+}
+
+pub fn CardStore.authenticate_device(
+    mut s: CardStore,
+    raw_bearer_token: str,
+    tailscale_login: str,
+    tailscale_node_id: Option<str> = .None
+) -> Option<PairedDeviceSummaryDto> needs { std.sys.Fs, std.sys.Clock } fails { CardStoreError } {
+    let ttok = raw_bearer_token.trim()
+    let tl = tailscale_login.trim()
+    if ttok.is_empty() || tl.is_empty() { return .None }
+    if s.owner_tailscale_login()? is .Some(owner) {
+        if std.text.ascii_lower_str(owner) != std.text.ascii_lower_str(tl) {
+            return .None
+        }
+    }
+    let expected_hash = sha256_hex_str(ttok)
+    let rs = try {
+        s.db.query_params(
+            "SELECT id, name, platform, tailscale_login, tailscale_node_id, created_at_ns, last_seen_at_ns, revoked_at_ns FROM paired_devices WHERE token_hash = ?1 AND revoked_at_ns IS NULL",
+            [val_text(expected_hash)]
+        )?
+    } catch { e => fail map_db_err(e) }
+    let tl_lower = std.text.ascii_lower_str(tl)
+    for i in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        let d = device_from_row(row)
+        if std.text.ascii_lower_str(d.tailscale_login) != tl_lower { continue }
+        let now_ns = std.sys.Clock.wall().ns
+        let next_node = if tailscale_node_id is .Some(n) && !n.trim().is_empty() { n.trim() } else { d.tailscale_node_id.clone() }
+        try {
+            let _ = s.db.exec_params(
+                "UPDATE paired_devices SET last_seen_at_ns = ?1, tailscale_node_id = ?2 WHERE id = ?3",
+                [bsqlite.OwnedVal.Int(now_ns), val_text(next_node.clone()), val_text(d.id.clone())]
+            )?
+        } catch { e => fail map_db_err(e) }
+        d.last_seen_at_ns = now_ns
+        d.tailscale_node_id = move next_node
+        return .Some(move d)
+    }
+    .None
+}
+
+pub fn CardStore.paired_devices(mut s: CardStore) -> Vec<PairedDeviceSummaryDto> needs { std.sys.Fs } fails { CardStoreError } {
+    let rs = try {
+        s.db.query("SELECT id, name, platform, tailscale_login, tailscale_node_id, created_at_ns, last_seen_at_ns, revoked_at_ns FROM paired_devices ORDER BY created_at_ns DESC, id ASC")?
+    } catch { e => fail map_db_err(e) }
+    let out = Vec.with_capacity<PairedDeviceSummaryDto>(rs.len())
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            out.push(device_from_row(row))
+        }
+    }
+    out
+}
+
+pub fn CardStore.revoke_device(mut s: CardStore, id: str) needs { std.sys.Fs, std.sys.Clock } fails { CardStoreError } {
+    let rs = try {
+        s.db.query_params("SELECT revoked_at_ns FROM paired_devices WHERE id = ?1 LIMIT 1", [val_text(id)])?
+    } catch { e => fail map_db_err(e) }
+    let .Some(row) = rs.get(0) else { fail .MissingDevice }
+    if cell_opt_i64(row, 0) is .Some(_) { return }
+    let now_ns = std.sys.Clock.wall().ns
+    try {
+        let _ = s.db.exec_params("UPDATE paired_devices SET revoked_at_ns = ?1 WHERE id = ?2", [bsqlite.OwnedVal.Int(now_ns), val_text(id)])?
+    } catch { e => fail map_db_err(e) }
+}
+
+pub fn CardStore.write_temp_image(s: CardStore, img: PreparedImage) -> str needs { std.sys.Fs, std.sys.Random } fails { CardStoreError } {
+    let uid = try { uuid_v4_upper()? } catch { std.os.Errno { .. } => fail .Storage { message: "UUID generation failed" } }
+    let path = std.path.join(s.temp_directory(), "$uid.${img.file_extension}")
+    try { std.sys.Fs.write_atomic(path, img.data)? } catch { e => fail map_io_err(e) }
+    path
+}
+
+pub fn CardStore.remove_temp_image(s: CardStore, path: str) needs { std.sys.Fs } {
+    let tmp_dir = std.path.normalize(s.temp_directory())
+    let parent = try { std.path.normalize(std.path.parent(path)?) } catch { NotFound { .. } => return }
+    if parent != tmp_dir { return }
+    remove_file_quiet(path)
+}
+
+priv fn next_custom_sort_order(mut s: CardStore) -> Option<i64> needs { std.sys.Fs } fails { CardStoreError } {
+    let rs = try { s.db.query("SELECT MAX(sort_order) FROM cards WHERE sort_order IS NOT NULL")? } catch { e => fail map_db_err(e) }
+    if rs.get(0) is .Some(row) {
+        if cell_opt_i64(row, 0) is .Some(m) {
+            return .Some(m + 1)
+        }
+    }
+    .None
+}
+
+pub fn CardStore.save_with_temp_image(mut s: CardStore, draft: CardDraft, temp_image_path: str, replacing_id: Option<str>) -> (str, i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CardStoreError } {
+    if validate_draft(draft, true).message is .Some(msg) {
+        fail .InvalidDraft { message: move msg }
+    }
+    let img_bytes = try { std.sys.Fs.read(temp_image_path)? } catch { e => fail map_io_err(e) }
+    let img_hash = sha256_hex_bytes(img_bytes)
+    let img_count = img_bytes.len().to_i64()
+    let ext = file_extension_for_image_filename(temp_image_path)
+    let now_ns = std.sys.Clock.wall().ns
+    let prog = draft.program_name.trim()
+    let mem = draft.member_name.trim()
+    let num = draft.card_number.trim()
+    let note = draft.note.trim()
+
+    if replacing_id is .Some(id) {
+        let .Some(existing) = s.card_by_id(id)? else { fail .MissingCard }
+        let new_uid = try { uuid_v4_upper()? } catch { std.os.Errno { .. } => fail .Storage { message: "UUID failed" } }
+        let filename = "$new_uid.$ext"
+        let dest = s.image_path(filename)
+        try { std.sys.Fs.rename(temp_image_path, dest)? } catch { e => fail map_io_err(e) }
+
+        let next_rev = bump_revision(mut s)?
+        let res: Result<(), CardStoreError> = try {
+            try {
+                let _ = s.db.exec_params(
+                    "UPDATE cards SET program_name=?1, member_name=?2, card_number=?3, expiry_month=?4, expiry_year=?5, note=?6, template=?7, image_filename=?8, image_sha256=?9, image_byte_count=?10, updated_at_ns=?11, revision=?12 WHERE id=?13",
+                    [
+                        val_text(prog), val_text(mem), val_text(num), val_opt_int(draft.expiry_month), val_opt_int(draft.expiry_year),
+                        val_text(note), val_text(draft.template.raw_value()), val_text(filename.clone()), val_text(img_hash),
+                        bsqlite.OwnedVal.Int(img_count), bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(next_rev), val_text(id.clone()),
+                    ]
+                )?
+                let _ = s.db.exec_params("DELETE FROM deleted_cards WHERE id = ?1", [val_text(id.clone())])?
+            } catch { e => fail map_db_err(e) }
+            Result.Ok(())
+        } catch {
+            ce => Result.Err(move ce)
+        }
+        match move res {
+            .Ok(_) => {
+                if existing.image_filename != filename {
+                    remove_file_quiet(s.image_path(existing.image_filename))
+                }
+                return (id.clone(), next_rev)
+            }
+            .Err(ce) => {
+                rename_file_quiet(dest, temp_image_path)
+                fail ce
+            }
+        }
+    }
+
+    let card_id = try { uuid_v4_upper()? } catch { std.os.Errno { .. } => fail .Storage { message: "UUID failed" } }
+    let filename = "$card_id.$ext"
+    let dest = s.image_path(filename)
+    try { std.sys.Fs.rename(temp_image_path, dest)? } catch { e => fail map_io_err(e) }
+    let sort_order = next_custom_sort_order(mut s)?
+    let next_rev = bump_revision(mut s)?
+    let res: Result<(), CardStoreError> = try {
+        try {
+            let _ = s.db.exec_params(
+                "INSERT INTO cards (id, program_name, member_name, card_number, expiry_month, expiry_year, note, template, image_filename, created_at_ns, updated_at_ns, revision, image_sha256, image_byte_count, sort_order) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                [
+                    val_text(card_id.clone()), val_text(prog), val_text(mem), val_text(num), val_opt_int(draft.expiry_month),
+                    val_opt_int(draft.expiry_year), val_text(note), val_text(draft.template.raw_value()), val_text(filename),
+                    bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(next_rev),
+                    val_text(img_hash), bsqlite.OwnedVal.Int(img_count), val_opt_int(sort_order),
+                ]
+            )?
+            let _ = s.db.exec_params("DELETE FROM deleted_cards WHERE id = ?1", [val_text(card_id.clone())])?
+        } catch { e => fail map_db_err(e) }
+        Result.Ok(())
+    } catch {
+        ce => Result.Err(move ce)
+    }
+    match move res {
+        .Ok(_) => (move card_id, next_rev)
+        .Err(ce) => {
+            rename_file_quiet(dest, temp_image_path)
+            fail ce
+        }
+    }
+}
+
+pub fn CardStore.save_with_prepared_image(mut s: CardStore, draft: CardDraft, img: PreparedImage, replacing_id: Option<str>) -> (str, i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CardStoreError } {
+    let tmp = s.write_temp_image(img)?
+    let res: Result<(str, i64), CardStoreError> = try {
+        Result.Ok(s.save_with_temp_image(draft, tmp, replacing_id)?)
+    } catch {
+        ce => Result.Err(move ce)
+    }
+    match move res {
+        .Ok(pair) => pair
+        .Err(ce) => {
+            s.remove_temp_image(tmp)
+            fail ce
+        }
+    }
+}
+
+pub fn CardStore.save_keeping_existing_image(mut s: CardStore, draft: CardDraft, id: str, has_readable_image: bool) -> (str, i64) needs { std.sys.Fs, std.sys.Clock } fails { CardStoreError } {
+    let .Some(existing) = s.card_by_id(id)? else { fail .MissingCard }
+    if validate_draft(draft, has_readable_image).message is .Some(msg) {
+        fail .InvalidDraft { message: move msg }
+    }
+    let sha = existing.image_sha256.clone()
+    let bcount = existing.image_byte_count
+    if sha.is_empty() || bcount == 0 {
+        let bytes: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(s.image_path(existing.image_filename))?) } catch { std.sys.IoError { .. } => Option.None }
+        if bytes is .Some(b) {
+            sha = sha256_hex_bytes(b)
+            bcount = b.len().to_i64()
+        }
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let next_rev = bump_revision(mut s)?
+    try {
+        let _ = s.db.exec_params(
+            "UPDATE cards SET program_name=?1, member_name=?2, card_number=?3, expiry_month=?4, expiry_year=?5, note=?6, template=?7, image_sha256=?8, image_byte_count=?9, updated_at_ns=?10, revision=?11 WHERE id=?12",
+            [
+                val_text(draft.program_name.trim()), val_text(draft.member_name.trim()), val_text(draft.card_number.trim()),
+                val_opt_int(draft.expiry_month), val_opt_int(draft.expiry_year), val_text(draft.note.trim()),
+                val_text(draft.template.raw_value()), val_text(sha), bsqlite.OwnedVal.Int(bcount),
+                bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(next_rev), val_text(id.clone()),
+            ]
+        )?
+        let _ = s.db.exec_params("DELETE FROM deleted_cards WHERE id = ?1", [val_text(id.clone())])?
+    } catch { e => fail map_db_err(e) }
+    (id.clone(), next_rev)
+}
+
+pub fn CardStore.reorder_cards(mut s: CardStore, ordered_ids: [str]) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { CardStoreError } {
+    let all = s.all_cards()?
+    if all.is_empty() { return .None }
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..all.len() { by_id.insert(all[i].id.clone(), i) }
+
+    let seen: Set<str> = Set.new()
+    let final_idx: Vec<u64> = []
+    for oid in ordered_ids {
+        if by_id.lookup(oid) is .Some(idx) && seen.insert(oid.clone()) {
+            final_idx.push(idx)
+        }
+    }
+    for i in 0..all.len() {
+        if !seen.contains(all[i].id) {
+            final_idx.push(i)
+        }
+    }
+    let changed = false
+    for pos in 0..final_idx.len() {
+        if all[final_idx[pos]].sort_order != .Some(pos.to_i64()) {
+            changed = true
+            break
+        }
+    }
+    if !changed { return .None }
+
+    let now_ns = std.sys.Clock.wall().ns
+    let next_rev = bump_revision(mut s)?
+    try {
+        let _ = s.db.exec("BEGIN IMMEDIATE")?
+        for pos in 0..final_idx.len() {
+            let c = all[final_idx[pos]]
+            let target_order = pos.to_i64()
+            if c.sort_order != .Some(target_order) {
+                let _ = s.db.exec_params(
+                    "UPDATE cards SET sort_order=?1, updated_at_ns=?2, revision=?3 WHERE id=?4",
+                    [bsqlite.OwnedVal.Int(target_order), bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(next_rev), val_text(c.id)]
+                )?
+            }
+        }
+        let _ = s.db.exec("COMMIT")?
+    } catch { e => fail map_db_err(e) }
+    .Some(next_rev)
+}
+
+pub fn CardStore.delete_cards(mut s: CardStore, ids: [str]) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { CardStoreError } {
+    if ids.len == 0 { return .None }
+    let to_delete: Vec<StoredCard> = []
+    let seen: Set<str> = Set.new()
+    for id in ids {
+        if seen.insert(id.clone()) {
+            if s.card_by_id(id)? is .Some(c) {
+                to_delete.push(move c)
+            }
+        }
+    }
+    if to_delete.is_empty() { return .None }
+
+    let now_ns = std.sys.Clock.wall().ns
+    let next_rev = bump_revision(mut s)?
+    try {
+        let _ = s.db.exec("BEGIN IMMEDIATE")?
+        for c in to_delete {
+            let _ = s.db.exec_params("DELETE FROM cards WHERE id = ?1", [val_text(c.id.clone())])?
+            let _ = s.db.exec_params(
+                "INSERT OR REPLACE INTO deleted_cards (id, deleted_at_ns, revision) VALUES (?1, ?2, ?3)",
+                [val_text(c.id), bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(next_rev)]
+            )?
+        }
+        let _ = s.db.exec("COMMIT")?
+    } catch { e => fail map_db_err(e) }
+
+    for c in to_delete {
+        remove_file_quiet(s.image_path(c.image_filename))
+    }
+    .Some(next_rev)
+}

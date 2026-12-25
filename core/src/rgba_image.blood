@@ -1,0 +1,251 @@
+namespace loyaltybase_core
+
+@derive(Copy, Eq)
+pub struct Point2 {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy, Eq)
+pub struct Size2 {
+    pub width: f64
+    pub height: f64
+}
+
+@derive(Copy, Eq)
+pub struct Rect2 {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub fn Rect2.zero() -> Rect2 {
+    Rect2 { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+}
+
+pub fn Rect2.min_x(r: Rect2) -> f64 { r.x }
+pub fn Rect2.min_y(r: Rect2) -> f64 { r.y }
+pub fn Rect2.max_x(r: Rect2) -> f64 { r.x + r.width }
+pub fn Rect2.max_y(r: Rect2) -> f64 { r.y + r.height }
+pub fn Rect2.mid_x(r: Rect2) -> f64 { r.x + r.width / 2.0 }
+pub fn Rect2.mid_y(r: Rect2) -> f64 { r.y + r.height / 2.0 }
+pub fn Rect2.is_empty(r: Rect2) -> bool { r.width <= 0.0 || r.height <= 0.0 }
+
+pub fn Rect2.contains_point(r: Rect2, p: Point2) -> bool {
+    p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height
+}
+
+pub fn Rect2.contains_rect(outer: Rect2, inner: Rect2) -> bool {
+    !inner.is_empty()
+        && inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.max_x() <= outer.max_x()
+        && inner.max_y() <= outer.max_y()
+}
+
+pub fn Rect2.inset_by(r: Rect2, dx: f64, dy: f64) -> Rect2 {
+    Rect2 { x: r.x + dx, y: r.y + dy, width: r.width - 2.0 * dx, height: r.height - 2.0 * dy }
+}
+
+pub fn Rect2.integral(r: Rect2) -> Rect2 {
+    let min_x = std.f64.floor(r.x)
+    let min_y = std.f64.floor(r.y)
+    let max_x = std.f64.ceil(r.x + r.width)
+    let max_y = std.f64.ceil(r.y + r.height)
+    Rect2 { x: min_x, y: min_y, width: max_x - min_x, height: max_y - min_y }
+}
+
+pub fn Rect2.intersection(a: Rect2, b: Rect2) -> Option<Rect2> {
+    if a.is_empty() || b.is_empty() {
+        return .None
+    }
+    let x1 = std.f64.max(a.x, b.x)
+    let y1 = std.f64.max(a.y, b.y)
+    let x2 = std.f64.min(a.max_x(), b.max_x())
+    let y2 = std.f64.min(a.max_y(), b.max_y())
+    if x2 <= x1 || y2 <= y1 {
+        return .None
+    }
+    .Some(Rect2 { x: x1, y: y1, width: x2 - x1, height: y2 - y1 })
+}
+
+/// Pure-Blood straight RGBA8 image buffer (`pixels.len() == width * height * 4`).
+@derive(Eq)
+pub struct RgbaImage {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+pub fn RgbaImage.new(width: u64, height: u64, move pixels: Vec<u8>) -> Option<RgbaImage> {
+    if width == 0 || height == 0 || pixels.len() != width * height * 4 {
+        return .None
+    }
+    .Some(RgbaImage { width, height, pixels: move pixels })
+}
+
+pub fn RgbaImage.solid(width: u64, height: u64, r: u8, g: u8, b: u8, a: u8) -> RgbaImage {
+    let n = width * height * 4
+    let pixels = Vec.with_capacity<u8>(n)
+    for _i in 0..(width * height) {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(a)
+    }
+    RgbaImage { width, height, pixels: move pixels }
+}
+
+pub fn RgbaImage.resize_bilinear(img: RgbaImage, target_w: u64, target_h: u64, flatten_white: bool = false) -> RgbaImage {
+    if target_w == 0 || target_h == 0 || img.width == 0 || img.height == 0 {
+        return img.clone()
+    }
+    if target_w == img.width && target_h == img.height && !flatten_white {
+        return img.clone()
+    }
+    let out = Vec.with_capacity<u8>(target_w * target_h * 4)
+    let sw = img.width
+    let sh = img.height
+    let scale_x = sw.to_f64() / target_w.to_f64()
+    let scale_y = sh.to_f64() / target_h.to_f64()
+    for y in 0..target_h {
+        let sy = (y.to_f64() + 0.5) * scale_y - 0.5
+        let sy_clamped = std.f64.clamp(sy, 0.0, (sh - 1).to_f64())
+        let y0 = std.f64.floor(sy_clamped).to_u64()
+        let y1 = if y0 + 1 < sh { y0 + 1 } else { sh - 1 }
+        let fy = sy_clamped - y0.to_f64()
+        let iy = 1.0 - fy
+        for x in 0..target_w {
+            let sx = (x.to_f64() + 0.5) * scale_x - 0.5
+            let sx_clamped = std.f64.clamp(sx, 0.0, (sw - 1).to_f64())
+            let x0 = std.f64.floor(sx_clamped).to_u64()
+            let x1 = if x0 + 1 < sw { x0 + 1 } else { sw - 1 }
+            let fx = sx_clamped - x0.to_f64()
+            let ix = 1.0 - fx
+
+            let o00 = (y0 * sw + x0) * 4
+            let o10 = (y0 * sw + x1) * 4
+            let o01 = (y1 * sw + x0) * 4
+            let o11 = (y1 * sw + x1) * 4
+            let w00 = ix * iy
+            let w10 = fx * iy
+            let w01 = ix * fy
+            let w11 = fx * fy
+
+            let r = img.pixels[o00].to_f64() * w00 + img.pixels[o10].to_f64() * w10 + img.pixels[o01].to_f64() * w01 + img.pixels[o11].to_f64() * w11
+            let g = img.pixels[o00 + 1].to_f64() * w00 + img.pixels[o10 + 1].to_f64() * w10 + img.pixels[o01 + 1].to_f64() * w01 + img.pixels[o11 + 1].to_f64() * w11
+            let b = img.pixels[o00 + 2].to_f64() * w00 + img.pixels[o10 + 2].to_f64() * w10 + img.pixels[o01 + 2].to_f64() * w01 + img.pixels[o11 + 2].to_f64() * w11
+            let a = img.pixels[o00 + 3].to_f64() * w00 + img.pixels[o10 + 3].to_f64() * w10 + img.pixels[o01 + 3].to_f64() * w01 + img.pixels[o11 + 3].to_f64() * w11
+
+            if flatten_white {
+                let af = a / 255.0
+                let inv = 1.0 - af
+                out.push(std.f64.clamp(std.f64.round(r * af + 255.0 * inv), 0.0, 255.0).to_u8())
+                out.push(std.f64.clamp(std.f64.round(g * af + 255.0 * inv), 0.0, 255.0).to_u8())
+                out.push(std.f64.clamp(std.f64.round(b * af + 255.0 * inv), 0.0, 255.0).to_u8())
+                out.push(255)
+            } else {
+                out.push(std.f64.clamp(std.f64.round(r), 0.0, 255.0).to_u8())
+                out.push(std.f64.clamp(std.f64.round(g), 0.0, 255.0).to_u8())
+                out.push(std.f64.clamp(std.f64.round(b), 0.0, 255.0).to_u8())
+                out.push(std.f64.clamp(std.f64.round(a), 0.0, 255.0).to_u8())
+            }
+        }
+    }
+    RgbaImage { width: target_w, height: target_h, pixels: move out }
+}
+
+pub fn RgbaImage.rotated_180(img: RgbaImage) -> RgbaImage {
+    let n = img.width * img.height
+    let out = Vec.with_capacity<u8>(n * 4)
+    for i in 0..n {
+        let src = (n - 1 - i) * 4
+        out.push(img.pixels[src])
+        out.push(img.pixels[src + 1])
+        out.push(img.pixels[src + 2])
+        out.push(img.pixels[src + 3])
+    }
+    RgbaImage { width: img.width, height: img.height, pixels: move out }
+}
+
+pub fn RgbaImage.to_pkg_image(img: RgbaImage) -> image.Image {
+    image.Image {
+        w: img.width.to_u32()
+        h: img.height.to_u32()
+        pixels: img.pixels.clone()
+    }
+}
+
+pub fn RgbaImage.encode_png(img: RgbaImage) -> Option<Vec<u8>> {
+    try {
+        .Some(image.png_encode(img.to_pkg_image())?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+    }
+}
+
+pub fn RgbaImage.encode_jpeg(img: RgbaImage, quality: u32) -> Option<Vec<u8>> {
+    let q = if quality < 20 { 20u32 } else if quality > 100 { 100u32 } else { quality }
+    try {
+        .Some(image.jpeg_encode(img.to_pkg_image(), q)?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+    }
+}
+
+pub fn detect_kept_image_extension(bytes: [u8]) -> Option<str> {
+    if bytes.len >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return .Some("jpg")
+    }
+    if bytes.len >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
+        && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A
+    {
+        return .Some("png")
+    }
+    if bytes.len >= 6 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8'
+        && (bytes[4] == '7' || bytes[4] == '9') && bytes[5] == 'a'
+    {
+        return .Some("gif")
+    }
+    if bytes.len >= 4 && ((bytes[0] == 0x49 && bytes[1] == 0x49 && bytes[2] == 0x2A && bytes[3] == 0x00)
+        || (bytes[0] == 0x4D && bytes[1] == 0x4D && bytes[2] == 0x00 && bytes[3] == 0x2A))
+    {
+        return .Some("tif")
+    }
+    if bytes.len >= 12 && bytes[4] == 'f' && bytes[5] == 't' && bytes[6] == 'y' && bytes[7] == 'p' {
+        let b8 = bytes[8]
+        let b9 = bytes[9]
+        let b10 = bytes[10]
+        if (b8 == 'h' && b9 == 'e' && b10 == 'i') || (b8 == 'm' && b9 == 'i' && b10 == 'f') {
+            return .Some("heic")
+        }
+    }
+    .None
+}
+
+pub fn decode_image_native(bytes: [u8]) -> Option<RgbaImage> {
+    try {
+        let decoded = image.decode(bytes, image.Caps.default())?
+        .Some(RgbaImage {
+            width: decoded.w.to_u64()
+            height: decoded.h.to_u64()
+            pixels: move decoded.pixels
+        })
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None
+    }
+}
+
+pub fn prepare_image_native(bytes: [u8]) -> Option<PreparedImage> {
+    let .Some(decoded) = decode_image_native(bytes) else { return .None }
+    if detect_kept_image_extension(bytes) is .Some(ext) {
+        let copy = Vec.with_capacity<u8>(bytes.len)
+        for b in bytes {
+            copy.push(b)
+        }
+        return .Some(PreparedImage { data: move copy, file_extension: move ext })
+    }
+    let .Some(png) = decoded.encode_png() else { return .None }
+    .Some(PreparedImage { data: move png, file_extension: "png" })
+}

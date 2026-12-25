@@ -1,0 +1,280 @@
+namespace loyaltybase_app;
+
+pub const MAX_HTML_FETCH_BYTES: u64 = 524_288
+pub const MAX_IMAGE_DOWNLOAD_BYTES: u64 = 26_214_400
+
+pub struct DownloadedCandidate {
+    pub url: str
+    pub prepared: loyaltybase_core.PreparedImage
+    pub rgba: loyaltybase_core.RgbaImage
+    pub caption: Option<str>
+    pub detail: Option<str>
+}
+
+priv fn execute_gemini_http(spec: loyaltybase_core.GeminiHttpRequest) -> Result<(u16, Vec<u8>), loyaltybase_core.GeminiError> needs { http.Client } {
+    let req = http.ClientRequest.post(spec.url)
+        .with_bytes_body(spec.body.clone())
+        .with_max_response_bytes(MAX_IMAGE_DOWNLOAD_BYTES)
+    let req2 = try {
+        let r = req
+        for h in spec.headers {
+            r = r.with_header(h.0, h.1)?
+        }
+        r
+    } catch {
+        _ => return Result.Err(.InvalidResponse)
+    }
+    let resp_res: Result<http.ClientResponse, http.ClientError> = try {
+        Result.Ok(http.Client.execute(req2)?)
+    } catch {
+        e => Result.Err(move e)
+    }
+    match move resp_res {
+        .Ok(resp) => {
+            let status = resp.status
+            let raw = resp.bytes()
+            let copy = Vec.with_capacity<u8>(raw.len)
+            for b in raw { copy.push(b) }
+            Result.Ok((status, move copy))
+        }
+        .Err(_) => Result.Err(.NetworkError { detail: "Network request to Gemini failed." })
+    }
+}
+
+pub fn gemini_search_web_images(
+    program_name: str,
+    card_template: loyaltybase_core.CardTemplate,
+    model_id: str,
+    api_key: str
+) -> Result<loyaltybase_core.GeminiWebImageSearchOutput, loyaltybase_core.GeminiError> needs { http.Client } {
+    let spec = try {
+        loyaltybase_core.make_gemini_web_image_search_request(program_name, api_key, card_template, model_id)?
+    } catch {
+        e => return Result.Err(move e)
+    }
+    let (status, body) = match execute_gemini_http(spec) {
+        .Ok(pair) => pair
+        .Err(e) => return Result.Err(move e)
+    }
+    try {
+        Result.Ok(loyaltybase_core.extract_gemini_web_image_search(status, body, program_name)?)
+    } catch {
+        e => Result.Err(move e)
+    }
+}
+
+pub fn gemini_rank_candidates(
+    program_name: str,
+    candidates: [loyaltybase_core.VisionImageInput],
+    card_template: loyaltybase_core.CardTemplate,
+    model_id: str,
+    api_key: str,
+    use_decision_model: bool
+) -> Result<Vec<loyaltybase_core.RankedCandidate>, loyaltybase_core.GeminiError> needs { http.Client } {
+    if candidates.len == 0 {
+        return Result.Err(.InvalidResponse)
+    }
+    if use_decision_model {
+        let dec_spec_res: Result<loyaltybase_core.GeminiHttpRequest, loyaltybase_core.GeminiError> = try {
+            Result.Ok(loyaltybase_core.make_gemini_decision_visual_rank_request(program_name, candidates, api_key, card_template)?)
+        } catch {
+            e => Result.Err(move e)
+        }
+        if dec_spec_res is .Ok(dec_spec) {
+            if execute_gemini_http(dec_spec) is .Ok((status, body)) {
+                let dec_res: Result<Vec<loyaltybase_core.RankedCandidate>, loyaltybase_core.GeminiError> = try {
+                    Result.Ok(loyaltybase_core.extract_gemini_decision_visual_ranking(status, body, candidates.len)?)
+                } catch {
+                    e => Result.Err(move e)
+                }
+                match move dec_res {
+                    .Ok(ranked) => return Result.Ok(loyaltybase_core.combine_visual_and_local_scores(ranked, candidates, card_template))
+                    .Err(.Unauthorized) => return Result.Err(.Unauthorized)
+                    .Err(.Forbidden) => return Result.Err(.Forbidden)
+                    .Err(.RateLimited) => return Result.Err(.RateLimited)
+                    .Err(_) => ()
+                }
+            }
+        }
+    }
+
+    let vis_spec = try {
+        loyaltybase_core.make_gemini_visual_rank_request(program_name, candidates, api_key, card_template, model_id)?
+    } catch {
+        e => return Result.Err(move e)
+    }
+    let (status, body) = match execute_gemini_http(vis_spec) {
+        .Ok(pair) => pair
+        .Err(e) => return Result.Err(move e)
+    }
+    let text_res: Result<str, loyaltybase_core.GeminiError> = try {
+        Result.Ok(loyaltybase_core.extract_gemini_interaction_text(status, body)?)
+    } catch {
+        e => Result.Err(move e)
+    }
+    match move text_res {
+        .Ok(text) => {
+            if loyaltybase_core.parse_visual_ranking(text, candidates.len) is .Some(ranked) {
+                return Result.Ok(loyaltybase_core.combine_visual_and_local_scores(ranked, candidates, card_template))
+            }
+            Result.Err(.InvalidResponse)
+        }
+        .Err(e) => Result.Err(move e)
+    }
+}
+
+pub fn gemini_extract_card_fields(
+    images: [loyaltybase_core.RgbaImage],
+    detected_barcodes: [str],
+    detected_template: Option<loyaltybase_core.CardTemplate>,
+    model_id: str,
+    api_key: str
+) -> Result<loyaltybase_core.ExtractedCardFields, loyaltybase_core.GeminiError> needs { http.Client } {
+    if images.len == 0 {
+        return Result.Err(.InvalidResponse)
+    }
+    let spec = try {
+        loyaltybase_core.make_gemini_card_extraction_request(images, detected_barcodes, api_key, model_id)?
+    } catch {
+        e => return Result.Err(move e)
+    }
+    let (status, body) = match execute_gemini_http(spec) {
+        .Ok(pair) => pair
+        .Err(e) => return Result.Err(move e)
+    }
+    let text_res: Result<str, loyaltybase_core.GeminiError> = try {
+        Result.Ok(loyaltybase_core.extract_gemini_interaction_text(status, body)?)
+    } catch {
+        e => Result.Err(move e)
+    }
+    match move text_res {
+        .Ok(text) => {
+            if loyaltybase_core.parse_card_extraction(text, detected_barcodes, detected_template) is .Some(fields) {
+                return Result.Ok(move fields)
+            }
+            Result.Err(.InvalidResponse)
+        }
+        .Err(e) => Result.Err(move e)
+    }
+}
+
+pub fn gemini_generate_artwork(
+    program_name: str,
+    style_prompt: str,
+    card_template: loyaltybase_core.CardTemplate,
+    model_id: str,
+    api_key: str
+) -> Result<loyaltybase_core.GeminiGeneratedImage, loyaltybase_core.GeminiError> needs { http.Client } {
+    let use_search = loyaltybase_core.gemini_image_model_supports_google_search(model_id)
+    let spec = try {
+        loyaltybase_core.make_gemini_card_artwork_request(
+            program_name,
+            api_key,
+            [],
+            style_prompt,
+            card_template,
+            .None,
+            use_search,
+            model_id
+        )?
+    } catch {
+        e => return Result.Err(move e)
+    }
+    let (status, body) = match execute_gemini_http(spec) {
+        .Ok(pair) => pair
+        .Err(e) => return Result.Err(move e)
+    }
+    try {
+        Result.Ok(loyaltybase_core.extract_gemini_interaction_image(status, body)?)
+    } catch {
+        e => Result.Err(move e)
+    }
+}
+
+pub fn gemini_restore_artwork(
+    source_img: loyaltybase_core.RgbaImage,
+    program_name: str,
+    member_name: str,
+    card_template: loyaltybase_core.CardTemplate,
+    model_id: str,
+    api_key: str
+) -> Result<loyaltybase_core.GeminiGeneratedImage, loyaltybase_core.GeminiError> needs { http.Client } {
+    let spec = try {
+        loyaltybase_core.make_gemini_restore_artwork_request(
+            source_img,
+            api_key,
+            program_name,
+            member_name,
+            card_template,
+            model_id
+        )?
+    } catch {
+        e => return Result.Err(move e)
+    }
+    let (status, body) = match execute_gemini_http(spec) {
+        .Ok(pair) => pair
+        .Err(e) => return Result.Err(move e)
+    }
+    try {
+        Result.Ok(loyaltybase_core.extract_gemini_interaction_image(status, body)?)
+    } catch {
+        e => Result.Err(move e)
+    }
+}
+
+pub fn download_web_candidates(
+    urls: [str],
+    max_results: u64 = 12
+) -> Vec<DownloadedCandidate> needs { http.Client, loyaltybase_platform_macos.LbPlatformFfi } {
+    let reqs: Vec<http.ClientRequest> = []
+    let url_list: Vec<str> = []
+    for u in urls {
+        if url_list.len() >= max_results * 2 { break }
+        if !u.starts_with("https://") && !u.starts_with("http://") { continue }
+        reqs.push(http.ClientRequest.get(u).with_max_response_bytes(MAX_IMAGE_DOWNLOAD_BYTES))
+        url_list.push(u.clone())
+    }
+    if reqs.is_empty() { return [] }
+
+    let responses = http.Client.execute_all(reqs, 6)
+    let out: Vec<DownloadedCandidate> = []
+    let seen_hashes: Set<str> = Set.new()
+
+    for i in 0..responses.len() {
+        if out.len() >= max_results { break }
+        let u = url_list[i].clone()
+        if responses[i] is .Ok(resp) {
+            if resp.status < 200 || resp.status >= 300 { continue }
+            let raw = resp.bytes()
+            if raw.len < 64 { continue }
+            let ct = resp.header("content-type") ?? ""
+            let lower_ct = std.text.ascii_lower_str(ct)
+            if lower_ct.contains("text/html") {
+                continue
+            }
+            let hash = loyaltybase_core.sha256_hex_bytes(raw)
+            if !seen_hashes.insert(move hash) { continue }
+            let prep_res: Result<loyaltybase_core.PreparedImage, loyaltybase_platform_macos.PlatformError> = try {
+                Result.Ok(loyaltybase_platform_macos.prepare_any_image(raw)?)
+            } catch {
+                e => Result.Err(move e)
+            }
+            let .Ok(prep) = move prep_res else { continue }
+            let rgba_res: Result<loyaltybase_core.RgbaImage, loyaltybase_platform_macos.PlatformError> = try {
+                Result.Ok(loyaltybase_platform_macos.decode_any_image_rgba(prep.data)?)
+            } catch {
+                e => Result.Err(move e)
+            }
+            let .Ok(rgba) = move rgba_res else { continue }
+            if rgba.width < 48 || rgba.height < 32 { continue }
+            out.push(DownloadedCandidate {
+                url: move u
+                prepared: move prep
+                rgba: move rgba
+                caption: .None
+                detail: .None
+            })
+        }
+    }
+    out
+}

@@ -1,0 +1,172 @@
+namespace loyaltybase_core
+
+priv fn sample_png_prepared() -> PreparedImage {
+    let img = RgbaImage.solid(4, 4, 20, 120, 220, 255)
+    let data = img.encode_png() ?? []
+    PreparedImage { data: move data, file_extension: "png" }
+}
+
+priv fn sample_draft(prog: str, mem: str, num: str) -> CardDraft {
+    CardDraft {
+        program_name: prog.clone()
+        member_name: mem.clone()
+        card_number: num.clone()
+        expiry_month: .Some(8)
+        expiry_year: .Some(2028)
+        note: "Private note"
+        template: .Barcode
+    }
+}
+
+test "card store crud, sorting, reorder, delete, and sync deltas" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lb-store")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let store = CardStore.open(tmp.path())?
+        defer store.close()
+
+        assert store.all_cards()?.is_empty()
+        assert store.latest_revision()? == 0
+
+        let png = sample_png_prepared()
+        let (id_b, rev1) = store.save_with_prepared_image(sample_draft("Beta Club", "Sam", "11112222"), png.clone(), .None)?
+        let (id_a, rev2) = store.save_with_prepared_image(sample_draft("Alpha Club", "Alex", "2621100000004"), png.clone(), .None)?
+        assert rev1 == 1 && rev2 == 2
+
+        // Default sort order: Alpha before Beta
+        let cards = store.all_cards()?
+        assert cards.len() == 2
+        assert cards[0].id == id_a
+        assert cards[1].id == id_b
+        assert !cards[0].image_sha256.is_empty()
+        assert store.image_is_readable_native(cards[0].image_filename)
+
+        // Lookup image by SHA-256
+        let img_res = store.image_data_for_sha256(cards[0].image_sha256)?
+        assert img_res is .Some(_)
+
+        // Custom drag reorder: Beta before Alpha
+        let rev3 = store.reorder_cards([id_b.clone(), id_a.clone()])?
+        assert rev3 == .Some(3)
+        let reordered = store.all_cards()?
+        assert reordered[0].id == id_b
+        assert reordered[1].id == id_a
+
+        // Update keeping existing image
+        let (_uid, rev4) = store.save_keeping_existing_image(sample_draft("Alpha Plus", "Alex", "2621100000004"), id_a, true)?
+        assert rev4 == 4
+
+        // Delete Beta -> tombstone recorded and image deleted
+        let beta_file = reordered[0].image_filename.clone()
+        let rev5 = store.delete_cards([id_b.clone()])?
+        assert rev5 == .Some(5)
+        assert !std.sys.Fs.exists(store.image_path(beta_file))?
+
+        let delta = store.changes_since(3)?
+        assert delta.latest_revision == 5
+        assert delta.upserted.len() == 1 && delta.upserted[0].program_name == "Alpha Plus"
+        assert delta.deleted.len() == 1 && delta.deleted[0].id == id_b
+    }
+}
+
+test "card store paired device auth and revocation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lb-dev")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let store = CardStore.open(tmp.path())?
+        defer store.close()
+
+        store.set_owner_tailscale_login(.Some("alice@example.com"))?
+        let dev = store.register_paired_device("Alice iPhone", "ios", "alice@example.com", "node-1", "secret-token-xyz")?
+        assert !dev.is_revoked()
+
+        let authed = store.authenticate_device("secret-token-xyz", "ALICE@EXAMPLE.COM", .Some("node-2"))?
+        assert authed is .Some(_)
+        assert store.authenticate_device("wrong-token", "alice@example.com")? is .None
+        assert store.authenticate_device("secret-token-xyz", "bob@example.com")? is .None
+
+        store.revoke_device(dev.id)?
+        assert store.authenticate_device("secret-token-xyz", "alice@example.com")? is .None
+    }
+}
+
+test "card store refuses newer schema version" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lb-ver")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let db_path = std.path.join(tmp.path(), "store.sqlite")
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer db.close()
+            let _ = db.exec("CREATE TABLE dummy(x INT)")?
+            let _ = db.exec("PRAGMA user_version = 99")?
+        }
+
+        let refused = try {
+            let s = CardStore.open(tmp.path())?
+            s.close()
+            false
+        } catch {
+            CardStoreError.NewerDatabaseSchema { found, supported } => found == 99 && supported == CARD_STORE_SCHEMA_VERSION
+            CardStoreError.InvalidDraft { .. } | CardStoreError.MissingCard | CardStoreError.MissingDevice | CardStoreError.InvalidPairingData { .. } | CardStoreError.Storage { .. } => false
+        }
+        assert refused
+    }
+}
+
+test "card store automatically migrates legacy swiftdata store with backup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lb-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let images_dir = std.path.join(tmp.path(), "images")
+        std.sys.Fs.make_dir_all(images_dir)?
+        let png = sample_png_prepared()
+        std.sys.Fs.write_atomic(std.path.join(images_dir, "legacy.png"), png.data)?
+
+        // Create a realistic legacy SwiftData v3 database (ZCARDENTITY, ZSERVERSTATEENTITY, ZPAIREDDEVICEENTITY)
+        let db_path = std.path.join(tmp.path(), "store.sqlite")
+        {
+            let leg = bsqlite.Database.open_rw(db_path)?
+            defer leg.close()
+            let _ = leg.exec("CREATE TABLE ZCARDENTITY (ZID BLOB, ZPROGRAMNAME TEXT, ZMEMBERNAME TEXT, ZCARDNUMBER TEXT, ZEXPIRYMONTH INTEGER, ZEXPIRYYEAR INTEGER, ZNOTE TEXT, ZTEMPLATERAWVALUE TEXT, ZIMAGEFILENAME TEXT, ZCREATEDAT REAL, ZUPDATEDAT REAL, ZREVISION INTEGER, ZIMAGESHA256 TEXT, ZIMAGEBYTECOUNT INTEGER, ZSORTORDER INTEGER)")?
+            let _ = leg.exec("CREATE TABLE ZDELETEDCARDENTITY (ZID BLOB, ZDELETEDAT REAL, ZREVISION INTEGER)")?
+            let _ = leg.exec("CREATE TABLE ZPAIREDDEVICEENTITY (ZID BLOB, ZNAME TEXT, ZPLATFORM TEXT, ZTAILSCALELOGIN TEXT, ZTAILSCALENODEID TEXT, ZTOKENHASH TEXT, ZCREATEDAT REAL, ZLASTSEENAT REAL, ZREVOKEDAT REAL)")?
+            let _ = leg.exec("CREATE TABLE ZSERVERSTATEENTITY (ZKEY TEXT, ZSERVERID BLOB, ZLATESTREVISION INTEGER, ZOWNERTAILSCALELOGIN TEXT)")?
+            let card_uuid_blob: Vec<u8> = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x77, 0x88, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]
+            let srv_uuid_blob: Vec<u8> = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x43, 0x33, 0x84, 0x44, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55]
+            let _ = leg.exec_params(
+                "INSERT INTO ZCARDENTITY VALUES (?1,'Bever','Remco','453922180041',12,2029,'Outdoor','qrCode','legacy.png',700000000.0,700000100.0,5,'',0,0)",
+                [bsqlite.OwnedVal.Blob(move card_uuid_blob)]
+            )?
+            let _ = leg.exec_params(
+                "INSERT INTO ZSERVERSTATEENTITY VALUES ('primary', ?1, 5, 'remco@example.com')",
+                [bsqlite.OwnedVal.Blob(move srv_uuid_blob)]
+            )?
+            let _ = leg.exec("PRAGMA user_version = 3")?
+        }
+
+        // Open with Blood CardStore -> auto-backs up and migrates!
+        let store = CardStore.open(tmp.path())?
+        defer store.close()
+
+        let backups = std.sys.Fs.list(store.backups_directory())?
+        assert backups.len() == 1
+        assert backups[0].name.starts_with("store-swiftdata-v3-")
+
+        assert store.server_id()? == "AABBCCDD-1122-4333-8444-555555555555"
+        assert store.owner_tailscale_login()? == .Some("remco@example.com")
+        assert store.latest_revision()? == 5
+
+        let cards = store.all_cards()?
+        assert cards.len() == 1
+        assert cards[0].id == "11223344-5566-4777-8888-99AABBCCDDEE"
+        assert cards[0].program_name == "Bever"
+        assert cards[0].template == .QrCode
+        assert !cards[0].image_sha256.is_empty()
+        assert cards[0].image_byte_count > 0
+    }
+}

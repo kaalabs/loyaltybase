@@ -1,0 +1,100 @@
+namespace loyaltybase_core
+
+@derive(Copy, Eq)
+pub enum TokenStoreError {
+    Failed
+}
+
+pub service TokenStore {
+    fn read_token(account: str) -> str fails { TokenStoreError }
+    fn write_token(account: str, token: str) fails { TokenStoreError }
+    fn delete_token(account: str) fails { TokenStoreError }
+}
+
+pub service MemoryTokenCtrl {
+    fn set_fail(fail_next: bool)
+    fn reset()
+}
+
+priv struct MemoryTokenState {
+    entries: Map<str, str>
+    should_fail: bool = false
+}
+
+pub layer TokenStore.Memory: TokenStore, MemoryTokenCtrl {
+    let state: Mutex<MemoryTokenState> = Mutex.new(MemoryTokenState { entries: Map.new() })
+
+    fn read_token(account: str) -> str fails { TokenStoreError } {
+        state.with { st =>
+            if st.should_fail {
+                fail .Failed
+            }
+            st.entries.get_cloned(account) ?? ""
+        }
+    }
+
+    fn write_token(account: str, token: str) fails { TokenStoreError } {
+        state.with { mut st =>
+            if st.should_fail {
+                fail .Failed
+            }
+            if token.is_empty() {
+                let _ = st.entries.remove(account)
+            } else {
+                st.entries.insert(account.clone(), token.clone())
+            }
+        }
+    }
+
+    fn delete_token(account: str) fails { TokenStoreError } {
+        state.with { mut st =>
+            if st.should_fail {
+                fail .Failed
+            }
+            let _ = st.entries.remove(account)
+        }
+    }
+
+    fn set_fail(fail_next: bool) {
+        state.with { mut st =>
+            st.should_fail = fail_next
+        }
+    }
+
+    fn reset() {
+        state.with { mut st =>
+            st.entries = Map.new()
+            st.should_fail = false
+        }
+    }
+}
+
+@derive(Eq)
+pub struct SettingsEditor {
+    pub token: str = ""
+    pub message: Option<str> = .None
+}
+
+pub fn SettingsEditor.load(mut ed: SettingsEditor, account: str) needs { TokenStore } {
+    try {
+        ed.token = TokenStore.read_token(account)?
+        ed.message = .None
+    } catch {
+        TokenStoreError.Failed => ed.message = .Some(COPY_KEYCHAIN_READ_FAILED)
+    }
+}
+
+pub fn SettingsEditor.save(mut ed: SettingsEditor, account: str) needs { TokenStore } {
+    let trimmed = ed.token.trim()
+    try {
+        if trimmed.is_empty() {
+            TokenStore.delete_token(account)?
+        } else {
+            TokenStore.write_token(account, trimmed)?
+        }
+        ed.token = move trimmed
+        ed.message = .None
+    } catch {
+        TokenStoreError.Failed => ed.message = .Some(COPY_KEYCHAIN_FAILED)
+    }
+}

@@ -1,0 +1,9 @@
+namespace loyaltybase_core
+
+pub fn points_from_mm(mm: f64) -> f64 {
+    mm * 72.0 / 25.4
+}
+
+pub fn mm_from_points(pts: f64) -> f64 {
+    pts * 25.4 / 72.0
+}

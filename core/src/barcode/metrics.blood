@@ -1,0 +1,168 @@
+namespace loyaltybase_core
+
+pub const QR_CODE_QUIET_MODULES: u64 = 4
+pub const QR_CODE_MAX_MODULE_WIDTH_MM: f64 = 1.2
+pub const MINIMUM_PRINTABLE_MODULE_WIDTH_MM: f64 = 0.25
+pub const EAN13_MAX_MODULE_WIDTH_MM: f64 = 0.66
+pub const CODE128_MAX_MODULE_WIDTH_MM: f64 = 0.60
+pub const DEFAULT_BAR_WIDTH_REDUCTION_MM: f64 = 0.02
+
+priv const DOT_300_MM: f64 = 25.4 / 300.0
+priv const DOT_600_MM: f64 = 25.4 / 600.0
+
+@derive(Copy, Eq)
+pub enum BarcodeKind {
+    Ean13
+    Code128
+    QrCode
+}
+
+@derive(Eq)
+pub struct BarcodeMetrics {
+    pub payload: str
+    pub kind: BarcodeKind
+    pub module_count: u64
+    pub module_width_mm: f64
+    pub is_printable: bool
+}
+
+@derive(Copy, Eq)
+pub struct QrCodePlacement {
+    pub module_width_mm: f64
+    pub quiet_zone_mm: f64
+    pub symbol_side_mm: f64
+}
+
+@derive(Copy, Eq)
+pub struct BarcodePlacement {
+    pub module_width_mm: f64
+    pub left_quiet_mm: f64
+    pub bars_width_mm: f64
+    pub right_quiet_mm: f64
+}
+
+pub fn barcode_payload(display_number: str) -> str {
+    display_number.replace(" ", "")
+}
+
+pub fn qr_code_payload(display_number: str) -> str {
+    display_number.trim()
+}
+
+pub fn qr_code_placement(symbol_module_count: u64, available_side_mm: f64) -> Option<QrCodePlacement> {
+    if symbol_module_count == 0 || !std.f64.is_finite(available_side_mm) || available_side_mm <= 0.0 {
+        return .None
+    }
+    let total_modules = symbol_module_count + 2 * QR_CODE_QUIET_MODULES
+    let raw_mm = available_side_mm / total_modules.to_f64()
+    let capped_mm = std.f64.min(raw_mm, QR_CODE_MAX_MODULE_WIDTH_MM)
+    let module_mm = if capped_mm >= MINIMUM_PRINTABLE_MODULE_WIDTH_MM {
+        let s300 = std.f64.floor(capped_mm / DOT_300_MM) * DOT_300_MM
+        if s300 >= MINIMUM_PRINTABLE_MODULE_WIDTH_MM {
+            s300
+        } else {
+            let s600 = std.f64.floor(capped_mm / DOT_600_MM) * DOT_600_MM
+            if s600 >= MINIMUM_PRINTABLE_MODULE_WIDTH_MM { s600 } else { capped_mm }
+        }
+    } else {
+        capped_mm
+    }
+    .Some(QrCodePlacement {
+        module_width_mm: module_mm
+        quiet_zone_mm: QR_CODE_QUIET_MODULES.to_f64() * module_mm
+        symbol_side_mm: symbol_module_count.to_f64() * module_mm
+    })
+}
+
+pub fn barcode_placement(kind: BarcodeKind, symbol_module_count: u64, card_width_mm: f64) -> Option<BarcodePlacement> {
+    if symbol_module_count == 0 || !std.f64.is_finite(card_width_mm) || card_width_mm <= 0.0 {
+        return .None
+    }
+    let (left_q, right_q, max_mm) = match kind {
+        .Ean13 => (11u64, 7u64, EAN13_MAX_MODULE_WIDTH_MM)
+        .Code128 => (10u64, 10u64, CODE128_MAX_MODULE_WIDTH_MM)
+        .QrCode => return .None
+    }
+    let total_modules = symbol_module_count + left_q + right_q
+    let raw_mm = card_width_mm / total_modules.to_f64()
+    let capped_mm = std.f64.min(raw_mm, max_mm)
+    let module_mm = if capped_mm >= MINIMUM_PRINTABLE_MODULE_WIDTH_MM {
+        let s300 = std.f64.floor(capped_mm / DOT_300_MM) * DOT_300_MM
+        if s300 >= MINIMUM_PRINTABLE_MODULE_WIDTH_MM {
+            s300
+        } else {
+            let s600 = std.f64.floor(capped_mm / DOT_600_MM) * DOT_600_MM
+            if s600 >= MINIMUM_PRINTABLE_MODULE_WIDTH_MM { s600 } else { capped_mm }
+        }
+    } else {
+        capped_mm
+    }
+    let footprint = total_modules.to_f64() * module_mm
+    let extra = std.f64.max(0.0, (card_width_mm - footprint) / 2.0)
+    .Some(BarcodePlacement {
+        module_width_mm: module_mm
+        left_quiet_mm: extra + left_q.to_f64() * module_mm
+        bars_width_mm: symbol_module_count.to_f64() * module_mm
+        right_quiet_mm: extra + right_q.to_f64() * module_mm
+    })
+}
+
+pub fn qr_code_available_side_mm(template: PrintTemplate) -> f64 {
+    let face = template.face_metrics
+    let panel_w = std.f64.min(face.qr_panel_width_mm, template.card_width_mm)
+    let panel_h = std.f64.max(0.0, template.card_height_mm - face.qr_number_band_height_mm)
+    std.f64.max(0.0, std.f64.min(panel_w, panel_h))
+}
+
+pub fn barcode_metrics_for_width(display_number: str, card_width_mm: f64) -> BarcodeMetrics {
+    let safe_w = if std.f64.is_finite(card_width_mm) && card_width_mm > 0.0 { card_width_mm } else { 0.0 }
+    let payload = barcode_payload(display_number)
+    if ean13_check_digit(payload) is .Some(_) {
+        let w = safe_w / 113.0
+        return BarcodeMetrics {
+            payload: move payload
+            kind: .Ean13
+            module_count: 113
+            module_width_mm: w
+            is_printable: w >= MINIMUM_PRINTABLE_MODULE_WIDTH_MM
+        }
+    }
+    let sym_mods = match code128_modules(payload) {
+        .Some(m) => m.len()
+        .None => 11 * char_count(payload) + 35
+    }
+    let total_mods = sym_mods + 20
+    let w = safe_w / total_mods.to_f64()
+    BarcodeMetrics {
+        payload: move payload
+        kind: .Code128
+        module_count: total_mods
+        module_width_mm: w
+        is_printable: w >= MINIMUM_PRINTABLE_MODULE_WIDTH_MM
+    }
+}
+
+pub fn barcode_metrics_for_template(display_number: str, card_template: CardTemplate, template: PrintTemplate) -> BarcodeMetrics {
+    match card_template {
+        .Barcode => barcode_metrics_for_width(display_number, template.card_width_mm)
+        .QrCode => {
+            let payload = qr_code_payload(display_number)
+            let avail = qr_code_available_side_mm(template)
+            if payload.is_empty() || avail <= 0.0 {
+                return BarcodeMetrics { payload: move payload, kind: .QrCode, module_count: 0, module_width_mm: 0.0, is_printable: false }
+            }
+            let .Some(matrix) = qr_code_matrix(payload) else {
+                return BarcodeMetrics { payload: move payload, kind: .QrCode, module_count: 0, module_width_mm: 0.0, is_printable: false }
+            }
+            let total = matrix.size + 2 * QR_CODE_QUIET_MODULES
+            let w = avail / total.to_f64()
+            BarcodeMetrics {
+                payload: move payload
+                kind: .QrCode
+                module_count: total
+                module_width_mm: w
+                is_printable: w >= MINIMUM_PRINTABLE_MODULE_WIDTH_MM
+            }
+        }
+    }
+}

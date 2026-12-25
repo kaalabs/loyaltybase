@@ -1,0 +1,66 @@
+namespace loyaltybase_platform_macos;
+
+pub shareable extern service LbPlatformFfi {
+    fn free_bytes(addr: u64) = "lb_free_bytes"
+    fn read_and_free_buf(addr: u64, mut dst: [u8]) -> i32 = "lb_read_and_free_buf"
+
+    fn imageio_decode_rgba(data: [u8], mut out_meta: [u64]) -> i32 = "lb_imageio_decode_rgba"
+    fn imageio_encode_png(rgba: [u8], w: i32, h: i32, mut out_meta: [u64]) -> i32 = "lb_imageio_encode_png"
+    fn vision_locate_barcodes(rgba: [u8], w: i32, h: i32, mut out_meta: [u64]) -> i32 = "lb_vision_locate_barcodes"
+    fn vision_detect_outlines(rgba: [u8], w: i32, h: i32, mut out_meta: [u64]) -> i32 = "lb_vision_detect_outlines"
+    fn vision_recognize_text(rgba: [u8], w: i32, h: i32, mut out_meta: [u64]) -> i32 = "lb_vision_recognize_text"
+
+    fn render_card_rgba(
+        art_rgba: [u8],
+        art_w: i32,
+        art_h: i32,
+        params_json: [u8],
+        mut out_meta: [u64]
+    ) -> i32 = "lb_render_card_rgba"
+
+    fn print_cards_panel(
+        job_json: [u8],
+        images_blob: [u8],
+        mut out_meta: [u64]
+    ) -> i32 = "lb_print_cards_panel"
+
+    fn current_printer_ppd(mut out_meta: [u64]) -> i32 = "lb_current_printer_ppd"
+
+    fn camera_list_devices(mut out_meta: [u64]) -> i32 = "lb_camera_list_devices"
+    fn camera_start(preferred_id: [u8], wake_fd: i32) -> i32 = "lb_camera_start"
+    fn camera_select_device(device_id: [u8]) -> i32 = "lb_camera_select_device"
+    fn camera_stop() = "lb_camera_stop"
+    fn camera_poll_state(mut out_meta: [u64]) -> i32 = "lb_camera_poll_state"
+    fn camera_copy_latest_frame(last_seq: u64, mut out_meta: [u64]) -> i32 = "lb_camera_copy_latest_frame"
+
+    fn read_legacy_user_defaults(mut out_meta: [u64]) -> i32 = "lb_read_legacy_user_defaults"
+    fn statusbar_set(visible: i32, state_json: [u8], wake_fd: i32) -> i32 = "lb_statusbar_set"
+    fn statusbar_pop_action() -> i32 = "lb_statusbar_pop_action"
+    fn app_activate() = "lb_app_activate"
+}
+
+pub fn take_c_bytes(addr: u64, len: u64) -> Vec<u8> needs { LbPlatformFfi } {
+    if addr == 0 {
+        return []
+    }
+    if len == 0 {
+        LbPlatformFfi.free_bytes(addr)
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(0)
+    }
+    let _ = LbPlatformFfi.read_and_free_buf(addr, mut out)
+    out
+}
+
+pub fn take_c_str(addr: u64, len: u64) -> str needs { LbPlatformFfi } {
+    let bytes = take_c_bytes(addr, len)
+    let opt: Option<str> = try { .Some(std.text.from_utf8(bytes)?) } catch { std.Malformed { .. } => .None }
+    opt ?? ""
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}

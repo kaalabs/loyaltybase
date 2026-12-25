@@ -1,0 +1,89 @@
+namespace loyaltybase_core
+
+test "gemini model catalog migrations and api key resolution" {
+    assert gemini_resolve_vision_model("").id == GEMINI_DEFAULT_VISION_MODEL_ID
+    assert gemini_resolve_vision_model("gemini-2.5-flash").id == "gemini-4-hydrogen"
+    assert gemini_resolve_vision_model("gemini-4-argon").id == "gemini-4-carbon"
+    assert gemini_resolve_image_model("gemini-3.1-flash-image-preview").id == GEMINI_DEFAULT_IMAGE_MODEL_ID
+    assert gemini_image_model_supports_google_search("gemini-nano-banana-3")
+    assert !gemini_image_model_supports_google_search("gemini-3.1-flash-lite-image")
+
+    let r1 = resolve_gemini_api_key(.Some("kc-key"), .Some("env1"), .Some("env2"))
+    assert r1 == .Some(GeminiApiKeyResolution { key: "kc-key", source: "Keychain" })
+    let r2 = resolve_gemini_api_key(.None, .Some("env1"), .Some("env2"))
+    assert r2 == .Some(GeminiApiKeyResolution { key: "env1", source: "GEMINI_AI_API_KEY" })
+}
+
+test "gemini web search, decision 2 ranking, and grounding link extraction" {
+    let req = make_gemini_web_image_search_request("Bever", "test-key")?
+    assert req.url == GEMINI_INTERACTIONS_URL
+    let req_str = std.text.from_utf8(req.body)?
+    assert req_str.contains("google_search")
+    assert req_str.contains("<program_name>Bever</program_name>")
+
+    let body = std.bytes.of_str(r#"{"steps":[{"type":"google_search_call","arguments":{"queries":["Bever klantenkaart"]}},{"type":"google_search_result","search_suggestions":"<a href=\"https://www.google.com/search?q=Bever\">Bever Search</a>","result":[{"url":"https://www.bever.nl/klantenkaart","title":"Bever"}]},{"type":"model_output","content":[{"type":"text","text":"{\"images\":[{\"title\":\"Bever Card\",\"imageUrl\":\"https://cdn.bever.nl/card.png\",\"sourceUrl\":\"https://www.bever.nl/klantenkaart\"}],\"pages\":[]}"}]}]}"#)
+    let out = extract_gemini_web_image_search(200, body, "Bever")?
+    assert out.image_candidates.len() == 1
+    assert out.image_candidates[0].image_url == "https://cdn.bever.nl/card.png"
+    assert out.grounding.search_queries.len() == 1
+    let .Some(s_html) = out.grounding.search_suggestions_html else { assert false; return }
+    let chips = extract_grounding_links(s_html)
+    assert chips.len() == 1
+    assert chips[0].label == "Bever Search"
+
+    let dec_body = std.bytes.of_str(r#"{"answers":{"c0_brand":{"score":3.0,"confidence":0.9},"c0_clean":{"score":3.0,"confidence":0.9},"c0_fit":{"score":3.0,"confidence":0.9},"c1_brand":{"score":0.5,"confidence":0.8},"c1_clean":{"score":3.0,"confidence":0.8},"c1_fit":{"score":3.0,"confidence":0.8}}}"#)
+    let ranked = extract_gemini_decision_visual_ranking(200, dec_body, 2)?
+    assert ranked.len() == 2
+    assert ranked[0].index == 0
+    assert ranked[0].score == 100
+    assert ranked[1].index == 1
+    assert ranked[1].score < 20
+}
+
+test "html image extraction and exact program matching" {
+    let html = """
+    <html><head>
+      <meta property="og:image" content="/assets/bever-card.png">
+      <link rel="apple-touch-icon" href="https://bever.nl/icon.png">
+      <script type="application/ld+json">{"@type":"Organization","logo":"https://bever.nl/logo.png"}</script>
+    </head><body>
+      <img src="/img/bever-loyalty.jpg" alt="Bever loyalty card" width="600" height="380">
+      <img src="/img/pixel.png" width="1" height="1">
+    </body></html>
+    """
+    let cands = extract_image_candidates_from_html(html, "https://bever.nl/club", "Bever", "Bever", .Barcode, 8)
+    assert cands.len() >= 3
+    assert matches_exact_program_name("Bever", cands[0])
+    let bad = ImageSearchResult { title: "Beaver lodge photo", image_url: "https://example.com/beaver.jpg" }
+    assert !matches_exact_program_name("Bever", bad)
+}
+
+test "camera guide, stillness gate, homography, and burst stacking" {
+    let guide = card_guide_rect(Size2 { width: 800.0, height: 600.0 })
+    assert guide.width > 0.0 && guide.height > 0.0
+    assert std.f64.abs((guide.width / guide.height) - DEFAULT_CARD_ASPECT) < 0.01
+
+    let quad = CardOutline.from_rect(Rect2 { x: 100.0, y: 100.0, width: 320.0, height: 202.0 })
+    assert outline_max_skew_degrees(quad) < 0.01
+    let .Some(h) = CardHomography.mapping(quad, Size2 { width: 320.0, height: 202.0 }) else { assert false; return }
+    let mapped = h.apply_point(Point2 { x: 100.0, y: 100.0 })
+    assert std.f64.abs(mapped.x) < 1e-6 && std.f64.abs(mapped.y) < 1e-6
+
+    // Stack 4 frames where one frame has a bright white glitch -> trimmed mean rejects outlier
+    let f1 = RgbaImage.solid(16, 10, 100, 120, 140, 255)
+    let f2 = RgbaImage.solid(16, 10, 102, 122, 142, 255)
+    let f3 = RgbaImage.solid(16, 10, 98, 118, 138, 255)
+    let f4 = RgbaImage.solid(16, 10, 255, 255, 255, 255)
+    let .Some(stacked) = stack_rectified_card_frames([f1, f2, f3, f4]) else { assert false; return }
+    assert stacked.pixels[0] >= 99 && stacked.pixels[0] <= 103
+
+    // Card extraction parsing prefers authoritative decoded barcode
+    let .Some(ext) = parse_card_extraction(
+        r#"{"programName":"Albert Heijn","memberName":"Alex Lind","cardNumber":"2621 1000 0000 4","expiryMonth":8,"expiryYear":28}"#,
+        ["2621100000004"],
+        .Some(.Barcode)
+    ) else { assert false; return }
+    assert ext.program_name == .Some("Albert Heijn")
+    assert ext.card_number == .Some("2621 1000 0000 4")
+    assert ext.expiry_year == .Some(2028)
+}

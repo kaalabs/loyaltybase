@@ -1,0 +1,28 @@
+namespace loyaltybase_server;
+
+pub shareable extern service PosixServerFfi {
+    fn chmod(path: std.ffi.CStr, mode: u16) -> i32 = "chmod"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+}
+
+pub fn server_banner() -> str {
+    "loyaltybase-server/blood"
+}
+
+pub fn chmod_path(path: str, mode: u16) -> bool needs { PosixServerFfi } {
+    provide { std.mem.Arena } {
+        let rc = try {
+            let cs = std.ffi.CStr.from_str(path)?
+            PosixServerFfi.chmod(cs, mode)
+        } catch {
+            std.Malformed { .. } => -1
+        }
+        rc == 0
+    }
+}
+
+pub fn shutdown_fd_rdwr(raw_fd: i32) needs { PosixServerFfi } {
+    if raw_fd >= 0 {
+        let _ = PosixServerFfi.shutdown(raw_fd, 2)
+    }
+}

@@ -1,0 +1,104 @@
+namespace loyaltybase_platform_macos;
+
+priv fn solid_rgba(w: u64, h: u64, r: u8, g: u8, b: u8) -> loyaltybase_core.RgbaImage {
+    loyaltybase_core.RgbaImage.solid(w, h, r, g, b, 255)
+}
+
+priv fn px(img: loyaltybase_core.RgbaImage, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let o = (y * img.width + x) * 4
+    (img.pixels[o], img.pixels[o + 1], img.pixels[o + 2], img.pixels[o + 3])
+}
+
+test "render_card_rgba renders barcode card with quiet zones and Vision decodes EAN-13" {
+    provide { LbPlatformFfi } {
+        let art = solid_rgba(320, 200, 30, 80, 160)
+        let face = CardFace {
+            artwork: move art
+            member_name: "Remco"
+            expiry_display: .Some("12/2029")
+            display_number: "4006381333931"
+            template: .Barcode
+        }
+        // Default template is Compact (75.0 x 47.3 mm) -> 600 x 378 px at 8 px/mm
+        let rendered = render_card_rgba(face, 8.0)?
+        assert rendered.width == 600
+        assert rendered.height == 378
+
+        // Top-left artwork corner should stay colored (not white)
+        let (ar, _, ab, _) = px(rendered, 12, 12)
+        assert ab > ar
+
+        // Bottom-left quiet zone in barcode band should be white
+        let (qr, qg, qb, _) = px(rendered, 12, rendered.height - 60)
+        assert qr > 240 && qg > 240 && qb > 240
+
+        // End-to-end check: Apple Vision decodes our pure-Blood EAN-13 bars from the rendered bitmap!
+        let hits = vision_locate_barcodes(rendered)
+        assert !hits.is_empty()
+        assert hits[0].payload == "4006381333931"
+        assert hits[0].template == .Barcode
+    }
+}
+
+test "render_card_rgba renders QR card and Vision decodes pure-Blood QR matrix" {
+    provide { LbPlatformFfi } {
+        let art = solid_rgba(240, 160, 20, 110, 90)
+        let face = CardFace {
+            artwork: move art
+            member_name: "Remco"
+            expiry_display: .None
+            display_number: "LOYALTY-QR-998877"
+            template: .QrCode
+        }
+        let id1 = loyaltybase_core.PrintTemplate.standard_id1()
+        let rendered = render_card_rgba(face, 8.0, id1)?
+        // Standard ID-1 (85.60 x 53.98 mm) -> 685 x 432 px at 8 px/mm
+        assert rendered.width == 685
+        assert rendered.height == 432
+
+        // Right panel should be white background, left artwork colored
+        let (lr, lg, _, _) = px(rendered, 20, 20)
+        assert lg > lr
+
+        // End-to-end check: Apple Vision decodes our pure-Blood ISO 18004 QR matrix!
+        let hits = vision_locate_barcodes(rendered)
+        assert !hits.is_empty()
+        assert hits[0].payload == "LOYALTY-QR-998877"
+        assert hits[0].template == .QrCode
+    }
+}
+
+test "render_card_rgba Code128 and 180-degree rotation" {
+    provide { LbPlatformFfi } {
+        let art = solid_rgba(200, 120, 180, 40, 40)
+        let face = CardFace {
+            artwork: move art
+            member_name: "Alex"
+            expiry_display: .None
+            display_number: "CLUB-2026-8841"
+            template: .Barcode
+        }
+        let upright = render_card_rgba(face, 8.0)?
+        let hits = vision_locate_barcodes(upright)
+        assert !hits.is_empty()
+        assert hits[0].payload == "CLUB-2026-8841"
+
+        let flipped = render_card_rgba(face, 8.0, loyaltybase_core.PrintTemplate.default(), .Degrees180)?
+        // Top-left of flipped card should now be the white barcode band
+        let (fr, fg, fb, _) = px(flipped, 12, 12)
+        assert fr > 240 && fg > 240 && fb > 240
+    }
+}
+
+test "imageio PNG encode and decode roundtrip preserves dimensions" {
+    provide { LbPlatformFfi } {
+        let img = solid_rgba(64, 40, 200, 100, 50)
+        let png = encode_png_imageio(img)?
+        assert png.len() > 24
+        let decoded = decode_image_rgba_imageio(png)?
+        assert decoded.width == 64
+        assert decoded.height == 40
+        let (r, g, b, a) = px(decoded, 10, 10)
+        assert r == 200 && g == 100 && b == 50 && a == 255
+    }
+}

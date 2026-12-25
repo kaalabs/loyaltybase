@@ -1,0 +1,128 @@
+namespace loyaltybase_server;
+
+@derive(Copy, Eq)
+pub enum SyncStreamEvent {
+    Revision { revision: i64 }
+    Revoked
+}
+
+priv linear struct SubscriberEntry {
+    id: u64
+    device_id: Option<str>
+    sink: std.sync.Sink<SyncStreamEvent>
+}
+
+priv linear struct BroadcasterState {
+    next_id: u64
+    subscribers: Vec<SubscriberEntry>
+}
+
+pub linear struct SyncEventBroadcaster {
+    priv state: std.sync.Shared<std.sync.Mutex<BroadcasterState>>
+}
+
+pub fn SyncEventBroadcaster.new() -> SyncEventBroadcaster {
+    SyncEventBroadcaster {
+        state: std.sync.Shared.new_mutex(BroadcasterState {
+            next_id: 1
+            subscribers: Vec.new_linear<SubscriberEntry>()
+        })
+    }
+}
+
+pub fn SyncEventBroadcaster.share(b: SyncEventBroadcaster) -> SyncEventBroadcaster {
+    SyncEventBroadcaster { state: b.state.share() }
+}
+
+pub fn SyncEventBroadcaster.release(move b: SyncEventBroadcaster) {
+    let SyncEventBroadcaster { state } = move b
+    std.sync.Shared.release_mutex_with(move state) { move st =>
+        let BroadcasterState { next_id: _, subscribers } = move st
+        subscribers.drain_with { move entry =>
+            let SubscriberEntry { id: _, device_id: _, sink } = move entry
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+        }
+    }
+}
+
+pub fn SyncEventBroadcaster.subscriber_count(b: SyncEventBroadcaster) -> u64 {
+    std.sync.Shared.with_mutex(b.state) { mut st =>
+        st.subscribers.len()
+    }
+}
+
+pub fn SyncEventBroadcaster.subscribe(b: SyncEventBroadcaster, device_id: Option<str>) -> (u64, std.sync.Channel<SyncStreamEvent>) {
+    let ch = std.sync.Channel.new<SyncStreamEvent>(32)
+    let sink = ch.sink()
+    let sub_id = std.sync.Shared.with_mutex(b.state) { mut st =>
+        let id = st.next_id
+        st.next_id += 1
+        st.subscribers.push_linear(SubscriberEntry { id, device_id: device_id.clone(), sink: move sink })
+        id
+    }
+    (sub_id, move ch)
+}
+
+pub fn SyncEventBroadcaster.unsubscribe(b: SyncEventBroadcaster, sub_id: u64) {
+    std.sync.Shared.with_mutex(b.state) { mut st =>
+        let old = std.mem.replace(mut st.subscribers, Vec.new_linear<SubscriberEntry>())
+        old.drain_with { move entry =>
+            if entry.id == sub_id {
+                let SubscriberEntry { id: _, device_id: _, sink } = move entry
+                std.sync.Sink.close(sink)
+                std.sync.Sink.release(move sink)
+            } else {
+                st.subscribers.push_linear(move entry)
+            }
+        }
+    }
+}
+
+pub fn SyncEventBroadcaster.broadcast(b: SyncEventBroadcaster, revision: i64) {
+    std.sync.Shared.with_mutex(b.state) { mut st =>
+        let old = std.mem.replace(mut st.subscribers, Vec.new_linear<SubscriberEntry>())
+        old.drain_with { move entry =>
+            let res = entry.sink.try_send(SyncStreamEvent.Revision { revision })
+            if res is .Err(.Closed { .. }) {
+                let SubscriberEntry { id: _, device_id: _, sink } = move entry
+                std.sync.Sink.release(move sink)
+            } else {
+                st.subscribers.push_linear(move entry)
+            }
+        }
+    }
+}
+
+pub fn SyncEventBroadcaster.revoke_device(b: SyncEventBroadcaster, device_id: str) {
+    let target = std.text.ascii_upper_str(device_id.trim())
+    std.sync.Shared.with_mutex(b.state) { mut st =>
+        let old = std.mem.replace(mut st.subscribers, Vec.new_linear<SubscriberEntry>())
+        old.drain_with { move entry =>
+            let matches = if entry.device_id is .Some(did) {
+                std.text.ascii_upper_str(did.trim()) == target
+            } else {
+                false
+            }
+            if matches {
+                let _ = entry.sink.try_send(SyncStreamEvent.Revoked)
+                let SubscriberEntry { id: _, device_id: _, sink } = move entry
+                std.sync.Sink.close(sink)
+                std.sync.Sink.release(move sink)
+            } else {
+                st.subscribers.push_linear(move entry)
+            }
+        }
+    }
+}
+
+pub fn SyncEventBroadcaster.finish_all(b: SyncEventBroadcaster) {
+    std.sync.Shared.with_mutex(b.state) { mut st =>
+        let old = std.mem.replace(mut st.subscribers, Vec.new_linear<SubscriberEntry>())
+        old.drain_with { move entry =>
+            let SubscriberEntry { id: _, device_id: _, sink } = move entry
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+        }
+    }
+}

@@ -1,0 +1,71 @@
+namespace loyaltybase_app;
+
+priv fn format_countdown(secs: i64) -> str {
+    let clamped = if secs < 0 { 0i64 } else { secs }
+    let mins = clamped / 60
+    let rem = clamped % 60
+    if rem < 10 {
+        "$mins:0$rem"
+    } else {
+        "$mins:$rem"
+    }
+}
+
+pub fn draw_pair_device_window(s: AppState, mut v: ui.View<Msg>) {
+    let pr = s.pairing
+    let root_st = v.style(ui.Style {
+        bg: .Some(color_bg_canvas())
+        pad: ui.Insets.all(22.0)
+    })
+
+    v.col("pair_root", ui.Box { w: .Fill, h: .Fill, gap: 14.0, align: .Center, style: root_st }) { mut v =>
+        let ts = style_title(mut v)
+        let ss = style_secondary(mut v)
+        let ms = style_mono(mut v)
+        v.text("pair_title", "Pair iOS Device", ts)
+
+        if pr.claimed_device_name is .Some(dev_name) {
+            let ok = style_ok(mut v)
+            v.text("p_ok", "Paired with $dev_name", ok)
+            v.text("p_ok_sub", "Your iOS device is now syncing your loyalty cards over Tailscale.", ss)
+            ui.kit.button(mut v, "p_done", "Done", ui.kit.ButtonStyle { kind: .Primary }, APP_THEME, Msg.ClosePairDevice)
+        } else if pr.error is .Some(err) {
+            let ws = style_warn(mut v)
+            v.text("p_err", err, ws)
+            ui.kit.button(mut v, "p_close_err", "Close", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.ClosePairDevice)
+        } else if !pr.uri_string.is_empty() {
+            v.text("p_desc", "Scan this QR code from the LoyaltyBase iOS app. Each code works once and expires after 5 minutes.", ss)
+
+            if pr.remaining_secs > 0 {
+                if pr.qr_img is .Some(img_id) {
+                    let qr_box = v.style(ui.Style {
+                        bg: .Some(ui.Color.srgb(255, 255, 255, 1.0))
+                        radius: 12.0
+                        pad: ui.Insets.all(12.0)
+                    })
+                    v.col("qr_wrap", ui.Box { w: .Hug, h: .Hug, style: qr_box }) { mut v =>
+                        v.image("qr_code_img", ui.Size { w: 220.0, h: 220.0 }, img_id)
+                    }
+                }
+                let cd_st = if pr.remaining_secs <= 30 { style_warn(mut v) } else { style_secondary(mut v) }
+                v.text("p_cd", "Expires in ${format_countdown(pr.remaining_secs)}", cd_st)
+            } else {
+                let ws = style_warn(mut v)
+                v.text("p_exp", "Pairing code expired", ws)
+                ui.kit.button(mut v, "p_regen", "Generate New Code", ui.kit.ButtonStyle { kind: .Primary }, APP_THEME, Msg.PairGenerateNew)
+            }
+
+            if !pr.server_url.is_empty() {
+                v.text("p_srv", pr.server_url, ms)
+            }
+
+            v.row("p_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                ui.kit.button(mut v, "p_new", "New Code", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.PairGenerateNew)
+                v.spacer("p_sp", .Fill, .Fixed { pt: 1.0 })
+                ui.kit.button(mut v, "p_close", "Close", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.ClosePairDevice)
+            }
+        } else {
+            v.text("p_gen", "Generating pairing code…", ss)
+        }
+    }
+}

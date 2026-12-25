@@ -1,0 +1,293 @@
+namespace loyaltybase_server;
+
+priv fn raw_http_exchange_tcp(port: u16, raw_req: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.tcp_connect(0x7F000001u32, port, .None)?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, std.bytes.of_str(raw_req))?
+    let resp = std.bytes.Bytes.new()
+    let buf: Vec<u8> = Vec.with_capacity(4096)
+    for _ in 0..4096 { buf.push(0) }
+    while true {
+        let n = std.os.read(fd, mut buf)?
+        if n == 0 { break }
+        resp.push_bytes(buf.view_of()[0..n])
+    }
+    let opt: Option<str> = try { .Some(resp.to_str()?) } catch { std.Malformed { .. } => .None }
+    opt ?? ""
+}
+
+priv fn raw_http_exchange_unix(path: str, raw_req: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.unix_connect(path)?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, std.bytes.of_str(raw_req))?
+    let resp = std.bytes.Bytes.new()
+    let buf: Vec<u8> = Vec.with_capacity(4096)
+    for _ in 0..4096 { buf.push(0) }
+    while true {
+        let n = std.os.read(fd, mut buf)?
+        if n == 0 { break }
+        resp.push_bytes(buf.view_of()[0..n])
+    }
+    let opt: Option<str> = try { .Some(resp.to_str()?) } catch { std.Malformed { .. } => .None }
+    opt ?? ""
+}
+
+priv fn sample_png_bytes() -> Vec<u8> {
+    let img = loyaltybase_core.RgbaImage.solid(16, 16, 40, 120, 220, 255)
+    img.encode_png() ?? []
+}
+
+test "pairing manager enforces single-use and rate limit" {
+    provide { std.sys.Host } {
+        let pm = PairingManager.new(3)
+        defer pm.release()
+
+        let sess = pm.create_session(60_000_000_000)?
+        assert sess.code.len() >= 32
+        assert pm.claim("wrong-1") is .Err(.InvalidCode)
+        assert pm.claim("wrong-2") is .Err(.InvalidCode)
+        assert pm.claim("wrong-3") is .Err(.RateLimited)
+        assert pm.current_session() is .None
+
+        let sess2 = pm.create_session(60_000_000_000)?
+        assert pm.claim(sess2.code) is .Ok(_)
+        // Single-use: second claim fails
+        assert pm.claim(sess2.code) is .Err(.NoActiveSession)
+    }
+}
+
+test "http server handles auth, pairing, cards ETag 304, images, and SSE revocation over TCP and AF_UNIX" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PosixServerFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("lb-srv")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let raw_store = loyaltybase_core.CardStore.open(tmp.path())?
+        let store = SharedCardStore.new(move raw_store)
+        defer store.release()
+        let img_sha = store.with { mut st =>
+            st.set_owner_tailscale_login(.Some("remco@example.com"))?
+            let draft = loyaltybase_core.CardDraft {
+                program_name: "Albert Heijn"
+                member_name: "Remco"
+                card_number: "2620123456789"
+                expiry_month: .None
+                expiry_year: .None
+                note: "Bonus"
+                template: .Barcode
+            }
+            let prep = loyaltybase_core.PreparedImage { data: sample_png_bytes(), file_extension: "png" }
+            let _ = st.save_with_prepared_image(draft, prep, .None)?
+            let cards_sync = st.cards_for_sync()?
+            cards_sync.cards[0].image_sha256.clone()
+        }?
+        let pairing = PairingManager.new()
+        defer pairing.release()
+        let bc = SyncEventBroadcaster.new()
+        defer bc.release()
+
+        let secret = "super-secret-edge-token"
+        let cfg = ServerConfiguration {
+            edge_secret: secret.clone()
+            server_version: "2.2.1-blood"
+            capabilities: loyaltybase_core.sync_default_capabilities()
+            sse_keepalive_ns: 100_000_000
+        }
+
+        let device_token = ""
+
+        // 1. Test over loopback TCP
+        let pair1 = SharedHttpServer.bind(.Loopback { port: 0 }, store, pairing, bc, cfg.clone())?
+        let BoundServerPair { handle: srv_handle, slot: srv_slot } = move pair1
+        defer srv_handle.release()
+        defer release_server_slot(move srv_slot)
+        let port = match srv_handle.endpoint {
+            .Loopback { port } => port
+            .UnixSocket { .. } => 0u16
+        }
+        assert port > 0
+        scope {
+            let srv_task = fork {
+                let s = srv_slot.share()
+                run_server_slot(move s)
+            }
+            defer {
+                srv_handle.signal_stop()
+                std.tasks.Task.join_ok(move srv_task)
+            }
+
+            // Missing edge secret -> 403
+            let r403 = raw_http_exchange_tcp(port, "GET /api/v1/info HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+            assert r403.starts_with("HTTP/1.1 403 Forbidden")
+
+            // Tagged tailscale node -> 403
+            let r_tag = raw_http_exchange_tcp(port, "GET /api/v1/info HTTP/1.1\r\nX-LB-Edge-Secret: $secret\r\nX-LB-TS-User-Login: remco@example.com\r\nX-LB-TS-Is-Tagged: true\r\n\r\n")?
+            assert r_tag.starts_with("HTTP/1.1 403 Forbidden")
+
+            // Pair claim -> mints bearer token
+            let sess = pairing.create_session()?
+            let claim_body = "{\"code\":\"${sess.code}\",\"deviceName\":\"iPhone\",\"platform\":\"iOS\"}"
+            let claim_req = "POST /api/v1/pair/claim HTTP/1.1\r\nX-LB-Edge-Secret: $secret\r\nX-LB-TS-User-Login: remco@example.com\r\nX-LB-TS-Node-ID: node-1\r\nContent-Length: ${claim_body.len()}\r\n\r\n$claim_body"
+            let r_claim = raw_http_exchange_tcp(port, claim_req)?
+            assert r_claim.starts_with("HTTP/1.1 200 OK")
+            let sep = r_claim.find("\r\n\r\n")?
+            let json_v: view str = r_claim[(sep + 4)..r_claim.len()]
+            let cur = std.json.Cursor.new(std.bytes.of_str(json_v.to_owned()))
+            device_token = cur.field("deviceToken")?.as_str()?
+            let device_id = cur.field("deviceID")?.as_str()?
+            assert !device_token.is_empty()
+
+            // GET /api/v1/cards -> 200 + ETag -> 304 Not Modified
+            let cards_req = "GET /api/v1/cards HTTP/1.1\r\nX-LB-Edge-Secret: $secret\r\nX-LB-TS-User-Login: remco@example.com\r\nAuthorization: Bearer $device_token\r\n\r\n"
+            let r_cards = raw_http_exchange_tcp(port, cards_req)?
+            assert r_cards.starts_with("HTTP/1.1 200 OK")
+            assert r_cards.contains("Albert Heijn")
+            assert r_cards.contains("ETag: \"rev-1\"")
+
+            let cards_304_req = "GET /api/v1/cards HTTP/1.1\r\nX-LB-Edge-Secret: $secret\r\nX-LB-TS-User-Login: remco@example.com\r\nAuthorization: Bearer $device_token\r\nIf-None-Match: \"rev-1\"\r\n\r\n"
+            let r_304 = raw_http_exchange_tcp(port, cards_304_req)?
+            assert r_304.starts_with("HTTP/1.1 304 Not Modified")
+
+            // GET /api/v1/images/<sha> -> 304
+            let img_req = "GET /api/v1/images/$img_sha HTTP/1.1\r\nX-LB-Edge-Secret: $secret\r\nX-LB-TS-User-Login: remco@example.com\r\nAuthorization: Bearer $device_token\r\nIf-None-Match: \"$img_sha\"\r\n\r\n"
+            let r_img_304 = raw_http_exchange_tcp(port, img_req)?
+            assert r_img_304.starts_with("HTTP/1.1 304 Not Modified")
+
+            // SSE stream receives initial revision + live broadcast + drops immediately on device revocation!
+            let sse_fd = std.os.tcp_connect(0x7F000001u32, port, .None)?
+            defer std.os.close_quiet(move sse_fd)
+            let sse_req = "GET /api/v1/events HTTP/1.1\r\nX-LB-Edge-Secret: $secret\r\nX-LB-TS-User-Login: remco@example.com\r\nAuthorization: Bearer $device_token\r\n\r\n"
+            std.os.write_all(sse_fd, std.bytes.of_str(sse_req))?
+            let sse_chunk: Vec<u8> = Vec.with_capacity(2048)
+            for _ in 0..2048 { sse_chunk.push(0) }
+            let n1 = std.os.read(sse_fd, mut sse_chunk)?
+            let s1 = std.text.from_utf8_slice(sse_chunk.view_of()[0..n1])?
+            assert s1.contains("text/event-stream")
+            bc.broadcast(42)
+            bc.revoke_device(device_id)
+            let sse_all = s1
+            while true {
+                let n = std.os.read(sse_fd, mut sse_chunk)?
+                if n == 0 { break }
+                let part = std.text.from_utf8_slice(sse_chunk.view_of()[0..n])?
+                sse_all.push(part)
+            }
+            assert sse_all.contains("event: revision")
+        }
+
+        // 2. Test over AF_UNIX socket (matching Tools/tsnet-edge upstream transport, strictly < 104-byte sun_path)
+        let pid = std.sys.Process.pid()
+        let sock_path = "/tmp/lb-srv-$pid.sock"
+        defer {
+            let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.remove(sock_path)?) } catch { e => Result.Err(move e) }
+        }
+        let pair2 = SharedHttpServer.bind(.UnixSocket { path: sock_path.clone() }, store, pairing, bc, cfg)?
+        let BoundServerPair { handle: ux_handle, slot: ux_slot } = move pair2
+        defer ux_handle.release()
+        defer release_server_slot(move ux_slot)
+        scope {
+            let ux_task = fork {
+                let s = ux_slot.share()
+                run_server_slot(move s)
+            }
+            defer {
+                ux_handle.signal_stop()
+                std.tasks.Task.join_ok(move ux_task)
+            }
+
+            let r_ux = raw_http_exchange_unix(sock_path, "GET /api/v1/info HTTP/1.1\r\nX-LB-Edge-Secret: $secret\r\nX-LB-TS-User-Login: remco@example.com\r\nAuthorization: Bearer $device_token\r\n\r\n")?
+            assert r_ux.starts_with("HTTP/1.1 200 OK")
+            assert r_ux.contains("2.2.1-blood")
+        }
+    }
+}
+
+test "edge helper event parser and supervisor lifecycle with mock helper" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PosixServerFfi } {
+        let ev_opt = EdgeHelperEvent.parse_line("{\"event\":\"running\",\"fqdn\":\"loyaltybase.tail123.ts.net.\",\"ownerLogin\":\"alice@example.com\",\"httpsEnabled\":true,\"tailscaleIPs\":[\"100.64.0.1\"]}")
+        assert ev_opt is .Some(_)
+        let .Some(ev) = move ev_opt else { return }
+        assert ev.event == "running"
+        assert ev.owner_login == .Some("alice@example.com")
+        assert is_likely_tailscale_hostname("loyaltybase.tail123.ts.net", "loyaltybase.tail123.ts.net.")
+        assert !is_likely_tailscale_hostname("alice@example.com", "loyaltybase.tail123.ts.net.")
+
+        // Spin up a real mock helper shell script emitting NDJSON lines and waiting for stdin EOF
+        let tmp = std.r#test.TempDir.with_prefix("lb-edge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let mock_script = std.path.join(tmp.path(), "mock-edge.sh")
+        let script_body = "#!/bin/sh\necho '{\"event\":\"starting\"}'\necho '{\"event\":\"running\",\"fqdn\":\"loyaltybase.test.ts.net.\",\"ownerLogin\":\"remco@example.com\",\"httpsEnabled\":true,\"tailscaleIPs\":[\"100.64.0.9\"]}'\ncat >/dev/null\n"
+        std.sys.Fs.write_atomic(mock_script, std.bytes.of_str(script_body))?
+        assert chmod_path(mock_script, 0o755)
+
+        let raw_store = loyaltybase_core.CardStore.open(tmp.path())?
+        let store = SharedCardStore.new(move raw_store)
+        defer store.release()
+        let pairing = PairingManager.new()
+        defer pairing.release()
+        let bc = SyncEventBroadcaster.new()
+        defer bc.release()
+
+        let (wake_r_fd, wake_w_fd) = std.os.unix_pair()?
+        let wake_w_raw = std.os.into_raw(move wake_w_fd)
+        defer {
+            std.os.close_quiet(move wake_r_fd)
+            std.os.close_quiet(std.os.from_raw(wake_w_raw))
+        }
+
+        let sup = EdgeSupervisor.new(store, pairing, bc, wake_w_raw)
+        defer sup.release()
+        let sup_slot = std.sync.Shared.new_mutex(Option.Some(sup.share()))
+        defer release_supervisor_slot(move sup_slot)
+
+        let pid = std.sys.Process.pid()
+        let edge_sock = "/tmp/lb-edge-$pid.sock"
+        defer {
+            let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.remove(edge_sock)?) } catch { e => Result.Err(move e) }
+        }
+
+        scope {
+            let loop_task = fork {
+                let s = sup_slot.share()
+                run_supervisor_slot(move s)
+            }
+            defer {
+                sup.request_shutdown()
+                std.tasks.Task.join_ok(move loop_task)
+            }
+
+            let cfg = EdgeConfiguration {
+                hostname: "loyaltybase"
+                control_url: .None
+                auth_key: .None
+                state_directory: std.path.join(tmp.path(), "tsstate")
+                socket_path: edge_sock.clone()
+                server_version: "2.2.1-blood"
+                helper_path: move mock_script
+                max_auto_restarts: 0
+                base_env: capture_current_env()
+            }
+            sup.request_start(cfg)
+
+            let wbuf: Vec<u8> = [0]
+            let ready = false
+            for _ in 0..20 {
+                if sup.status().is_running() {
+                    ready = true
+                    break
+                }
+                let _ = std.os.read(wake_r_fd, mut wbuf)?
+            }
+            assert ready
+
+            // Owner Tailscale login should now be locked in CardStore!
+            let locked_owner = store.with { mut st => st.owner_tailscale_login()? }?
+            assert locked_owner == .Some("remco@example.com")
+
+            // Create pairing URI from running supervisor
+            let (_, uri) = sup.create_pairing_uri()?
+            assert uri.raw_string().starts_with("loyaltybase://pair?v=1&url=https%3A%2F%2Floyaltybase.test.ts.net")
+        }
+        assert sup.status() == .Stopped
+    }
+}

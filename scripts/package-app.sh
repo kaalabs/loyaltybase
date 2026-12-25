@@ -63,26 +63,8 @@ EOF
     esac
 done
 
-# SwiftData @Model requires the SwiftDataMacros plugin shipped with Xcode.
-# If DEVELOPER_DIR is unset and the active developer dir lacks it, locate Xcode automatically.
-if [ -z "${DEVELOPER_DIR:-}" ]; then
-    active_dev_dir="$(xcode-select -p 2>/dev/null || true)"
-    if [ ! -e "$active_dev_dir/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/libSwiftDataMacros.dylib" ] && \
-       [ ! -e "$active_dev_dir/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins/libSwiftDataMacros.dylib" ]; then
-        for candidate in /Applications/Xcode.app/Contents/Developer /Applications/Xcode-beta.app/Contents/Developer; do
-            if [ -d "$candidate" ]; then
-                export DEVELOPER_DIR="$candidate"
-                break
-            fi
-        done
-    fi
-fi
-
-if [ "$remote_access" -eq 1 ]; then
-    swift build -c release --traits RemoteAccess
-else
-    swift build -c release
-fi
+mkdir -p .build/release
+blood build loyaltybase_app.main -o .build/release/LoyaltyBase
 
 edge_helper_bin=""
 if [ "$remote_access" -eq 1 ]; then

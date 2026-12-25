@@ -1,0 +1,129 @@
+namespace loyaltybase_server;
+
+pub const PAIRING_DEFAULT_TTL_NS: i64 = 300_000_000_000
+pub const PAIRING_DEFAULT_MAX_ATTEMPTS: u64 = 5
+
+pub enum RandomTokenError {
+    GenerationFailed
+}
+
+pub fn generate_random_token(byte_count: u64 = 32) -> str needs { std.sys.Random } fails { RandomTokenError } {
+    let n = if byte_count < 16 { 16u64 } else { byte_count }
+    let raw = try { std.sys.Random.bytes(n)? } catch { std.os.Errno { .. } => fail .GenerationFailed }
+    std.enc.base64_str(raw, .UrlNoPad)
+}
+
+pub fn constant_time_eq(lhs: str, rhs: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(lhs), std.bytes.of_str(rhs))
+}
+
+@derive(Eq)
+pub struct PairingSession {
+    pub code: str
+    pub created_at_ns: i64
+    pub expires_at_ns: i64
+}
+
+@derive(Copy, Eq)
+pub enum PairingClaimFailure {
+    NoActiveSession
+    Expired
+    InvalidCode
+    RateLimited
+}
+
+priv struct PairingState {
+    max_failed_attempts: u64
+    active_session: Option<PairingSession>
+    failed_attempts: u64
+}
+
+pub linear struct PairingManager {
+    priv state: std.sync.Shared<std.sync.Mutex<PairingState>>
+}
+
+pub fn PairingManager.new(max_failed_attempts: u64 = PAIRING_DEFAULT_MAX_ATTEMPTS) -> PairingManager {
+    let cap = if max_failed_attempts < 1 { 1u64 } else { max_failed_attempts }
+    PairingManager {
+        state: std.sync.Shared.new_mutex(PairingState {
+            max_failed_attempts: cap
+            active_session: .None
+            failed_attempts: 0
+        })
+    }
+}
+
+pub fn PairingManager.share(m: PairingManager) -> PairingManager {
+    PairingManager { state: m.state.share() }
+}
+
+pub fn PairingManager.release(move m: PairingManager) {
+    let PairingManager { state } = move m
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn PairingManager.create_session(m: PairingManager, ttl_ns: i64 = PAIRING_DEFAULT_TTL_NS) -> PairingSession needs { std.sys.Clock, std.sys.Random } fails { RandomTokenError } {
+    let safe_ttl = if ttl_ns < 1_000_000_000 { 1_000_000_000i64 } else { ttl_ns }
+    let now_ns = std.sys.Clock.wall().ns
+    let code = generate_random_token(32)?
+    let sess = PairingSession {
+        code: move code
+        created_at_ns: now_ns
+        expires_at_ns: now_ns + safe_ttl
+    }
+    let out = sess.clone()
+    std.sync.Shared.with_mutex(m.state) { mut st =>
+        st.active_session = .Some(move sess)
+        st.failed_attempts = 0
+    }
+    out
+}
+
+pub fn PairingManager.current_session(m: PairingManager) -> Option<PairingSession> needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    std.sync.Shared.with_mutex(m.state) { mut st =>
+        if st.active_session is .Some(s) {
+            if now_ns >= s.expires_at_ns {
+                st.active_session = .None
+                st.failed_attempts = 0
+                return Option.None
+            }
+            return Option.Some(s.clone())
+        }
+        Option.None
+    }
+}
+
+pub fn PairingManager.cancel_session(m: PairingManager) {
+    std.sync.Shared.with_mutex(m.state) { mut st =>
+        st.active_session = .None
+        st.failed_attempts = 0
+    }
+}
+
+pub fn PairingManager.claim(m: PairingManager, code: str) -> Result<(), PairingClaimFailure> needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    let candidate = code.trim()
+    std.sync.Shared.with_mutex(m.state) { mut st =>
+        let cur = std.mem.replace(mut st.active_session, .None)
+        let .Some(sess) = move cur else {
+            return Result.Err(PairingClaimFailure.NoActiveSession)
+        }
+        if now_ns >= sess.expires_at_ns {
+            st.failed_attempts = 0
+            return Result.Err(PairingClaimFailure.Expired)
+        }
+        if candidate.is_empty() || !constant_time_eq(candidate, sess.code) {
+            st.failed_attempts += 1
+            if st.failed_attempts >= st.max_failed_attempts {
+                st.failed_attempts = 0
+                return Result.Err(PairingClaimFailure.RateLimited)
+            }
+            st.active_session = .Some(move sess)
+            return Result.Err(PairingClaimFailure.InvalidCode)
+        }
+        // Single-use: already removed from active_session above
+        st.failed_attempts = 0
+        Result.Ok(())
+    }
+}

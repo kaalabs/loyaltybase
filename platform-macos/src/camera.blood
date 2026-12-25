@@ -1,0 +1,113 @@
+namespace loyaltybase_platform_macos;
+
+@derive(Copy, Eq)
+pub enum CameraAvailability {
+    Starting
+    Ready
+    Denied
+    Unavailable
+    Failed
+}
+
+@derive(Eq)
+pub struct CameraDeviceOption {
+    pub id: str
+    pub name: str
+    pub is_built_in_front: bool
+    pub default_zoom: f64
+}
+
+pub struct CameraState {
+    pub availability: CameraAvailability
+    pub is_adjusting: bool
+    pub active_device: Option<CameraDeviceOption>
+}
+
+pub struct CameraFrame {
+    pub sequence: u64
+    pub image: loyaltybase_core.RgbaImage
+}
+
+priv fn parse_device_cursor(c: std.json.Cursor) -> CameraDeviceOption {
+    let id_opt: Option<str> = try { .Some(c.field("id")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+    let id = id_opt ?? ""
+    let name = try { c.field("name")?.as_str()? } catch { std.json.Bad { .. } => "Camera" }
+    let built_in = try { c.field("isBuiltInFront")?.as_bool()? } catch { std.json.Bad { .. } => false }
+    let zoom = try { c.field("defaultZoom")?.as_f64()? } catch { std.json.Bad { .. } => 1.0 }
+    CameraDeviceOption { id: move id, name: move name, is_built_in_front: built_in, default_zoom: zoom }
+}
+
+pub fn camera_list_devices() -> Vec<CameraDeviceOption> needs { LbPlatformFfi } {
+    let meta: Vec<u64> = [0, 0]
+    let rc = LbPlatformFfi.camera_list_devices(mut meta)
+    if rc != 0 || meta[0] == 0 {
+        return []
+    }
+    let json = take_c_str(meta[0], meta[1])
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    let out: Vec<CameraDeviceOption> = []
+    let _: Result<(), std.json.Bad> = try {
+        while cur.next_elem()? is .Some(item) {
+            out.push(parse_device_cursor(item))
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(move e)
+    }
+    out
+}
+
+pub fn camera_start(preferred_id: Option<str>, wake_fd: i32) needs { LbPlatformFfi } {
+    let pref = preferred_id ?? ""
+    let _ = LbPlatformFfi.camera_start(std.bytes.of_str(pref), wake_fd)
+}
+
+pub fn camera_select_device(device_id: str) needs { LbPlatformFfi } {
+    let _ = LbPlatformFfi.camera_select_device(std.bytes.of_str(device_id))
+}
+
+pub fn camera_stop() needs { LbPlatformFfi } {
+    LbPlatformFfi.camera_stop()
+}
+
+pub fn camera_poll_state() -> CameraState needs { LbPlatformFfi } {
+    let meta: Vec<u64> = [0, 0]
+    let rc = LbPlatformFfi.camera_poll_state(mut meta)
+    if rc != 0 || meta[0] == 0 {
+        return CameraState { availability: .Starting, is_adjusting: false, active_device: .None }
+    }
+    let json = take_c_str(meta[0], meta[1])
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    let code = try { cur.field("availability")?.as_i64()? } catch { std.json.Bad { .. } => 0 }
+    let avail = match code {
+        1 => CameraAvailability.Ready
+        2 => CameraAvailability.Denied
+        3 => CameraAvailability.Unavailable
+        4 => CameraAvailability.Failed
+        _ => CameraAvailability.Starting
+    }
+    let adj = try { cur.field("isAdjusting")?.as_bool()? } catch { std.json.Bad { .. } => false }
+    let dev: Option<CameraDeviceOption> = try {
+        let dc = cur.field("activeDevice")?
+        Option.Some(parse_device_cursor(dc))
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    CameraState { availability: avail, is_adjusting: adj, active_device: move dev }
+}
+
+pub fn camera_copy_latest_frame(last_seq: u64) -> Option<CameraFrame> needs { LbPlatformFfi } {
+    let meta: Vec<u64> = [0, 0, 0, 0, 0]
+    let rc = LbPlatformFfi.camera_copy_latest_frame(last_seq, mut meta)
+    if rc != 1 || meta[0] == 0 {
+        return .None
+    }
+    let pixels = take_c_bytes(meta[0], meta[1])
+    let w = meta[2]
+    let h = meta[3]
+    let seq = meta[4]
+    if w == 0 || h == 0 || pixels.len() < w * h * 4 {
+        return .None
+    }
+    .Some(CameraFrame { sequence: seq, image: loyaltybase_core.RgbaImage { width: w, height: h, pixels: move pixels } })
+}

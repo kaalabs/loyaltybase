@@ -1,0 +1,5 @@
+namespace loyaltybase_platform_macos;
+
+pub fn platform_name() -> str {
+    "macos"
+}

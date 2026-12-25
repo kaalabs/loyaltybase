@@ -1,0 +1,35 @@
+Package {
+    name: "loyaltybase_platform_macos"
+    src: "src"
+    caps: [.Fs, .Clock, .Random, .Env, .Stdio]
+    ffi: Ffi {
+        symbols: ["lb_*"]
+        macos: Link {
+            c_sources: [
+                "csrc/lb_vision_bridge.m"
+                "csrc/lb_render_print_bridge.m"
+                "csrc/lb_camera_bridge.m"
+                "csrc/lb_shell_bridge.m"
+            ]
+            include_dirs: ["csrc"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: [
+                "AppKit"
+                "AVFoundation"
+                "CoreGraphics"
+                "CoreImage"
+                "CoreMedia"
+                "CoreText"
+                "CoreVideo"
+                "Foundation"
+                "ImageIO"
+                "UniformTypeIdentifiers"
+                "Vision"
+                "ApplicationServices"
+            ]
+        }
+    }
+    deps: [
+        Dep { name: "loyaltybase_core", source: .Path { path: "../core" }, caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+    ]
+}

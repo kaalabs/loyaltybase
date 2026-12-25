@@ -1,0 +1,768 @@
+namespace loyaltybase_server;
+
+pub const HEADER_EDGE_SECRET: str = "x-lb-edge-secret"
+pub const HEADER_TS_USER_LOGIN: str = "x-lb-ts-user-login"
+pub const HEADER_TS_USER_ID: str = "x-lb-ts-user-id"
+pub const HEADER_TS_NODE_ID: str = "x-lb-ts-node-id"
+pub const HEADER_TS_NODE_NAME: str = "x-lb-ts-node-name"
+pub const HEADER_TS_IS_TAGGED: str = "x-lb-ts-is-tagged"
+
+pub linear struct SharedCardStore {
+    priv inner: std.sync.Shared<std.sync.Mutex<loyaltybase_core.CardStore>>
+}
+
+pub fn SharedCardStore.new(move store: loyaltybase_core.CardStore) -> SharedCardStore {
+    SharedCardStore { inner: std.sync.Shared.new_mutex(move store) }
+}
+
+pub fn SharedCardStore.share(s: SharedCardStore) -> SharedCardStore {
+    SharedCardStore { inner: s.inner.share() }
+}
+
+pub fn SharedCardStore.release(move s: SharedCardStore) needs { std.sys.Fs } {
+    let SharedCardStore { inner } = move s
+    std.sync.Shared.release_mutex_with(move inner) { move store =>
+        store.close()
+    }
+}
+
+pub fn SharedCardStore.with<R: ?Discard>(s: SharedCardStore, f: |mut loyaltybase_core.CardStore| -> R from { f } fails E) -> R fails E {
+    std.sync.Shared.with_mutex(s.inner, f)?
+}
+
+@derive(Eq)
+pub struct ServerConfiguration {
+    pub edge_secret: str
+    pub server_version: str
+    pub capabilities: Vec<str>
+    pub sse_keepalive_ns: u64 = 25_000_000_000
+}
+
+pub fn ServerConfiguration.new(edge_secret: str, server_version: str) -> ServerConfiguration {
+    ServerConfiguration {
+        edge_secret: edge_secret.clone()
+        server_version: server_version.clone()
+        capabilities: loyaltybase_core.sync_default_capabilities()
+        sse_keepalive_ns: 25_000_000_000
+    }
+}
+
+@derive(Eq)
+pub enum ServerBindAddress {
+    Loopback { port: u16 }
+    UnixSocket { path: str }
+}
+
+@derive(Eq)
+pub enum ServerBoundEndpoint {
+    Loopback { port: u16 }
+    UnixSocket { path: str }
+}
+
+@derive(Eq)
+pub enum HttpServerError {
+    AlreadyRunning
+    InvalidSocketPath { message: str }
+    SocketSetupFailed { code: i32 }
+}
+
+pub enum RouteOutcome {
+    Response { response: HttpResponse }
+    Sse { initial_revision: i64, device_id: str }
+}
+
+priv struct TrustedEdgeIdentity {
+    user_login: str
+    node_id: str
+}
+
+pub linear struct LoyaltyBaseRouter {
+    pub store: SharedCardStore
+    pub pairing: PairingManager
+    pub config: std.sync.Shared<std.sync.Mutex<ServerConfiguration>>
+    pub paired_sink: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<loyaltybase_core.PairedDeviceSummaryDto>>>>
+}
+
+pub fn LoyaltyBaseRouter.share(r: LoyaltyBaseRouter) -> LoyaltyBaseRouter {
+    LoyaltyBaseRouter {
+        store: r.store.share()
+        pairing: r.pairing.share()
+        config: r.config.share()
+        paired_sink: r.paired_sink.share()
+    }
+}
+
+pub fn LoyaltyBaseRouter.release(move r: LoyaltyBaseRouter) needs { std.sys.Fs } {
+    let LoyaltyBaseRouter { store, pairing, config, paired_sink } = move r
+    store.release()
+    pairing.release()
+    std.sync.Shared.release_mutex(move config)
+    std.sync.Shared.release_mutex_with(move paired_sink) { move opt =>
+        match move opt {
+            .Some(s) => std.sync.Sink.release(move s)
+            .None => ()
+        }
+    }
+}
+
+priv fn router_config(r: LoyaltyBaseRouter) -> ServerConfiguration {
+    std.sync.Shared.with_mutex(r.config) { mut c => c.clone() }
+}
+
+priv fn authenticate_edge(r: LoyaltyBaseRouter, req: HttpRequest) -> Option<TrustedEdgeIdentity> needs { std.sys.Fs } {
+    let cfg = router_config(r)
+    if cfg.edge_secret.is_empty() { return .None }
+    let .Some(supplied) = req.header(HEADER_EDGE_SECRET) else { return .None }
+    if !constant_time_eq(supplied, cfg.edge_secret) { return .None }
+
+    if req.header(HEADER_TS_IS_TAGGED) is .Some(tagged) {
+        let low = std.text.ascii_lower_str(tagged.trim())
+        if low == "true" || low == "1" { return .None }
+    }
+
+    let .Some(raw_login) = req.header(HEADER_TS_USER_LOGIN) else { return .None }
+    let login = raw_login.trim()
+    if login.is_empty() { return .None }
+
+    let owner_res: Result<Option<str>, loyaltybase_core.CardStoreError> = try {
+        Result.Ok(r.store.with { mut st => st.owner_tailscale_login()? }?)
+    } catch {
+        ce => Result.Err(move ce)
+    }
+    let owner_opt: Option<str> = match move owner_res {
+        .Ok(o) => move o
+        .Err(_) => .None
+    }
+    let .Some(owner) = move owner_opt else { return .None }
+    if owner.trim().is_empty() { return .None }
+    if std.text.ascii_lower_str(owner.trim()) != std.text.ascii_lower_str(login) {
+        return .None
+    }
+
+    let node_id = match req.header(HEADER_TS_NODE_ID) {
+        .Some(n) => n.trim()
+        .None => ""
+    }
+    .Some(TrustedEdgeIdentity { user_login: move login, node_id: move node_id })
+}
+
+priv fn extract_bearer_token(req: HttpRequest) -> Option<str> {
+    let .Some(auth) = req.header("authorization") else { return .None }
+    let trimmed = auth.trim()
+    if trimmed.len() <= 7 { return .None }
+    let pfx: view str = trimmed[0..7]
+    if std.text.ascii_lower_str(pfx.to_owned()) != "bearer " { return .None }
+    let rest: view str = trimmed[7..trimmed.len()]
+    let tok = rest.to_owned().trim()
+    if tok.is_empty() { return .None }
+    .Some(move tok)
+}
+
+priv fn handle_pair_claim(r: LoyaltyBaseRouter, req: HttpRequest, id: TrustedEdgeIdentity) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let claim_req = try {
+        loyaltybase_core.decode_pair_claim_request(req.body)?
+    } catch {
+        std.json.Bad { .. } => return HttpResponse.error(400, "invalid_json", "Invalid pairing claim payload.")
+    }
+    let d_name = claim_req.device_name.trim()
+    let d_plat = claim_req.platform.trim()
+    if d_name.is_empty() || d_plat.is_empty() {
+        return HttpResponse.error(400, "invalid_device", "Device name and platform are required.")
+    }
+
+    match r.pairing.claim(claim_req.code) {
+        .Ok(_) => ()
+        .Err(.Expired) => return HttpResponse.error(401, "pairing_expired", "Pairing code has expired.")
+        .Err(.NoActiveSession) | .Err(.InvalidCode) => return HttpResponse.error(401, "invalid_pairing_code", "Invalid pairing code.")
+        .Err(.RateLimited) => return HttpResponse.error(429, "pairing_rate_limited", "Too many failed pairing attempts.")
+    }
+
+    let raw_token = try {
+        generate_random_token(32)?
+    } catch {
+        RandomTokenError.GenerationFailed => return HttpResponse.error(500, "token_generation_failed", "Could not mint device token.")
+    }
+
+    let cfg = router_config(r)
+    let reg_res: Result<(loyaltybase_core.PairedDeviceSummaryDto, loyaltybase_core.ServerInfoDto), loyaltybase_core.CardStoreError> = try {
+        let pair = r.store.with { mut st =>
+            let dev = st.register_paired_device(d_name, d_plat, id.user_login, id.node_id, raw_token)?
+            let info = st.server_info(cfg.server_version, cfg.capabilities.clone())?
+            (move dev, move info)
+        }?
+        Result.Ok(move pair)
+    } catch {
+        ce => Result.Err(move ce)
+    }
+    let (device, info) = match move reg_res {
+        .Ok(p) => p
+        .Err(_) => return HttpResponse.error(500, "internal_error", "Could not register paired device.")
+    }
+
+    let dto = loyaltybase_core.PairClaimResponseDto {
+        device_id: device.id.clone()
+        device_token: move raw_token
+        server_id: info.server_id
+        server_version: info.server_version
+        protocol_version: info.protocol_version
+        latest_revision: info.latest_revision
+        capabilities: info.capabilities
+    }
+    std.sync.Shared.with_mutex(r.paired_sink) { mut opt =>
+        if opt is .Some(s) {
+            let _ = s.try_send(device.clone())
+        }
+    }
+    HttpResponse.json(200, loyaltybase_core.encode_pair_claim_response_json(dto), [("Cache-Control", "no-store")])
+}
+
+pub fn LoyaltyBaseRouter.route(r: LoyaltyBaseRouter, req: HttpRequest) -> RouteOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(identity) = authenticate_edge(r, req) else {
+        return .Response { response: HttpResponse.error(403, "forbidden", "Forbidden.") }
+    }
+
+    if req.path == "/api/v1/pair/claim" {
+        if req.method != "POST" {
+            return .Response { response: HttpResponse.error(405, "method_not_allowed", "Method not allowed.") }
+        }
+        return .Response { response: handle_pair_claim(r, req, identity) }
+    }
+
+    let .Some(bearer) = extract_bearer_token(req) else {
+        return .Response { response: HttpResponse.error(401, "unauthorized", "Missing bearer token.") }
+    }
+
+    let node_opt: Option<str> = if identity.node_id.is_empty() { .None } else { .Some(identity.node_id.clone()) }
+    let auth_res: Result<Option<loyaltybase_core.PairedDeviceSummaryDto>, loyaltybase_core.CardStoreError> = try {
+        let d = r.store.with { mut st => st.authenticate_device(bearer, identity.user_login, node_opt)? }?
+        Result.Ok(move d)
+    } catch {
+        ce => Result.Err(move ce)
+    }
+    let authed_device = match move auth_res {
+        .Ok(.Some(d)) => d
+        .Ok(.None) => return .Response { response: HttpResponse.error(401, "unauthorized", "Invalid or revoked device token.") }
+        .Err(_) => return .Response { response: HttpResponse.error(500, "internal_error", "Failed to authenticate device.") }
+    }
+
+    if req.path == "/api/v1/info" {
+        if req.method != "GET" {
+            return .Response { response: HttpResponse.error(405, "method_not_allowed", "Method not allowed.") }
+        }
+        let cfg = router_config(r)
+        let info_res: Result<loyaltybase_core.ServerInfoDto, loyaltybase_core.CardStoreError> = try {
+            Result.Ok(r.store.with { mut st => st.server_info(cfg.server_version, cfg.capabilities.clone())? }?)
+        } catch { ce => Result.Err(move ce) }
+        return match move info_res {
+            .Ok(info) => .Response { response: HttpResponse.json(200, loyaltybase_core.encode_server_info_json(info), [("Cache-Control", "no-store")]) }
+            .Err(_) => .Response { response: HttpResponse.error(500, "internal_error", "Could not load server info.") }
+        }
+    }
+
+    if req.path == "/api/v1/changes" {
+        if req.method != "GET" {
+            return .Response { response: HttpResponse.error(405, "method_not_allowed", "Method not allowed.") }
+        }
+        let since: i64 = if req.query_value("since") is .Some(raw_s) {
+            let parsed = try { std.num.parse_i64(raw_s.trim())? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Response { response: HttpResponse.error(400, "invalid_since", "Query parameter 'since' must be a non-negative integer.") }
+            }
+            if parsed < 0 {
+                return .Response { response: HttpResponse.error(400, "invalid_since", "Query parameter 'since' must be a non-negative integer.") }
+            }
+            parsed
+        } else {
+            0i64
+        }
+        let ch_res: Result<loyaltybase_core.ChangesResponseDto, loyaltybase_core.CardStoreError> = try {
+            Result.Ok(r.store.with { mut st => st.changes_since(since)? }?)
+        } catch { ce => Result.Err(move ce) }
+        return match move ch_res {
+            .Ok(ch) => .Response { response: HttpResponse.json(200, loyaltybase_core.encode_changes_json(ch), [("Cache-Control", "no-store")]) }
+            .Err(_) => .Response { response: HttpResponse.error(500, "internal_error", "Could not load sync changes.") }
+        }
+    }
+
+    if req.path == "/api/v1/cards" {
+        if req.method != "GET" {
+            return .Response { response: HttpResponse.error(405, "method_not_allowed", "Method not allowed.") }
+        }
+        let cards_res: Result<loyaltybase_core.CardsListResponseDto, loyaltybase_core.CardStoreError> = try {
+            Result.Ok(r.store.with { mut st => st.cards_for_sync()? }?)
+        } catch { ce => Result.Err(move ce) }
+        let list = match move cards_res {
+            .Ok(l) => l
+            .Err(_) => return .Response { response: HttpResponse.error(500, "internal_error", "Could not load cards.") }
+        }
+        let etag = "\"rev-${list.latest_revision}\""
+        if matches_if_none_match(req.header("if-none-match"), etag) {
+            return .Response { response: HttpResponse.not_modified(etag, "no-cache") }
+        }
+        return .Response {
+            response: HttpResponse.json(200, loyaltybase_core.encode_cards_list_json(list), [
+                ("ETag", etag),
+                ("Cache-Control", "no-cache"),
+            ])
+        }
+    }
+
+    if req.path == "/api/v1/events" {
+        if req.method != "GET" {
+            return .Response { response: HttpResponse.error(405, "method_not_allowed", "Method not allowed.") }
+        }
+        let rev_res: Result<i64, loyaltybase_core.CardStoreError> = try {
+            Result.Ok(r.store.with { mut st => st.latest_revision()? }?)
+        } catch { ce => Result.Err(move ce) }
+        return match rev_res {
+            .Ok(latest) => .Sse { initial_revision: latest, device_id: authed_device.id }
+            .Err(_) => .Response { response: HttpResponse.error(500, "internal_error", "Failed to read revision.") }
+        }
+    }
+
+    if req.path.starts_with("/api/v1/images/") {
+        if req.method != "GET" {
+            return .Response { response: HttpResponse.error(405, "method_not_allowed", "Method not allowed.") }
+        }
+        let rem_v: view str = req.path[15..req.path.len()]
+        let sha = rem_v.to_owned()
+        if sha.is_empty() || sha.contains("/") {
+            return .Response { response: HttpResponse.error(404, "not_found", "Image not found.") }
+        }
+        let img_res: Result<Option<(Vec<u8>, str)>, loyaltybase_core.CardStoreError> = try {
+            Result.Ok(r.store.with { mut st => st.image_data_for_sha256(sha)? }?)
+        } catch { ce => Result.Err(move ce) }
+        let (img_bytes, img_ext) = match move img_res {
+            .Ok(.Some(p)) => p
+            .Ok(.None) => return .Response { response: HttpResponse.error(404, "not_found", "Image not found.") }
+            .Err(_) => return .Response { response: HttpResponse.error(500, "internal_error", "Could not read image.") }
+        }
+        let norm = std.text.ascii_lower_str(sha.trim())
+        let etag = "\"$norm\""
+        let cc = "public, max-age=31536000, immutable"
+        if matches_if_none_match(req.header("if-none-match"), etag) {
+            return .Response { response: HttpResponse.not_modified(etag, cc) }
+        }
+        return .Response {
+            response: HttpResponse.binary(200, content_type_for_image_ext(img_ext), move img_bytes, [
+                ("ETag", etag),
+                ("Cache-Control", cc),
+            ])
+        }
+    }
+
+    .Response { response: HttpResponse.error(404, "not_found", "Not found.") }
+}
+
+pub fn is_flag_set(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(flag) { a => a.load(.Acquire) }
+}
+
+// --- Connection handling & structured-concurrency HTTP/1.1 + SSE server ---
+
+priv fn handle_client_fd(
+    move fd: std.os.Fd,
+    router: LoyaltyBaseRouter,
+    broadcaster: SyncEventBroadcaster,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    keepalive_ns: u64
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    defer std.os.close_quiet(move fd)
+
+    let req_buf = std.bytes.Bytes.new()
+    let scratch: Vec<u8> = Vec.with_capacity(8192)
+    for _ in 0..8192 { scratch.push(0) }
+    let max_buf = HTTP_MAX_HEADER_BYTES + HTTP_MAX_BODY_BYTES + 4096
+
+    let parsed_opt: Option<HttpRequest> = .None
+    while true {
+        match parse_http_request(req_buf.view_of(), HTTP_MAX_BODY_BYTES) {
+            .Complete { request } => {
+                parsed_opt = .Some(move request)
+                break
+            }
+            .Invalid { status, code, message } => {
+                let wire = serialize_http_response(HttpResponse.error(status, code, message))
+                let _: Result<(), std.os.Errno> = try { Result.Ok(std.os.write_all(fd, wire)?) } catch { e => Result.Err(e) }
+                return
+            }
+            .Incomplete => {
+                if req_buf.len() > max_buf {
+                    let wire = serialize_http_response(HttpResponse.error(413, "payload_too_large", "Request too large."))
+                    let _: Result<(), std.os.Errno> = try { Result.Ok(std.os.write_all(fd, wire)?) } catch { e => Result.Err(e) }
+                    return
+                }
+                let n = try { std.os.read(fd, mut scratch)? } catch { std.os.Errno { .. } => 0u64 }
+                if n == 0 { return }
+                req_buf.push_bytes(scratch.view_of()[0..n])
+            }
+        }
+    }
+
+    let .Some(req) = move parsed_opt else { return }
+    match router.route(req) {
+        .Response { response } => {
+            let wire = serialize_http_response(response)
+            let _: Result<(), std.os.Errno> = try { Result.Ok(std.os.write_all(fd, wire)?) } catch { e => Result.Err(e) }
+        }
+        .Sse { initial_revision, device_id } => {
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n"
+            let ok_head = try { std.os.write_all(fd, std.bytes.of_str(head))?; true } catch { std.os.Errno { .. } => false }
+            if !ok_head { return }
+
+            let init_ev = "event: revision\ndata: ${loyaltybase_core.encode_revision_event_json(initial_revision)}\n\n"
+            let ok_init = try { std.os.write_all(fd, std.bytes.of_str(init_ev))?; true } catch { std.os.Errno { .. } => false }
+            if !ok_init { return }
+
+            let (sub_id, ch) = broadcaster.subscribe(.Some(move device_id))
+            defer {
+                broadcaster.unsubscribe(sub_id)
+                std.sync.Channel.release(move ch)
+            }
+
+            let safe_ka = if keepalive_ns < 50_000_000 { 50_000_000u64 } else { keepalive_ns }
+            while !is_flag_set(stop) {
+                match ch.recv_timeout(safe_ka) {
+                    .Ok(.Revision { revision }) => {
+                        let ev = "event: revision\ndata: ${loyaltybase_core.encode_revision_event_json(revision)}\n\n"
+                        let sent = try { std.os.write_all(fd, std.bytes.of_str(ev))?; true } catch { std.os.Errno { .. } => false }
+                        if !sent { break }
+                    }
+                    .Ok(.Revoked) => break
+                    .Err(.Timeout) => {
+                        let sent = try { std.os.write_all(fd, std.bytes.of_str(": keepalive\n\n"))?; true } catch { std.os.Errno { .. } => false }
+                        if !sent { break }
+                    }
+                    .Err(.Closed) => break
+                }
+            }
+        }
+    }
+}
+
+pub linear struct ServerStopHandle {
+    pub endpoint: ServerBoundEndpoint
+    priv stop: std.sync.Shared<std.sync.Atomic<bool>>
+    priv broadcaster: SyncEventBroadcaster
+}
+
+pub fn ServerStopHandle.share(h: ServerStopHandle) -> ServerStopHandle {
+    ServerStopHandle {
+        endpoint: h.endpoint.clone()
+        stop: h.stop.share()
+        broadcaster: h.broadcaster.share()
+    }
+}
+
+pub fn ServerStopHandle.signal_stop(h: ServerStopHandle) needs { std.os.Libc } {
+    std.sync.Shared.with(h.stop) { a => a.store(true, .Release) }
+    h.broadcaster.finish_all()
+    match h.endpoint {
+        .Loopback { port } => {
+            let wake_res: Result<std.os.Fd, std.os.Errno> = try { Result.Ok(std.os.tcp_connect(0x7F000001u32, port, .None)?) } catch { e => Result.Err(e) }
+            match move wake_res {
+                .Ok(wfd) => std.os.close_quiet(move wfd)
+                .Err(_) => ()
+            }
+        }
+        .UnixSocket { path } => {
+            let wake_res: Result<std.os.Fd, std.os.Errno> = try { Result.Ok(std.os.unix_connect(path)?) } catch { e => Result.Err(e) }
+            match move wake_res {
+                .Ok(wfd) => std.os.close_quiet(move wfd)
+                .Err(_) => ()
+            }
+        }
+    }
+}
+
+pub fn ServerStopHandle.release(move h: ServerStopHandle) {
+    let ServerStopHandle { endpoint: _, stop, broadcaster } = move h
+    broadcaster.release()
+    std.sync.Shared.release_atomic(move stop)
+}
+
+pub linear struct BoundHttpServer {
+    pub endpoint: ServerBoundEndpoint
+    priv listen_fd: std.os.Fd
+    priv stop: std.sync.Shared<std.sync.Atomic<bool>>
+    priv router: LoyaltyBaseRouter
+    priv broadcaster: SyncEventBroadcaster
+    priv keepalive_ns: u64
+}
+
+pub fn BoundHttpServer.bind(
+    bind: ServerBindAddress,
+    store: SharedCardStore,
+    pairing: PairingManager,
+    broadcaster: SyncEventBroadcaster,
+    config: ServerConfiguration
+) -> BoundHttpServer needs { std.os.Libc, std.sys.Fs, PosixServerFfi } fails { HttpServerError } {
+    BoundHttpServer.bind_with_sink(bind, store, pairing, broadcaster, config, Option.None)?
+}
+
+pub fn BoundHttpServer.bind_with_sink(
+    bind: ServerBindAddress,
+    store: SharedCardStore,
+    pairing: PairingManager,
+    broadcaster: SyncEventBroadcaster,
+    config: ServerConfiguration,
+    move paired_sink: Option<std.sync.Sink<loyaltybase_core.PairedDeviceSummaryDto>>
+) -> BoundHttpServer needs { std.os.Libc, std.sys.Fs, PosixServerFfi } fails { HttpServerError } {
+    let sink_box = std.sync.Shared.new_mutex(move paired_sink)
+    defer std.sync.Shared.release_mutex_with(move sink_box) { move opt =>
+        match move opt {
+            .Some(s) => std.sync.Sink.release(move s)
+            .None => ()
+        }
+    }
+    let (listen_fd, endpoint) = match bind {
+        .Loopback { port } => {
+            let fd = try { std.os.tcp_listen(0x7F000001u32, port, 64)? } catch {
+                e => fail .SocketSetupFailed { code: e.code }
+            }
+            let actual_port = try { std.os.port_of(fd)? } catch {
+                e => {
+                    std.os.close_quiet(move fd)
+                    fail .SocketSetupFailed { code: e.code }
+                }
+            }
+            (move fd, ServerBoundEndpoint.Loopback { port: actual_port })
+        }
+        .UnixSocket { path } => {
+            let trimmed = path.trim()
+            if trimmed.is_empty() {
+                fail .InvalidSocketPath { message: "Socket path cannot be empty." }
+            }
+            if trimmed.len() >= std.os.UNIX_PATH_MAX {
+                fail .InvalidSocketPath { message: "Unix socket path exceeds platform limit." }
+            }
+            let parent: Option<str> = try { Option.Some(std.path.parent(trimmed)?) } catch { NotFound => Option.None }
+            if parent is .Some(pdir) {
+                let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.make_dir_all(pdir)?) } catch { e => Result.Err(move e) }
+                let _ = chmod_path(pdir, 0o700)
+            }
+            let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.remove(trimmed)?) } catch { e => Result.Err(move e) }
+            let fd = try { std.os.unix_listen(trimmed, 64)? } catch {
+                e => fail .SocketSetupFailed { code: e.code }
+            }
+            if !chmod_path(trimmed, 0o600) {
+                std.os.close_quiet(move fd)
+                let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.remove(trimmed)?) } catch { e => Result.Err(move e) }
+                fail .SocketSetupFailed { code: 1 }
+            }
+            (move fd, ServerBoundEndpoint.UnixSocket { path: move trimmed })
+        }
+    }
+
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    let ka_ns = config.sse_keepalive_ns
+    BoundHttpServer {
+        endpoint: move endpoint
+        listen_fd: move listen_fd
+        stop: move stop
+        router: LoyaltyBaseRouter {
+            store: store.share()
+            pairing: pairing.share()
+            config: std.sync.Shared.new_mutex(config.clone())
+            paired_sink: sink_box.share()
+        }
+        broadcaster: broadcaster.share()
+        keepalive_ns: ka_ns
+    }
+}
+
+pub fn BoundHttpServer.handle(s: BoundHttpServer) -> ServerStopHandle {
+    ServerStopHandle {
+        endpoint: s.endpoint.clone()
+        stop: s.stop.share()
+        broadcaster: s.broadcaster.share()
+    }
+}
+
+priv linear struct WorkerTicket {
+    rx: std.sync.Receiver<i32>
+    router: LoyaltyBaseRouter
+    broadcaster: SyncEventBroadcaster
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    keepalive_ns: u64
+}
+
+priv fn run_worker_from_tickets(
+    move tickets: std.sync.Shared<std.sync.Mutex<Vec<WorkerTicket>>>
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let popped: Option<WorkerTicket> = std.sync.Shared.with_mutex(tickets) { mut list =>
+        try { Option.Some(list.pop_linear()?) } catch { NotFound => Option.None }
+    }
+    std.sync.Shared.release_mutex_with(move tickets) { move list =>
+        list.drain_with { move tk =>
+            let WorkerTicket { rx, router, broadcaster, stop, keepalive_ns: _ } = move tk
+            std.sync.Receiver.release(move rx)
+            router.release()
+            broadcaster.release()
+            std.sync.Shared.release_atomic(move stop)
+        }
+    }
+    match move popped {
+        .Some(tk) => {
+            let WorkerTicket { rx, router, broadcaster, stop, keepalive_ns } = move tk
+            while true {
+                let c_res: Result<i32, std.sync.ChannelClosed> = try { Result.Ok(rx.recv()?) } catch { e => Result.Err(e) }
+                let .Ok(raw_fd) = move c_res else { break }
+                let cfd = std.os.from_raw(raw_fd)
+                handle_client_fd(move cfd, router, broadcaster, stop, keepalive_ns)
+            }
+            std.sync.Receiver.release(move rx)
+            router.release()
+            broadcaster.release()
+            std.sync.Shared.release_atomic(move stop)
+        }
+        .None => ()
+    }
+}
+
+pub fn BoundHttpServer.run(move s: BoundHttpServer) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let BoundHttpServer { endpoint, listen_fd, stop, router, broadcaster, keepalive_ns } = move s
+    let conn_ch = std.sync.Channel.new<i32>(64)
+    let tickets_vec: Vec<WorkerTicket> = Vec.new_linear()
+    conn_ch.with_receiver { rx =>
+        for _ in 0u64..4u64 {
+            tickets_vec.push_linear(WorkerTicket {
+                rx: rx.share()
+                router: router.share()
+                broadcaster: broadcaster.share()
+                stop: stop.share()
+                keepalive_ns
+            })
+        }
+    }
+    let tickets = std.sync.Shared.new_mutex(move tickets_vec)
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0u64..4u64 {
+            let w = fork {
+                let t = tickets.share()
+                run_worker_from_tickets(move t)
+            }
+            workers.push_linear(move w)
+        }
+        while !is_flag_set(stop) {
+            let client_res: Result<std.os.Fd, std.os.Errno> = match endpoint {
+                .Loopback { .. } => try { Result.Ok(std.os.accept(listen_fd)?) } catch { e => Result.Err(e) }
+                .UnixSocket { .. } => try { Result.Ok(std.os.unix_accept(listen_fd)?) } catch { e => Result.Err(e) }
+            }
+            if is_flag_set(stop) {
+                match move client_res {
+                    .Ok(cfd) => std.os.close_quiet(move cfd)
+                    .Err(_) => ()
+                }
+                break
+            }
+            let .Ok(cfd) = move client_res else {
+                if is_flag_set(stop) { break }
+                continue
+            }
+            let raw = std.os.into_raw(move cfd)
+            match conn_ch.try_send(raw) {
+                .Ok(_) => ()
+                .Err(.Full { item }) => std.os.close_quiet(std.os.from_raw(item))
+                .Err(.Closed { item }) => {
+                    std.os.close_quiet(std.os.from_raw(item))
+                    break
+                }
+            }
+        }
+        std.sync.Channel.close(conn_ch)
+        for w in move workers {
+            std.tasks.Task.join_ok(move w)
+        }
+    }
+    std.sync.Shared.release_mutex_with(move tickets) { move list =>
+        list.drain_with { move tk =>
+            let WorkerTicket { rx, router, broadcaster, stop, keepalive_ns: _ } = move tk
+            std.sync.Receiver.release(move rx)
+            router.release()
+            broadcaster.release()
+            std.sync.Shared.release_atomic(move stop)
+        }
+    }
+    std.os.close_quiet(move listen_fd)
+    if endpoint is .UnixSocket { path } {
+        let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.remove(path)?) } catch { e => Result.Err(move e) }
+    }
+    std.sync.Channel.close_drain(move conn_ch) { move raw => std.os.close_quiet(std.os.from_raw(raw)) }
+    router.release()
+    broadcaster.release()
+    std.sync.Shared.release_atomic(move stop)
+}
+
+pub fn run_server_slot(
+    move slot_ref: std.sync.Shared<std.sync.Mutex<Option<BoundHttpServer>>>
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let opt = std.sync.Shared.with_mutex(slot_ref) { mut slot => std.mem.replace(mut slot, .None) }
+    std.sync.Shared.release_mutex_with(move slot_ref) { move slot =>
+        match move slot {
+            .Some(bound) => {
+                let BoundHttpServer { endpoint: _, listen_fd, stop, router, broadcaster, keepalive_ns: _ } = move bound
+                std.os.close_quiet(move listen_fd)
+                router.release()
+                broadcaster.release()
+                std.sync.Shared.release_atomic(move stop)
+            }
+            .None => ()
+        }
+    }
+    match move opt {
+        .Some(bound) => bound.run()
+        .None => ()
+    }
+}
+
+pub linear struct BoundServerPair {
+    pub handle: ServerStopHandle
+    pub slot: std.sync.Shared<std.sync.Mutex<Option<BoundHttpServer>>>
+}
+
+pub struct SharedHttpServer {}
+
+pub fn SharedHttpServer.bind(
+    bind: ServerBindAddress,
+    store: SharedCardStore,
+    pairing: PairingManager,
+    broadcaster: SyncEventBroadcaster,
+    config: ServerConfiguration
+) -> BoundServerPair needs { std.os.Libc, std.sys.Fs, PosixServerFfi } fails { HttpServerError } {
+    let srv = BoundHttpServer.bind(bind, store, pairing, broadcaster, config)?
+    let handle = srv.handle()
+    let runner = std.sync.Shared.new_mutex(Option.Some(move srv))
+    BoundServerPair { handle: move handle, slot: move runner }
+}
+
+pub fn SharedHttpServer.bind_with_sink(
+    bind: ServerBindAddress,
+    store: SharedCardStore,
+    pairing: PairingManager,
+    broadcaster: SyncEventBroadcaster,
+    config: ServerConfiguration,
+    move paired_sink: Option<std.sync.Sink<loyaltybase_core.PairedDeviceSummaryDto>>
+) -> BoundServerPair needs { std.os.Libc, std.sys.Fs, PosixServerFfi } fails { HttpServerError } {
+    let srv = BoundHttpServer.bind_with_sink(bind, store, pairing, broadcaster, config, move paired_sink)?
+    let handle = srv.handle()
+    let runner = std.sync.Shared.new_mutex(Option.Some(move srv))
+    BoundServerPair { handle: move handle, slot: move runner }
+}
+
+pub fn release_server_slot(
+    move slot_ref: std.sync.Shared<std.sync.Mutex<Option<BoundHttpServer>>>
+) needs { std.os.Libc, std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move slot_ref) { move slot =>
+        match move slot {
+            .Some(bound) => {
+                let BoundHttpServer { endpoint: _, listen_fd, stop, router, broadcaster, keepalive_ns: _ } = move bound
+                std.os.close_quiet(move listen_fd)
+                router.release()
+                broadcaster.release()
+                std.sync.Shared.release_atomic(move stop)
+            }
+            .None => ()
+        }
+    }
+}

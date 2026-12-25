@@ -1,0 +1,161 @@
+namespace loyaltybase_app;
+
+@derive(Eq)
+pub struct AppPreferences {
+    pub selected_print_template_id: str = "compact"
+    pub camera_scanner_device_id: str = ""
+    pub gemini_vision_model_id: str = "gemini-4-hydrogen"
+    pub gemini_image_model_id: str = "gemini-nano-banana-3"
+    pub gemini_use_decision_ranking: bool = true
+    pub remote_access_enabled: bool = false
+    pub remote_access_hostname: str = "loyaltybase"
+    pub remote_access_control_url: str = ""
+    pub show_menu_bar_extra: bool = false
+    pub has_explicit_menu_bar_pref: bool = false
+}
+
+pub fn AppPreferences.default() -> AppPreferences {
+    AppPreferences {
+        selected_print_template_id: loyaltybase_core.PrintTemplate.default().id
+        camera_scanner_device_id: ""
+        gemini_vision_model_id: loyaltybase_core.GEMINI_DEFAULT_VISION_MODEL_ID
+        gemini_image_model_id: loyaltybase_core.GEMINI_DEFAULT_IMAGE_MODEL_ID
+        gemini_use_decision_ranking: true
+        remote_access_enabled: false
+        remote_access_hostname: "loyaltybase"
+        remote_access_control_url: ""
+        show_menu_bar_extra: false
+        has_explicit_menu_bar_pref: false
+    }
+}
+
+pub fn app_support_directory() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LOYALTYBASE_DATA_DIR") is .Some(custom) {
+        let t = custom.trim()
+        if !t.is_empty() { return t }
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "LoyaltyBase")
+}
+
+pub fn preferences_path(base_dir: str) -> str {
+    std.path.join(base_dir, "preferences.json")
+}
+
+priv fn push_jstr(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+pub fn encode_preferences_json(p: AppPreferences) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\n")
+    out.push_str("  \"selectedPrintTemplateID\": "); push_jstr(mut out, p.selected_print_template_id); out.push_str(",\n")
+    out.push_str("  \"cameraScannerDeviceID\": "); push_jstr(mut out, p.camera_scanner_device_id); out.push_str(",\n")
+    out.push_str("  \"geminiVisionModelID\": "); push_jstr(mut out, p.gemini_vision_model_id); out.push_str(",\n")
+    out.push_str("  \"geminiImageModelID\": "); push_jstr(mut out, p.gemini_image_model_id); out.push_str(",\n")
+    out.push_str("  \"geminiUseDecisionRanking\": "); out.push_str(if p.gemini_use_decision_ranking { "true" } else { "false" }); out.push_str(",\n")
+    out.push_str("  \"remoteAccessEnabled\": "); out.push_str(if p.remote_access_enabled { "true" } else { "false" }); out.push_str(",\n")
+    out.push_str("  \"remoteAccessHostname\": "); push_jstr(mut out, p.remote_access_hostname); out.push_str(",\n")
+    out.push_str("  \"remoteAccessControlURL\": "); push_jstr(mut out, p.remote_access_control_url); out.push_str(",\n")
+    out.push_str("  \"showMenuBarExtra\": "); out.push_str(if p.show_menu_bar_extra { "true" } else { "false" }); out.push_str(",\n")
+    out.push_str("  \"hasExplicitMenuBarPref\": "); out.push_str(if p.has_explicit_menu_bar_pref { "true" } else { "false" }); out.push_str("\n")
+    out.push_str("}\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn decode_preferences_json(raw: str) -> AppPreferences {
+    let p = AppPreferences.default()
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let tpl_opt: Option<str> = try { cur.opt_str("selectedPrintTemplateID")? } catch { std.json.Bad { .. } => .None }
+    if tpl_opt is .Some(v) {
+        p.selected_print_template_id = loyaltybase_core.PrintTemplate.resolve(Option.Some(v), loyaltybase_core.PrintTemplate.built_in()).id
+    }
+    let cam_opt: Option<str> = try { cur.opt_str("cameraScannerDeviceID")? } catch { std.json.Bad { .. } => .None }
+    if cam_opt is .Some(v) {
+        p.camera_scanner_device_id = v.trim()
+    }
+    let vis_opt: Option<str> = try { cur.opt_str("geminiVisionModelID")? } catch { std.json.Bad { .. } => .None }
+    if vis_opt is .Some(v) {
+        p.gemini_vision_model_id = loyaltybase_core.gemini_resolve_vision_model(v).id
+    }
+    let img_opt: Option<str> = try { cur.opt_str("geminiImageModelID")? } catch { std.json.Bad { .. } => .None }
+    if img_opt is .Some(v) {
+        p.gemini_image_model_id = loyaltybase_core.gemini_resolve_image_model(v).id
+    }
+    let dec_opt: Option<bool> = try { cur.opt_bool("geminiUseDecisionRanking")? } catch { std.json.Bad { .. } => .None }
+    if dec_opt is .Some(v) {
+        p.gemini_use_decision_ranking = v
+    }
+    let rem_opt: Option<bool> = try { cur.opt_bool("remoteAccessEnabled")? } catch { std.json.Bad { .. } => .None }
+    if rem_opt is .Some(v) {
+        p.remote_access_enabled = v
+    }
+    let host_opt: Option<str> = try { cur.opt_str("remoteAccessHostname")? } catch { std.json.Bad { .. } => .None }
+    if host_opt is .Some(v) {
+        let t = v.trim()
+        p.remote_access_hostname = if t.is_empty() { "loyaltybase" } else { t }
+    }
+    let ctrl_opt: Option<str> = try { cur.opt_str("remoteAccessControlURL")? } catch { std.json.Bad { .. } => .None }
+    if ctrl_opt is .Some(v) {
+        p.remote_access_control_url = v.trim()
+    }
+    let mb_opt: Option<bool> = try { cur.opt_bool("showMenuBarExtra")? } catch { std.json.Bad { .. } => .None }
+    if mb_opt is .Some(v) {
+        p.show_menu_bar_extra = v
+    }
+    let emb_opt: Option<bool> = try { cur.opt_bool("hasExplicitMenuBarPref")? } catch { std.json.Bad { .. } => .None }
+    if emb_opt is .Some(v) {
+        p.has_explicit_menu_bar_pref = v
+    }
+    p
+}
+
+pub fn load_preferences(base_dir: str) -> AppPreferences needs { std.sys.Fs, loyaltybase_platform_macos.LbPlatformFfi } {
+    let path = preferences_path(base_dir)
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        let txt = txt_opt ?? ""
+        if !txt.trim().is_empty() {
+            return decode_preferences_json(txt)
+        }
+    }
+
+    // One-time migration from legacy Swift NSUserDefaults
+    let p = AppPreferences.default()
+    let ud = loyaltybase_platform_macos.read_legacy_user_defaults()
+    if ud.selected_print_template_id is .Some(tpl) {
+        p.selected_print_template_id = loyaltybase_core.PrintTemplate.resolve(Option.Some(tpl), loyaltybase_core.PrintTemplate.built_in()).id
+    }
+    if ud.camera_scanner_device_id is .Some(cam) {
+        p.camera_scanner_device_id = cam.trim()
+    }
+    if ud.gemini_model is .Some(gm) {
+        p.gemini_vision_model_id = loyaltybase_core.gemini_resolve_vision_model(gm).id
+    }
+    if ud.remote_access_enabled is .Some(en) {
+        p.remote_access_enabled = en
+    }
+    if ud.remote_access_hostname is .Some(h) {
+        let t = h.trim()
+        if !t.is_empty() { p.remote_access_hostname = t }
+    }
+    if ud.remote_access_control_url is .Some(c) {
+        p.remote_access_control_url = c.trim()
+    }
+    if ud.show_menu_bar_extra is .Some(sb) {
+        p.show_menu_bar_extra = sb
+        p.has_explicit_menu_bar_pref = true
+    }
+    save_preferences(base_dir, p)
+    p
+}
+
+pub fn save_preferences(base_dir: str, p: AppPreferences) needs { std.sys.Fs } {
+    let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.make_dir_all(base_dir)?) } catch { e => Result.Err(move e) }
+    let json = encode_preferences_json(p)
+    let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.write_atomic(preferences_path(base_dir), std.bytes.of_str(json))?) } catch { e => Result.Err(move e) }
+}

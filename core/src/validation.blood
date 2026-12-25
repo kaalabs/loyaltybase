@@ -1,0 +1,167 @@
+namespace loyaltybase_core
+
+@derive(Copy, Eq, Hash)
+pub enum CardTemplate {
+    Barcode
+    QrCode
+}
+
+pub fn CardTemplate.raw_value(t: CardTemplate) -> str {
+    match t {
+        .Barcode => "barcode"
+        .QrCode => "qrCode"
+    }
+}
+
+pub fn CardTemplate.from_raw(raw: str) -> Option<CardTemplate> {
+    if raw == "barcode" {
+        .Some(.Barcode)
+    } else if raw == "qrCode" {
+        .Some(.QrCode)
+    } else {
+        .None
+    }
+}
+
+pub fn CardTemplate.display_name(t: CardTemplate) -> str {
+    match t {
+        .Barcode => "Barcode"
+        .QrCode => "QR Code"
+    }
+}
+
+pub const MAX_QR_CODE_PAYLOAD_LENGTH: u64 = 512
+
+@derive(Eq)
+pub struct CardDraft {
+    pub program_name: str
+    pub member_name: str
+    pub card_number: str
+    pub expiry_month: Option<i64>
+    pub expiry_year: Option<i64>
+    pub note: str
+    pub template: CardTemplate = .Barcode
+}
+
+@derive(Eq)
+pub struct CardValidation {
+    pub message: Option<str>
+}
+
+pub fn CardValidation.is_valid(v: CardValidation) -> bool {
+    v.message is .None
+}
+
+pub fn expiry_display(month: i64, year: i64) -> str {
+    let m = if month < 0 { 0 } else { month }
+    let y = if year < 0 { 0 } else { year }
+    let m_pad = if m < 10 { "0$m" } else { "$m" }
+    let y_pad = if y < 10 {
+        "000$y"
+    } else if y < 100 {
+        "00$y"
+    } else if y < 1000 {
+        "0$y"
+    } else {
+        "$y"
+    }
+    "$m_pad/$y_pad"
+}
+
+@derive(Copy, Eq)
+pub enum ParsedExpiry {
+    Absent
+    Date { pub month: i64, pub year: i64 }
+    Invalid { pub month: Option<i64>, pub year: Option<i64> }
+}
+
+priv fn parse_optional_int(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+pub fn parsed_expiry(month_text: str, year_text: str) -> ParsedExpiry {
+    let mt = month_text.trim()
+    let yt = year_text.trim()
+    if mt.is_empty() && yt.is_empty() {
+        return .Absent
+    }
+    let month = parse_optional_int(mt)
+    let year = parse_optional_int(yt)
+    if month is .Some(m) && year is .Some(y) && m >= 1 && m <= 12 && y >= 1 && y <= 9999 {
+        return .Date { month: m, year: y }
+    }
+    if month is .None && year is .None {
+        return .Invalid { month: .Some(0), year: .None }
+    }
+    .Invalid { month, year }
+}
+
+pub fn is_valid_card_number(number: str, template: CardTemplate = .Barcode) -> bool {
+    let n = char_count(number)
+    match template {
+        .Barcode => {
+            if n < 1 || n > 48 {
+                return false
+            }
+            for c in number.chars() {
+                if c < 32 || c > 126 {
+                    return false
+                }
+            }
+            true
+        }
+        .QrCode => {
+            if n < 1 || n > MAX_QR_CODE_PAYLOAD_LENGTH {
+                return false
+            }
+            for c in number.chars() {
+                let ok = (c >= 32 && c != 127) || c == 9 || c == 10 || c == 13
+                if !ok {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+priv fn is_valid_expiry(month: Option<i64>, year: Option<i64>) -> bool {
+    match (month, year) {
+        (.None, .None) => true
+        (.Some(m), .Some(y)) => m >= 1 && m <= 12 && y >= 1 && y <= 9999
+        _ => false
+    }
+}
+
+pub fn validate_draft(draft: CardDraft, has_image: bool) -> CardValidation {
+    let program = draft.program_name.trim()
+    let member = draft.member_name.trim()
+    let number = draft.card_number.trim()
+    let note = draft.note.trim()
+
+    let p_len = char_count(program)
+    if p_len == 0 || p_len > 80 {
+        return CardValidation { message: .Some(COPY_PROGRAM_NAME) }
+    }
+    let m_len = char_count(member)
+    if m_len == 0 || m_len > 80 {
+        return CardValidation { message: .Some(COPY_MEMBER_NAME) }
+    }
+    if !is_valid_card_number(number, draft.template) {
+        let msg = if draft.template is .QrCode { COPY_QR_CODE_PAYLOAD } else { COPY_CARD_NUMBER }
+        return CardValidation { message: .Some(msg) }
+    }
+    if !is_valid_expiry(draft.expiry_month, draft.expiry_year) {
+        return CardValidation { message: .Some(COPY_EXPIRY) }
+    }
+    if char_count(note) > 2000 {
+        return CardValidation { message: .Some(COPY_NOTE) }
+    }
+    if !has_image {
+        return CardValidation { message: .Some(COPY_CHOOSE_IMAGE) }
+    }
+    CardValidation { message: .None }
+}

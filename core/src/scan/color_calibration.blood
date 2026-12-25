@@ -1,0 +1,287 @@
+namespace loyaltybase_core
+
+@derive(Copy, Eq)
+pub enum CardCalibrationSource {
+    BarcodeReference
+    NeutralHighlight
+    Identity
+}
+
+@derive(Copy, Eq)
+pub struct CardCalibrationProfile {
+    pub gain_r: f64
+    pub gain_g: f64
+    pub gain_b: f64
+    pub black_floor: f64
+    pub source: CardCalibrationSource
+}
+
+pub fn CardCalibrationProfile.identity() -> CardCalibrationProfile {
+    CardCalibrationProfile { gain_r: 1.0, gain_g: 1.0, gain_b: 1.0, black_floor: 0.0, source: .Identity }
+}
+
+priv fn sort_f64_asc(mut xs: Vec<f64>) {
+    xs.sort_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+}
+
+pub fn estimate_card_calibration(rectified: RgbaImage, barcode_rects: [Rect2]) -> CardCalibrationProfile {
+    let w = rectified.width
+    let h = rectified.height
+    if w < 16 || h < 16 { return CardCalibrationProfile.identity() }
+
+    let img_bounds = Rect2 { x: 0.0, y: 0.0, width: w.to_f64(), height: h.to_f64() }
+    let pad_x = -w.to_f64() * 0.03
+    let pad_y = -h.to_f64() * 0.015
+
+    let has_primary = false
+    let primary = Rect2.zero()
+    let primary_area = 0.0
+    for br in barcode_rects {
+        if br.inset_by(pad_x, pad_y).intersection(img_bounds) is .Some(exp) {
+            if exp.width >= 12.0 && exp.height >= 8.0 {
+                let area = exp.width * exp.height
+                if !has_primary || area > primary_area {
+                    has_primary = true
+                    primary = exp
+                    primary_area = area
+                }
+            }
+        }
+    }
+
+    if has_primary {
+        let min_x = std.f64.max(0.0, primary.x).to_u64()
+        let max_x_raw = std.f64.max(0.0, primary.max_x()).to_u64()
+        let max_x = if max_x_raw > w { w } else { max_x_raw }
+        let min_y = std.f64.max(0.0, primary.y).to_u64()
+        let max_y_raw = std.f64.max(0.0, primary.max_y()).to_u64()
+        let max_y = if max_y_raw > h { h } else { max_y_raw }
+        if max_x > min_x && max_y > min_y {
+            let area_px = (max_x - min_x) * (max_y - min_y)
+            let step_raw = std.f64.sqrt(area_px.to_f64() / 4000.0).to_u64()
+            let step = if step_raw < 1 { 1u64 } else { step_raw }
+            let rs: Vec<f64> = []
+            let gs: Vec<f64> = []
+            let bs: Vec<f64> = []
+            let lumas: Vec<f64> = []
+            let y = min_y
+            while y < max_y {
+                let x = min_x
+                while x < max_x {
+                    let off = (y * w + x) * 4
+                    let r = rectified.pixels[off].to_f64() / 255.0
+                    let g = rectified.pixels[off + 1].to_f64() / 255.0
+                    let b = rectified.pixels[off + 2].to_f64() / 255.0
+                    rs.push(r)
+                    gs.push(g)
+                    bs.push(b)
+                    lumas.push(0.2126 * r + 0.7152 * g + 0.0722 * b)
+                    x += step
+                }
+                y += step
+            }
+            if lumas.len() >= 40 {
+                sort_f64_asc(mut rs)
+                sort_f64_asc(mut gs)
+                sort_f64_asc(mut bs)
+                sort_f64_asc(mut lumas)
+                let hi_raw = (rs.len().to_f64() * 0.92).to_u64()
+                let hi_idx = if hi_raw >= rs.len() { rs.len() - 1 } else { hi_raw }
+                let lo_idx = (lumas.len().to_f64() * 0.08).to_u64()
+                let wr = rs[hi_idx]
+                let wg = gs[hi_idx]
+                let wb = bs[hi_idx]
+                let w_luma = 0.2126 * wr + 0.7152 * wg + 0.0722 * wb
+                let b_luma = lumas[lo_idx]
+                let max_w = std.f64.max(wr, std.f64.max(wg, wb))
+                let min_w = std.f64.min(wr, std.f64.min(wg, wb))
+                let w_sat = if max_w > 1e-4 { (max_w - min_w) / max_w } else { 1.0 }
+                if (w_luma - b_luma) >= 0.35 && w_luma >= 0.50 && w_sat < 0.22 {
+                    let floor = std.f64.clamp(std.f64.min(b_luma, 0.14) * 0.72, 0.0, 0.11)
+                    let scale = 1.0 / std.f64.max(1.0 - floor, 0.5)
+                    let ar = std.f64.max(0.45, (wr - floor) * scale)
+                    let ag = std.f64.max(0.45, (wg - floor) * scale)
+                    let ab = std.f64.max(0.45, (wb - floor) * scale)
+                    return CardCalibrationProfile {
+                        gain_r: std.f64.clamp(0.96 / ar, 0.80, 1.30)
+                        gain_g: std.f64.clamp(0.96 / ag, 0.80, 1.30)
+                        gain_b: std.f64.clamp(0.96 / ab, 0.80, 1.30)
+                        black_floor: floor
+                        source: .BarcodeReference
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Conservative neutral-highlight fallback
+    let step_raw = std.f64.sqrt((w * h).to_f64() / 6000.0).to_u64()
+    let step = if step_raw < 1 { 1u64 } else { step_raw }
+    let total: u64 = 0
+    let nr: Vec<f64> = []
+    let ng: Vec<f64> = []
+    let nb: Vec<f64> = []
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            total += 1
+            let off = (y * w + x) * 4
+            let r = rectified.pixels[off].to_f64() / 255.0
+            let g = rectified.pixels[off + 1].to_f64() / 255.0
+            let b = rectified.pixels[off + 2].to_f64() / 255.0
+            let max_c = std.f64.max(r, std.f64.max(g, b))
+            let min_c = std.f64.min(r, std.f64.min(g, b))
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            let sat = if max_c > 1e-4 { (max_c - min_c) / max_c } else { 0.0 }
+            if luma > 0.62 && luma < 0.98 && sat < 0.15 {
+                nr.push(r)
+                ng.push(g)
+                nb.push(b)
+            }
+            x += step
+        }
+        y += step
+    }
+    if total > 0 && (nr.len().to_f64() / total.to_f64()) >= 0.03 && nr.len() >= 30 {
+        sort_f64_asc(mut nr)
+        sort_f64_asc(mut ng)
+        sort_f64_asc(mut nb)
+        let hi_raw = (nr.len().to_f64() * 0.94).to_u64()
+        let hi = if hi_raw >= nr.len() { nr.len() - 1 } else { hi_raw }
+        let wr = nr[hi]
+        let wg = ng[hi]
+        let wb = nb[hi]
+        let avg = (wr + wg + wb) / 3.0
+        if avg > 0.55 {
+            let target = std.f64.min(0.96, std.f64.max(avg, 0.90))
+            return CardCalibrationProfile {
+                gain_r: std.f64.clamp(target / std.f64.max(wr, 0.45), 0.88, 1.15)
+                gain_g: std.f64.clamp(target / std.f64.max(wg, 0.45), 0.88, 1.15)
+                gain_b: std.f64.clamp(target / std.f64.max(wb, 0.45), 0.88, 1.15)
+                black_floor: 0.0
+                source: .NeutralHighlight
+            }
+        }
+    }
+    CardCalibrationProfile.identity()
+}
+
+priv fn map_cal_channel(raw: u8, gain: f64, floor: f64, floor_scale: f64) -> u8 {
+    let norm = std.f64.max(0.0, (raw.to_f64() / 255.0 - floor) * floor_scale)
+    let scaled = norm * gain
+    let tone = if scaled > 0.92 {
+        0.92 + 0.08 * std.f64.tanh((scaled - 0.92) / 0.12)
+    } else {
+        scaled
+    }
+    std.f64.clamp(std.f64.round(tone * 255.0), 0.0, 255.0).to_u8()
+}
+
+pub fn apply_card_color_calibration(img: RgbaImage, profile: CardCalibrationProfile) -> RgbaImage {
+    if profile == CardCalibrationProfile.identity() {
+        return img.clone()
+    }
+    let floor = std.f64.clamp(profile.black_floor, 0.0, 0.14)
+    let fscale = 1.0 / std.f64.max(1.0 - floor, 0.5)
+    let pixels = img.pixels.clone()
+    let count = img.width * img.height
+    for i in 0..count {
+        let off = i * 4
+        pixels[off] = map_cal_channel(pixels[off], profile.gain_r, floor, fscale)
+        pixels[off + 1] = map_cal_channel(pixels[off + 1], profile.gain_g, floor, fscale)
+        pixels[off + 2] = map_cal_channel(pixels[off + 2], profile.gain_b, floor, fscale)
+    }
+    RgbaImage { width: img.width, height: img.height, pixels: move pixels }
+}
+
+pub fn suppress_localized_glare(img: RgbaImage, excluded_rects: [Rect2]) -> RgbaImage {
+    let w = img.width
+    let h = img.height
+    if w < 24 || h < 24 { return img.clone() }
+    let count = w * h
+    let is_glare = Vec.with_capacity<bool>(count)
+    let luma_buf = Vec.with_capacity<f64>(count)
+    let glare_count: u64 = 0
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x
+            let off = idx * 4
+            let r = img.pixels[off].to_f64() / 255.0
+            let g = img.pixels[off + 1].to_f64() / 255.0
+            let b = img.pixels[off + 2].to_f64() / 255.0
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            luma_buf.push(luma)
+            let pt = Point2 { x: x.to_f64(), y: y.to_f64() }
+            let skip = false
+            for er in excluded_rects {
+                if er.contains_point(pt) { skip = true; break }
+            }
+            if skip {
+                is_glare.push(false)
+                continue
+            }
+            let max_c = std.f64.max(r, std.f64.max(g, b))
+            let min_c = std.f64.min(r, std.f64.min(g, b))
+            let sat = if max_c > 1e-4 { (max_c - min_c) / max_c } else { 0.0 }
+            if luma > 0.93 && sat < 0.09 {
+                is_glare.push(true)
+                glare_count += 1
+            } else {
+                is_glare.push(false)
+            }
+        }
+    }
+    let frac = glare_count.to_f64() / count.to_f64()
+    if frac <= 0.001 || frac >= 0.45 {
+        return img.clone()
+    }
+
+    let rad_raw = w / 40
+    let rad = (if rad_raw < 8 { 8u64 } else if rad_raw > 20 { 20u64 } else { rad_raw }).to_i64()
+    let pixels = img.pixels.clone()
+    let dirs: [(i64, i64); 8] = [
+        (-rad, 0), (rad, 0), (0, -rad), (0, rad),
+        (-rad, -rad), (rad, -rad), (-rad, rad), (rad, rad),
+    ]
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x
+            if !is_glare[idx] { continue }
+            let sr = 0.0
+            let sg = 0.0
+            let sb = 0.0
+            let sl = 0.0
+            let rc: u64 = 0
+            for d in dirs {
+                let sx = x.to_i64() + d.0
+                let sy = y.to_i64() + d.1
+                if sx < 0 || sx >= wi || sy < 0 || sy >= hi { continue }
+                let sidx = sy.to_u64() * w + sx.to_u64()
+                if is_glare[sidx] { continue }
+                let soff = sidx * 4
+                sr += img.pixels[soff].to_f64()
+                sg += img.pixels[soff + 1].to_f64()
+                sb += img.pixels[soff + 2].to_f64()
+                sl += luma_buf[sidx]
+                rc += 1
+            }
+            if rc < 4 { continue }
+            let rcf = rc.to_f64()
+            let excess = luma_buf[idx] - (sl / rcf)
+            if excess <= 0.22 { continue }
+            let strength = std.f64.clamp((excess - 0.22) * 1.1, 0.0, 0.45)
+            let inv = 1.0 - strength
+            let off = idx * 4
+            pixels[off] = std.f64.clamp(std.f64.round(img.pixels[off].to_f64() * inv + (sr / rcf) * strength), 0.0, 255.0).to_u8()
+            pixels[off + 1] = std.f64.clamp(std.f64.round(img.pixels[off + 1].to_f64() * inv + (sg / rcf) * strength), 0.0, 255.0).to_u8()
+            pixels[off + 2] = std.f64.clamp(std.f64.round(img.pixels[off + 2].to_f64() * inv + (sb / rcf) * strength), 0.0, 255.0).to_u8()
+        }
+    }
+    RgbaImage { width: w, height: h, pixels: move pixels }
+}

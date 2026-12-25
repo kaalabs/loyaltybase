@@ -1,0 +1,534 @@
+namespace loyaltybase_core
+
+@derive(Eq)
+pub struct QrCodeMatrix {
+    pub size: u64
+    /// Row-major top-down dark module flags (`row = 0` top, `col = 0` left).
+    pub modules: Vec<bool>
+}
+
+pub fn QrCodeMatrix.is_dark(m: QrCodeMatrix, row: i64, col: i64) -> bool {
+    if row < 0 || col < 0 {
+        return false
+    }
+    let r = row.to_u64()
+    let c = col.to_u64()
+    if r >= m.size || c >= m.size {
+        return false
+    }
+    m.modules[r * m.size + c]
+}
+
+// Pure-Blood ISO/IEC 18004 QR Code encoder (Byte mode, EC level M, Versions 1..20 -> up to 666 bytes).
+// Supports all 512-byte LoyaltyBase QR payloads without CoreImage.
+
+@derive(Copy)
+priv struct QrVersionSpec {
+    version: u64
+    total_codewords: u64
+    ec_per_block: u64
+    g1_blocks: u64
+    g1_data: u64
+    g2_blocks: u64
+    g2_data: u64
+}
+
+priv const QR_SPECS_M: [QrVersionSpec; 20] = [
+    QrVersionSpec { version: 1, total_codewords: 26, ec_per_block: 10, g1_blocks: 1, g1_data: 16, g2_blocks: 0, g2_data: 0 },
+    QrVersionSpec { version: 2, total_codewords: 44, ec_per_block: 16, g1_blocks: 1, g1_data: 28, g2_blocks: 0, g2_data: 0 },
+    QrVersionSpec { version: 3, total_codewords: 70, ec_per_block: 26, g1_blocks: 1, g1_data: 44, g2_blocks: 0, g2_data: 0 },
+    QrVersionSpec { version: 4, total_codewords: 100, ec_per_block: 18, g1_blocks: 2, g1_data: 32, g2_blocks: 0, g2_data: 0 },
+    QrVersionSpec { version: 5, total_codewords: 134, ec_per_block: 24, g1_blocks: 2, g1_data: 43, g2_blocks: 0, g2_data: 0 },
+    QrVersionSpec { version: 6, total_codewords: 172, ec_per_block: 16, g1_blocks: 4, g1_data: 27, g2_blocks: 0, g2_data: 0 },
+    QrVersionSpec { version: 7, total_codewords: 196, ec_per_block: 18, g1_blocks: 4, g1_data: 31, g2_blocks: 0, g2_data: 0 },
+    QrVersionSpec { version: 8, total_codewords: 242, ec_per_block: 22, g1_blocks: 2, g1_data: 38, g2_blocks: 2, g2_data: 39 },
+    QrVersionSpec { version: 9, total_codewords: 292, ec_per_block: 22, g1_blocks: 3, g1_data: 36, g2_blocks: 2, g2_data: 37 },
+    QrVersionSpec { version: 10, total_codewords: 346, ec_per_block: 26, g1_blocks: 4, g1_data: 43, g2_blocks: 1, g2_data: 44 },
+    QrVersionSpec { version: 11, total_codewords: 404, ec_per_block: 30, g1_blocks: 1, g1_data: 50, g2_blocks: 4, g2_data: 51 },
+    QrVersionSpec { version: 12, total_codewords: 466, ec_per_block: 22, g1_blocks: 6, g1_data: 36, g2_blocks: 2, g2_data: 37 },
+    QrVersionSpec { version: 13, total_codewords: 532, ec_per_block: 22, g1_blocks: 8, g1_data: 37, g2_blocks: 1, g2_data: 38 },
+    QrVersionSpec { version: 14, total_codewords: 581, ec_per_block: 24, g1_blocks: 4, g1_data: 40, g2_blocks: 5, g2_data: 41 },
+    QrVersionSpec { version: 15, total_codewords: 655, ec_per_block: 24, g1_blocks: 5, g1_data: 41, g2_blocks: 5, g2_data: 42 },
+    QrVersionSpec { version: 16, total_codewords: 733, ec_per_block: 28, g1_blocks: 7, g1_data: 45, g2_blocks: 3, g2_data: 46 },
+    QrVersionSpec { version: 17, total_codewords: 815, ec_per_block: 28, g1_blocks: 10, g1_data: 46, g2_blocks: 1, g2_data: 47 },
+    QrVersionSpec { version: 18, total_codewords: 901, ec_per_block: 26, g1_blocks: 9, g1_data: 43, g2_blocks: 4, g2_data: 44 },
+    QrVersionSpec { version: 19, total_codewords: 991, ec_per_block: 26, g1_blocks: 3, g1_data: 44, g2_blocks: 11, g2_data: 45 },
+    QrVersionSpec { version: 20, total_codewords: 1085, ec_per_block: 26, g1_blocks: 3, g1_data: 41, g2_blocks: 13, g2_data: 42 },
+]
+
+priv fn qr_data_capacity(s: QrVersionSpec) -> u64 {
+    s.g1_blocks * s.g1_data + s.g2_blocks * s.g2_data
+}
+
+priv fn qr_pick_version(byte_len: u64) -> Option<QrVersionSpec> {
+    for i in 0..20 {
+        let s = QR_SPECS_M[i]
+        let count_bits: u64 = if s.version <= 9 { 8 } else { 16 }
+        let needed_bits = 4 + count_bits + byte_len * 8
+        let cap_bits = qr_data_capacity(s) * 8
+        if needed_bits <= cap_bits {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn gf_mul(a_in: u8, b_in: u8) -> u8 {
+    let a = a_in
+    let b = b_in
+    let r: u8 = 0
+    for _i in 0..8 {
+        if (b & 1) != 0 {
+            r ^= a
+        }
+        let hi = (a & 0x80) != 0
+        a = a << 1
+        if hi {
+            a ^= 0x1D
+        }
+        b = b >> 1
+    }
+    r
+}
+
+priv fn rs_divisor(degree: u64) -> Vec<u8> {
+    let coeffs = Vec.with_capacity<u8>(degree)
+    for _i in 0..degree {
+        coeffs.push(0)
+    }
+    coeffs[degree - 1] = 1
+    let root: u8 = 1
+    for _i in 0..degree {
+        for j in 0..degree {
+            coeffs[j] = gf_mul(coeffs[j], root)
+            if j + 1 < degree {
+                coeffs[j] ^= coeffs[j + 1]
+            }
+        }
+        root = gf_mul(root, 0x02)
+    }
+    coeffs
+}
+
+priv fn rs_remainder(data: [u8], divisor: [u8]) -> Vec<u8> {
+    let deg = divisor.len
+    let rem = Vec.with_capacity<u8>(deg)
+    for _i in 0..deg {
+        rem.push(0)
+    }
+    for b in data {
+        let factor = b ^ rem[0]
+        for j in 0..(deg - 1) {
+            rem[j] = rem[j + 1]
+        }
+        rem[deg - 1] = 0
+        for j in 0..deg {
+            rem[j] ^= gf_mul(divisor[j], factor)
+        }
+    }
+    rem
+}
+
+priv fn qr_alignment_positions(version: u64) -> Vec<u64> {
+    if version == 1 {
+        return []
+    }
+    let num_align = version / 7 + 2
+    let size = version * 4 + 17
+    let step = if version == 32 {
+        26u64
+    } else {
+        ((version * 4 + num_align * 2 + 1) / (num_align * 2 - 2)) * 2
+    }
+    let out = Vec.with_capacity<u64>(num_align)
+    out.push(6)
+    let rev: Vec<u64> = []
+    let pos = size - 7
+    while rev.len() + 1 < num_align {
+        rev.push(pos)
+        if pos <= step {
+            break
+        }
+        pos -= step
+    }
+    rev.reverse()
+    for p in rev {
+        out.push(p)
+    }
+    out
+}
+
+priv fn qr_format_bits(ec_bits: u32, mask: u32) -> u32 {
+    let data = (ec_bits << 3) | mask
+    let rem = data
+    for _i in 0..10 {
+        rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+    }
+    ((data << 10) | rem) ^ 0x5412
+}
+
+priv fn qr_version_bits(version: u64) -> u32 {
+    let rem = version.to_u32()
+    for _i in 0..12 {
+        rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+    }
+    (version.to_u32() << 12) | rem
+}
+
+priv fn qr_set_func(mut mods: Vec<bool>, mut is_func: Vec<bool>, size: u64, row: u64, col: u64, dark: bool) {
+    let idx = row * size + col
+    mods[idx] = dark
+    is_func[idx] = true
+}
+
+priv fn qr_draw_finder(mut mods: Vec<bool>, mut is_func: Vec<bool>, size: u64, cr: i64, cc: i64) {
+    let s = size.to_i64()
+    for dr in -4i64..=4i64 {
+        for dc in -4i64..=4i64 {
+            let r = cr + dr
+            let c = cc + dc
+            if r >= 0 && r < s && c >= 0 && c < s {
+                let adr = if dr < 0 { -dr } else { dr }
+                let adc = if dc < 0 { -dc } else { dc }
+                let dist = if adr > adc { adr } else { adc }
+                let dark = dist != 2 && dist != 4
+                qr_set_func(mut mods, mut is_func, size, r.to_u64(), c.to_u64(), dark)
+            }
+        }
+    }
+}
+
+priv fn qr_draw_alignment(mut mods: Vec<bool>, mut is_func: Vec<bool>, size: u64, cr: u64, cc: u64) {
+    for dr in -2i64..=2i64 {
+        for dc in -2i64..=2i64 {
+            let r = (cr.to_i64() + dr).to_u64()
+            let c = (cc.to_i64() + dc).to_u64()
+            let adr = if dr < 0 { -dr } else { dr }
+            let adc = if dc < 0 { -dc } else { dc }
+            let dist = if adr > adc { adr } else { adc }
+            qr_set_func(mut mods, mut is_func, size, r, c, dist != 1)
+        }
+    }
+}
+
+priv fn qr_draw_format(mut mods: Vec<bool>, mut is_func: Vec<bool>, size: u64, mask: u32) {
+    // EC level M = 0b00
+    let bits = qr_format_bits(0, mask)
+    for i in 0..6 {
+        qr_set_func(mut mods, mut is_func, size, i, 8, ((bits >> i.to_u32()) & 1) != 0)
+    }
+    qr_set_func(mut mods, mut is_func, size, 7, 8, ((bits >> 6) & 1) != 0)
+    qr_set_func(mut mods, mut is_func, size, 8, 8, ((bits >> 7) & 1) != 0)
+    qr_set_func(mut mods, mut is_func, size, 8, 7, ((bits >> 8) & 1) != 0)
+    for i in 9..15 {
+        qr_set_func(mut mods, mut is_func, size, 8, 14 - i, ((bits >> i.to_u32()) & 1) != 0)
+    }
+    for i in 0..8 {
+        qr_set_func(mut mods, mut is_func, size, 8, size - 1 - i, ((bits >> i.to_u32()) & 1) != 0)
+    }
+    for i in 8..15 {
+        qr_set_func(mut mods, mut is_func, size, size - 15 + i, 8, ((bits >> i.to_u32()) & 1) != 0)
+    }
+    qr_set_func(mut mods, mut is_func, size, size - 8, 8, true)
+}
+
+priv fn qr_draw_version(mut mods: Vec<bool>, mut is_func: Vec<bool>, size: u64, version: u64) {
+    if version < 7 {
+        return
+    }
+    let bits = qr_version_bits(version)
+    for i in 0..18 {
+        let dark = ((bits >> i.to_u32()) & 1) != 0
+        let a = size - 11 + (i % 3)
+        let b = i / 3
+        qr_set_func(mut mods, mut is_func, size, a, b, dark)
+        qr_set_func(mut mods, mut is_func, size, b, a, dark)
+    }
+}
+
+priv fn qr_mask_bit(mask: u32, r: u64, c: u64) -> bool {
+    match mask {
+        0 => (r + c) % 2 == 0
+        1 => r % 2 == 0
+        2 => c % 3 == 0
+        3 => (r + c) % 3 == 0
+        4 => ((r / 2) + (c / 3)) % 2 == 0
+        5 => ((r * c) % 2) + ((r * c) % 3) == 0
+        6 => (((r * c) % 2) + ((r * c) % 3)) % 2 == 0
+        _ => (((r + c) % 2) + ((r * c) % 3)) % 2 == 0
+    }
+}
+
+priv fn qr_penalty(mods: [bool], size: u64) -> u64 {
+    let score: u64 = 0
+    // Rule 1: runs of >= 5 same-color modules in rows and columns
+    for r in 0..size {
+        let run_color = mods[r * size]
+        let run_len: u64 = 1
+        for c in 1..size {
+            let cur = mods[r * size + c]
+            if cur == run_color {
+                run_len += 1
+                if run_len == 5 {
+                    score += 3
+                } else if run_len > 5 {
+                    score += 1
+                }
+            } else {
+                run_color = cur
+                run_len = 1
+            }
+        }
+    }
+    for c in 0..size {
+        let run_color = mods[c]
+        let run_len: u64 = 1
+        for r in 1..size {
+            let cur = mods[r * size + c]
+            if cur == run_color {
+                run_len += 1
+                if run_len == 5 {
+                    score += 3
+                } else if run_len > 5 {
+                    score += 1
+                }
+            } else {
+                run_color = cur
+                run_len = 1
+            }
+        }
+    }
+    // Rule 2: 2x2 blocks of same color
+    for r in 0..(size - 1) {
+        for c in 0..(size - 1) {
+            let v = mods[r * size + c]
+            if v == mods[r * size + c + 1]
+                && v == mods[(r + 1) * size + c]
+                && v == mods[(r + 1) * size + c + 1]
+            {
+                score += 3
+            }
+        }
+    }
+    // Rule 3: finder-like 1:1:3:1:1 patterns with 4-module white border
+    for r in 0..size {
+        for c in 0..(size - 10) {
+            let base = r * size + c
+            let p1 = mods[base] && !mods[base + 1] && mods[base + 2] && mods[base + 3] && mods[base + 4]
+                && !mods[base + 5] && mods[base + 6] && !mods[base + 7] && !mods[base + 8] && !mods[base + 9] && !mods[base + 10]
+            let p2 = !mods[base] && !mods[base + 1] && !mods[base + 2] && !mods[base + 3] && mods[base + 4]
+                && !mods[base + 5] && mods[base + 6] && mods[base + 7] && mods[base + 8] && !mods[base + 9] && mods[base + 10]
+            if p1 || p2 {
+                score += 40
+            }
+        }
+    }
+    for c in 0..size {
+        for r in 0..(size - 10) {
+            let m0 = mods[r * size + c]
+            let m1 = mods[(r + 1) * size + c]
+            let m2 = mods[(r + 2) * size + c]
+            let m3 = mods[(r + 3) * size + c]
+            let m4 = mods[(r + 4) * size + c]
+            let m5 = mods[(r + 5) * size + c]
+            let m6 = mods[(r + 6) * size + c]
+            let m7 = mods[(r + 7) * size + c]
+            let m8 = mods[(r + 8) * size + c]
+            let m9 = mods[(r + 9) * size + c]
+            let m10 = mods[(r + 10) * size + c]
+            let p1 = m0 && !m1 && m2 && m3 && m4 && !m5 && m6 && !m7 && !m8 && !m9 && !m10
+            let p2 = !m0 && !m1 && !m2 && !m3 && m4 && !m5 && m6 && m7 && m8 && !m9 && m10
+            if p1 || p2 {
+                score += 40
+            }
+        }
+    }
+    // Rule 4: dark module balance
+    let dark: u64 = 0
+    let total = size * size
+    for b in mods {
+        if b {
+            dark += 1
+        }
+    }
+    let twice_dark = dark * 20
+    let diff = if twice_dark > total * 10 { twice_dark - total * 10 } else { total * 10 - twice_dark }
+    let k = (diff + total - 1) / total
+    if k > 0 {
+        score += (k - 1) * 10
+    }
+    score
+}
+
+priv fn push_bits(mut bits: Vec<u8>, bit_len: u64, value: u64, count: u64) -> u64 {
+    let cur = bit_len
+    for step in 0..count {
+        let shift = count - 1 - step
+        let bit = ((value >> shift) & 1).to_u8()
+        let byte_idx = cur / 8
+        let bit_pos = 7 - (cur % 8)
+        if byte_idx == bits.len() {
+            bits.push(0)
+        }
+        if bit != 0 {
+            bits[byte_idx] |= (1u8 << bit_pos.to_u8())
+        }
+        cur += 1
+    }
+    cur
+}
+
+pub fn qr_code_matrix(payload: str) -> Option<QrCodeMatrix> {
+    if payload.is_empty() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(payload)
+    let .Some(spec) = qr_pick_version(bytes.len()) else { return .None }
+    let data_cap = qr_data_capacity(spec)
+
+    // Encode Byte mode stream: 0100 + count + bytes + terminator + pad bytes
+    let data_cw = Vec.with_capacity<u8>(data_cap)
+    let bit_len: u64 = 0
+    bit_len = push_bits(mut data_cw, bit_len, 0b0100, 4)
+    let count_bits: u64 = if spec.version <= 9 { 8 } else { 16 }
+    bit_len = push_bits(mut data_cw, bit_len, bytes.len(), count_bits)
+    for b in bytes {
+        bit_len = push_bits(mut data_cw, bit_len, b.to_u64(), 8)
+    }
+    let cap_bits = data_cap * 8
+    let term = if cap_bits - bit_len < 4 { cap_bits - bit_len } else { 4 }
+    bit_len = push_bits(mut data_cw, bit_len, 0, term)
+    let rem_bits = (8 - (bit_len % 8)) % 8
+    if rem_bits > 0 {
+        bit_len = push_bits(mut data_cw, bit_len, 0, rem_bits)
+    }
+    let pad_toggle = true
+    while data_cw.len() < data_cap {
+        data_cw.push(if pad_toggle { 0xECu8 } else { 0x11u8 })
+        pad_toggle = !pad_toggle
+    }
+
+    // Split into RS blocks & interleave
+    let div = rs_divisor(spec.ec_per_block)
+    let total_blocks = spec.g1_blocks + spec.g2_blocks
+    let data_blocks = Vec.with_capacity<Vec<u8>>(total_blocks)
+    let ec_blocks = Vec.with_capacity<Vec<u8>>(total_blocks)
+    let offset: u64 = 0
+    for blk in 0..total_blocks {
+        let len = if blk < spec.g1_blocks { spec.g1_data } else { spec.g2_data }
+        let slice_vec = Vec.with_capacity<u8>(len)
+        for j in 0..len {
+            slice_vec.push(data_cw[offset + j])
+        }
+        offset += len
+        let ec = rs_remainder(slice_vec.view_of(), div.view_of())
+        data_blocks.push(move slice_vec)
+        ec_blocks.push(move ec)
+    }
+
+    let max_data_len = if spec.g2_blocks > 0 { spec.g2_data } else { spec.g1_data }
+    let all_cw = Vec.with_capacity<u8>(spec.total_codewords)
+    for i in 0..max_data_len {
+        for blk in 0..total_blocks {
+            if i < data_blocks[blk].len() {
+                all_cw.push(data_blocks[blk][i])
+            }
+        }
+    }
+    for i in 0..spec.ec_per_block {
+        for blk in 0..total_blocks {
+            all_cw.push(ec_blocks[blk][i])
+        }
+    }
+
+    // Draw function patterns
+    let size = spec.version * 4 + 17
+    let total_cells = size * size
+    let base_mods = Vec.with_capacity<bool>(total_cells)
+    let is_func = Vec.with_capacity<bool>(total_cells)
+    for _i in 0..total_cells {
+        base_mods.push(false)
+        is_func.push(false)
+    }
+
+    // Timing patterns
+    for i in 0..size {
+        qr_set_func(mut base_mods, mut is_func, size, 6, i, i % 2 == 0)
+        qr_set_func(mut base_mods, mut is_func, size, i, 6, i % 2 == 0)
+    }
+    // Finder patterns
+    let s_i = size.to_i64()
+    qr_draw_finder(mut base_mods, mut is_func, size, 3, 3)
+    qr_draw_finder(mut base_mods, mut is_func, size, 3, s_i - 4)
+    qr_draw_finder(mut base_mods, mut is_func, size, s_i - 4, 3)
+
+    // Alignment patterns
+    let align_pos = qr_alignment_positions(spec.version)
+    let na = align_pos.len()
+    for i in 0..na {
+        for j in 0..na {
+            let skip = (i == 0 && j == 0) || (i == 0 && j == na - 1) || (i == na - 1 && j == 0)
+            if !skip {
+                qr_draw_alignment(mut base_mods, mut is_func, size, align_pos[i], align_pos[j])
+            }
+        }
+    }
+    // Reserve format & version areas
+    qr_draw_format(mut base_mods, mut is_func, size, 0)
+    qr_draw_version(mut base_mods, mut is_func, size, spec.version)
+
+    // Place data bits in upward/downward 2-column zig-zag
+    let bit_idx: u64 = 0
+    let total_data_bits = all_cw.len() * 8
+    let right_col = size.to_i64() - 1
+    let upward = true
+    while right_col >= 1 {
+        if right_col == 6 {
+            right_col -= 1
+        }
+        for step in 0..size {
+            let r = if upward { size - 1 - step } else { step }
+            for dx in 0..2 {
+                let c = (right_col - dx.to_i64()).to_u64()
+                let idx = r * size + c
+                if !is_func[idx] {
+                    let dark = if bit_idx < total_data_bits {
+                        let cw = all_cw[bit_idx / 8]
+                        let shift = (7 - (bit_idx % 8)).to_u8()
+                        ((cw >> shift) & 1) != 0
+                    } else {
+                        false
+                    }
+                    base_mods[idx] = dark
+                    bit_idx += 1
+                }
+            }
+        }
+        upward = !upward
+        right_col -= 2
+    }
+
+    // Choose optimal mask 0..8
+    let best_penalty: u64 = std.u64.MAX
+    let best_mods: Vec<bool> = []
+    for mask in 0u32..8u32 {
+        let trial = base_mods.clone()
+        let fn_copy = is_func.clone()
+        for r in 0..size {
+            for c in 0..size {
+                let idx = r * size + c
+                if !fn_copy[idx] && qr_mask_bit(mask, r, c) {
+                    trial[idx] = !trial[idx]
+                }
+            }
+        }
+        qr_draw_format(mut trial, mut fn_copy, size, mask)
+        let pen = qr_penalty(trial.view_of(), size)
+        if pen < best_penalty {
+            best_penalty = pen
+            best_mods = move trial
+        }
+    }
+
+    .Some(QrCodeMatrix { size, modules: move best_mods })
+}
