@@ -53,7 +53,7 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
         sh.on_close(Msg.WindowClosed { id: .CameraScan })
         sh.every("cam_tick", std.time.millis(66), Msg.CameraTick)
     }
-    if s.settings.open {
+    if s.settings.open && std.os.macos() {
         let spec = ui.app.WindowSpec {
             kind: .Standard {
                 initial_size: ui.app.Size.new(620.0, 580.0)
@@ -1769,6 +1769,9 @@ pub fn main() -> u8 {
                             }
                         }
                         .OpenSettings => {
+                            if !std.os.macos() {
+                                s.main_open = true
+                            }
                             s.settings.open = true
                             s.settings.gemini_key_field = make_field(keychain_read(GEMINI_KEY_ACCOUNT) ?? "")
                             s.settings.hostname_field = make_field(s.prefs.remote_access_hostname)

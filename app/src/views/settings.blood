@@ -1,15 +1,25 @@
 namespace loyaltybase_app;
 
-pub fn draw_settings_window(s: AppState, mut v: ui.View<Msg>) {
+priv fn draw_settings_contents(s: AppState, as_modal: bool, mut v: ui.View<Msg>) {
     let theme = s.effective_theme()
     let st = s.settings
     let root_st = v.style(ui.Style { bg: .Some(color_bg_canvas(theme)) })
-    let header_st = style_header_bar(mut v, theme)
+    let header_st = if as_modal {
+        v.style(ui.Style {
+            bg: .Some(color_bg_sidebar(theme))
+            pad: ui.Insets.xy(18.0, 0.0)
+        })
+    } else {
+        style_header_bar(mut v, theme)
+    }
     let body_st = v.style(ui.Style { pad: ui.Insets.all(18.0) })
 
     v.stack("set_stack", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.col("set_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            // Unified Top Header Bar (clears native macOS traffic lights)
+            if as_modal && !st.confirm_sign_out && st.pending_revoke_id is .None {
+                v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseSettings)
+            }
+            // Header bar (clears macOS traffic lights when standalone; includes Done button when modal)
             v.row("set_hdr", ui.Box { w: .Fill, h: .Fixed { pt: MAC_TOOLBAR_HEIGHT }, gap: 12.0, align: .Center, style: header_st }) { mut v =>
                 let hs = style_heading(mut v, theme)
                 v.text("set_title", "Settings", hs)
@@ -22,6 +32,9 @@ pub fn draw_settings_window(s: AppState, mut v: ui.View<Msg>) {
                     ui.kit.tabs(mut v, "set_tabs", ["General", "Google AI"], st.active_tab, .Pill, theme) { idx =>
                         Msg.SettingsSelectTab { tab: idx }
                     }
+                }
+                if as_modal {
+                    ui.kit.button(mut v, "set_close", "Done", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, Msg.CloseSettings)
                 }
             }
             draw_h_divider(mut v, "set_hdr_div", theme)
@@ -73,6 +86,33 @@ pub fn draw_settings_window(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
             }
+        }
+    }
+}
+
+pub fn draw_settings_window(s: AppState, mut v: ui.View<Msg>) {
+    draw_settings_contents(s, false, mut v)
+}
+
+/// Renders Settings as an in-window centered modal overlay (used on Linux/Omarchy so tiling WMs like Hyprland don't spawn a separate tiled window).
+pub fn draw_settings_modal(s: AppState, mut v: ui.View<Msg>) {
+    let theme = s.effective_theme()
+    let backdrop = v.style(ui.Style {
+        bg: .Some(color_backdrop(theme))
+        pad: ui.Insets.xy(48.0, 32.0)
+        overlay: true
+        blocks_input: true
+    })
+    let frame_st = v.style(ui.Style {
+        bg: .Some(color_bg_canvas(theme))
+        border: .Some(color_border_subtle(theme))
+        border_w: 1.0
+        radius: 12.0
+        clip_children: true
+    })
+    v.col("set_modal_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.col("set_modal_frame", ui.Box { w: .Fixed { pt: 640.0 }, h: .Fill, style: frame_st }) { mut v =>
+            draw_settings_contents(s, true, mut v)
         }
     }
 }

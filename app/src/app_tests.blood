@@ -169,7 +169,8 @@ test "headless UI layout and render pass across all 5 macOS windows" {
     state.editor.open = true
     state.editor.grounding_links = [("Google Search", "https://google.com")]
 
-    // 1. Main Library window (verify title clears macOS traffic lights & multi-print only shows for 2+ cards)
+    // 1. Main Library window (verify title clears toolbar leading inset & multi-print only shows for 2+ cards)
+    state.settings.open = false
     let lib_scene = ui.Scene.new<Msg>(820.0, 500.0)
     let lib_shell = ui.FakeShell {}
     let _ = lib_scene.step_outline_with(state, mut lib_shell, ui.OutlineText {}, draw_library_window)
@@ -201,6 +202,20 @@ test "headless UI layout and render pass across all 5 macOS windows" {
             move cmds
         })
         assert state.settings.open
+        if !std.os.macos() {
+            // On Linux/Omarchy, Settings renders as an in-window centered modal inside lib_stack
+            lib_scene.invalidate()
+            let _ = lib_scene.step_outline_with(state, mut lib_shell, ui.OutlineText {}, draw_library_window)
+            let modal_close = ui.key("lib_stack").child("set_modal_backdrop").child("set_modal_frame").child("set_stack").child("set_root").child("set_hdr").child("set_close")
+            assert lib_scene.rect_of(modal_close) is .Some(_)
+            lib_scene.input_with(mut state, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw_library_window, { mut s, move msg, move cmds =>
+                let _ = apply_pure_ui_msg(mut s, move msg)
+                move cmds
+            })
+            assert !state.settings.open
+        } else {
+            state.settings.open = false
+        }
     } else {
         assert false
     }
