@@ -8,7 +8,7 @@ run_tests=1
 mode="auto" # auto | native | docker
 pkgrel="1"
 explicit_version=""
-docker_image="loyaltybase-arch-builder:0.0.20"
+docker_image="loyaltybase-arch-builder:0.0.24"
 
 while [ $# -gt 0 ]; do
     case "$1" in
