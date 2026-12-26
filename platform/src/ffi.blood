@@ -1,4 +1,4 @@
-namespace loyaltybase_platform_macos;
+namespace loyaltybase_platform;
 
 pub shareable extern service LbPlatformFfi {
     fn free_bytes(addr: u64) = "lb_free_bytes"
@@ -25,6 +25,7 @@ pub shareable extern service LbPlatformFfi {
     ) -> i32 = "lb_print_cards_panel"
 
     fn current_printer_ppd(mut out_meta: [u64]) -> i32 = "lb_current_printer_ppd"
+    fn list_printers(mut out_meta: [u64]) -> i32 = "lb_list_printers"
 
     fn camera_list_devices(mut out_meta: [u64]) -> i32 = "lb_camera_list_devices"
     fn camera_start(preferred_id: [u8], wake_fd: i32) -> i32 = "lb_camera_start"
@@ -40,6 +41,10 @@ pub shareable extern service LbPlatformFfi {
     fn system_is_dark_mode() -> i32 = "lb_system_is_dark_mode"
     fn appearance_start_observing(wake_fd: i32) = "lb_appearance_start_observing"
     fn appearance_stop_observing() = "lb_appearance_stop_observing"
+
+    fn desktop_open_files(title: [u8], exts_csv: [u8], mut out_meta: [u64]) -> i32 = "lb_desktop_open_files"
+    fn desktop_open_url(url: [u8]) -> i32 = "lb_desktop_open_url"
+    fn desktop_clipboard_read_png(mut out_meta: [u64]) -> i32 = "lb_desktop_clipboard_read_png"
 }
 
 pub fn take_c_bytes(addr: u64, len: u64) -> Vec<u8> needs { LbPlatformFfi } {

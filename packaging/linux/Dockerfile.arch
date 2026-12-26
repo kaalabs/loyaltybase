@@ -1,0 +1,75 @@
+# syntax=docker/dockerfile:1
+FROM --platform=linux/amd64 archlinux:latest
+
+ARG BLOOD_VERSION=0.0.20
+ARG WGPU_VERSION=v29.0.1.1
+
+RUN sed -i 's/^#DisableSandboxSyscalls/DisableSandboxSyscalls/' /etc/pacman.conf && \
+    pacman --disable-sandbox -Syu --noconfirm && \
+    pacman --disable-sandbox -S --noconfirm --needed \
+        base-devel \
+        ca-certificates \
+        cairo \
+        clang \
+        curl \
+        dbus \
+        fontconfig \
+        freetype2 \
+        git \
+        glib2 \
+        go \
+        harfbuzz \
+        hicolor-icon-theme \
+        libxcb \
+        libxkbcommon \
+        lld \
+        pango \
+        patchelf \
+        pkgconf \
+        python \
+        python-pillow \
+        tar \
+        unzip \
+        vulkan-headers \
+        vulkan-icd-loader \
+        vulkan-swrast \
+        wayland \
+        wayland-protocols \
+        xdg-utils \
+        zbar \
+        zstd && \
+    pacman -Scc --noconfirm
+
+# Install wgpu-native v29 headers + shared library for Blood pkg/ui Linux Vulkan renderer
+RUN set -euo pipefail && \
+    tmp="$(mktemp -d)" && \
+    curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip" -o "$tmp/wgpu.zip" && \
+    unzip -q "$tmp/wgpu.zip" -d "$tmp/wgpu" && \
+    mkdir -p /usr/local/include/webgpu /usr/local/lib && \
+    cp -v "$tmp"/wgpu/include/webgpu/*.h /usr/local/include/webgpu/ && \
+    cp -v "$tmp"/wgpu/lib/libwgpu_native.so /usr/local/lib/libwgpu_native.so && \
+    ldconfig && \
+    rm -rf "$tmp"
+
+# Install Blood toolchain (SHA-256 verified)
+RUN set -euo pipefail && \
+    tmp="$(mktemp -d)" && \
+    archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" && \
+    base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}" && \
+    curl -fsSL "${base}/${archive}" -o "$tmp/${archive}" && \
+    curl -fsSL "${base}/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" && \
+    (cd "$tmp" && grep "  ${archive}\$" SHA256SUMS.txt | sha256sum -c -) && \
+    mkdir -p /opt/blood && \
+    tar -xzf "$tmp/${archive}" -C /opt/blood && \
+    chmod +x /opt/blood/blood && \
+    rm -rf "$tmp"
+
+ENV PATH="/opt/blood:${PATH}"
+ENV BLOOD_CC="clang"
+
+# Non-root user required by Arch makepkg
+RUN useradd -m -G wheel -s /bin/bash builder && \
+    echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder && \
+    chmod 0440 /etc/sudoers.d/builder
+
+WORKDIR /src

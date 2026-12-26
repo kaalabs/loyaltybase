@@ -91,7 +91,11 @@ priv fn draw_general_settings(s: AppState, theme: ui.tokens.Theme, mut v: ui.Vie
         let desc = match s.prefs.theme_mode {
             .System => {
                 let active = if s.system_is_dark { "Dark" } else { "Light" }
-                "Automatically follows your macOS system appearance (currently $active)."
+                if std.os.macos() {
+                    "Automatically follows your macOS system appearance (currently $active)."
+                } else {
+                    "Automatically follows your desktop / Omarchy theme (currently $active)."
+                }
             }
             .Light => "Always uses Light mode across all LoyaltyBase windows."
             .Dark => "Always uses Dark mode across all LoyaltyBase windows."
@@ -203,7 +207,9 @@ priv fn draw_remote_access_settings(s: AppState, theme: ui.tokens.Theme, mut v: 
             }
         }
 
-        ui.kit.switch(mut v, "sw_menubar", "Show server status in menu bar", s.prefs.show_menu_bar_extra, Msg.SettingsToggleMenuBar, theme)
+        if std.os.macos() {
+            ui.kit.switch(mut v, "sw_menubar", "Show server status in menu bar", s.prefs.show_menu_bar_extra, Msg.SettingsToggleMenuBar, theme)
+        }
 
         v.row("host_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             ui.kit.field(mut v, "f_host", "Tailnet hostname", st.hostname_field, theme) { move ch => Msg.SettingsHostnameChanged { change: move ch } }

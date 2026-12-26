@@ -6,5 +6,6 @@
 .DS_Store
 LoyaltyBase.app/
 *.dmg
+*.pkg.tar.zst
 Apps/LoyaltyBaseClient/Frameworks/TailscaleKit.xcframework/
 Apps/LoyaltyBaseClient/LoyaltyBaseClient.xcodeproj/

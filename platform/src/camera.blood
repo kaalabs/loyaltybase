@@ -1,4 +1,4 @@
-namespace loyaltybase_platform_macos;
+namespace loyaltybase_platform;
 
 @derive(Copy, Eq)
 pub enum CameraAvailability {

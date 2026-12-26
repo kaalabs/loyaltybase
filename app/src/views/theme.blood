@@ -3,6 +3,10 @@ namespace loyaltybase_app;
 pub const MAC_TOOLBAR_HEIGHT: f32 = 52.0
 pub const MAC_TRAFFIC_LIGHTS_INSET: f32 = 88.0
 
+pub fn toolbar_leading_inset() -> f32 {
+    if std.os.macos() { MAC_TRAFFIC_LIGHTS_INSET } else { 16.0 }
+}
+
 pub fn color_bg_canvas(theme: ui.tokens.Theme) -> ui.Color {
     match theme {
         .Dark => ui.Color.srgb(24, 24, 28, 1.0)
@@ -205,7 +209,7 @@ pub fn style_panel(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> ui.StyleId {
 pub fn style_header_bar(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> ui.StyleId {
     v.style(ui.Style {
         bg: .Some(color_bg_sidebar(theme))
-        pad: ui.Insets { left: MAC_TRAFFIC_LIGHTS_INSET, top: 0.0, right: 16.0, bottom: 0.0 }
+        pad: ui.Insets { left: toolbar_leading_inset(), top: 0.0, right: 16.0, bottom: 0.0 }
     })
 }
 

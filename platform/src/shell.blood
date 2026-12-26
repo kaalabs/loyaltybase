@@ -1,4 +1,4 @@
-namespace loyaltybase_platform_macos;
+namespace loyaltybase_platform;
 
 pub struct LegacyUserDefaults {
     pub selected_print_template_id: Option<str>
@@ -110,4 +110,40 @@ pub fn start_observing_appearance(wake_fd: i32) needs { LbPlatformFfi } {
 
 pub fn stop_observing_appearance() needs { LbPlatformFfi } {
     LbPlatformFfi.appearance_stop_observing()
+}
+
+pub fn desktop_open_files(title: str, exts_csv: str) -> Option<Vec<str>> needs { LbPlatformFfi } {
+    let meta: Vec<u64> = [0, 0]
+    let rc = LbPlatformFfi.desktop_open_files(std.bytes.of_str(title), std.bytes.of_str(exts_csv), mut meta)
+    if rc != 0 || meta[0] == 0 {
+        return .None
+    }
+    let json = take_c_str(meta[0], meta[1])
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    let paths: Vec<str> = []
+    let _: Result<(), std.json.Bad> = try {
+        while cur.next_elem()? is .Some(item) {
+            let opt: Option<str> = try { .Some(item.as_str()?) } catch { std.json.Bad { .. } => .None }
+            if opt is .Some(p) {
+                if !p.is_empty() { paths.push(move p) }
+            }
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(move e)
+    }
+    if paths.is_empty() { .None } else { .Some(move paths) }
+}
+
+pub fn desktop_open_url(url: str) -> bool needs { LbPlatformFfi } {
+    LbPlatformFfi.desktop_open_url(std.bytes.of_str(url)) == 0
+}
+
+pub fn desktop_clipboard_read_png() -> Option<Vec<u8>> needs { LbPlatformFfi } {
+    let meta: Vec<u64> = [0, 0]
+    let rc = LbPlatformFfi.desktop_clipboard_read_png(mut meta)
+    if rc != 0 || meta[0] == 0 || meta[1] == 0 {
+        return .None
+    }
+    .Some(take_c_bytes(meta[0], meta[1]))
 }

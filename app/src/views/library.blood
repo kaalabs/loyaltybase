@@ -323,5 +323,100 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
         }
+
+        // Linux Print & PDF Imposition Modal Overlay
+        if s.print_dialog.open {
+            let pd = s.print_dialog
+            let templates = loyaltybase_core.PrintTemplate.built_in()
+            let cur_tpl = loyaltybase_core.PrintTemplate.resolve(.Some(pd.template_id.clone()), templates)
+            let tpl_labels: Vec<str> = []
+            let tpl_idx: u64 = 0
+            for i in 0..templates.len() {
+                tpl_labels.push(templates[i].name.clone())
+                if templates[i].id == cur_tpl.id { tpl_idx = i }
+            }
+            let supports_booklet = cur_tpl.supports_booklet()
+            let paper = if pd.paper_idx == 1 {
+                loyaltybase_core.PageMm { width: 215.9, height: 279.4 }
+            } else {
+                loyaltybase_core.PageMm { width: 210.0, height: 297.0 }
+            }
+            let sheet = loyaltybase_core.PrintSheet {
+                paper
+                imageable_rect: loyaltybase_core.MmRect { x: 6.0, y: 6.0, width: paper.width - 12.0, height: paper.height - 12.0 }
+            }
+            let summary_opt = loyaltybase_core.layout_summary_sheet(selected.len(), sheet, cur_tpl, supports_booklet && pd.booklet)
+
+            let backdrop = v.style(ui.Style {
+                bg: .Some(color_backdrop(theme))
+                overlay: true
+                blocks_input: true
+            })
+            v.col("prt_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+                let modal_st = v.style(ui.Style {
+                    bg: .Some(color_bg_surface(theme))
+                    border: .Some(color_border_subtle(theme))
+                    border_w: 1.0
+                    radius: 12.0
+                    pad: ui.Insets.all(20.0)
+                })
+                v.col("prt_modal", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 12.0, style: modal_st }) { mut v =>
+                    let hs = style_heading(mut v, theme)
+                    let ss = style_secondary(mut v, theme)
+                    let bs = style_body(mut v, theme)
+                    v.text("prt_title", "Print ${selected.len()} Card(s)", hs)
+
+                    v.text("prt_tpl_lbl", "Card Template", bs)
+                    ui.kit.segments(mut v, "prt_tpl_seg", tpl_labels, tpl_idx, 420.0, theme) { idx =>
+                        let all = loyaltybase_core.PrintTemplate.built_in()
+                        let chosen = if idx < all.len() { all[idx].id.clone() } else { "compact" }
+                        Msg.PrintDialogSelectTemplate { id: move chosen }
+                    }
+                    v.text("prt_tpl_dim", cur_tpl.menu_title(), ss)
+
+                    if supports_booklet {
+                        ui.kit.switch(mut v, "prt_booklet", "Print as 4-page folded booklet", pd.booklet, Msg.PrintDialogToggleBooklet, theme)
+                    }
+
+                    v.text("prt_paper_lbl", "Paper Size", bs)
+                    ui.kit.segments(mut v, "prt_paper_seg", ["A4 (210 × 297 mm)", "US Letter (8.5 × 11 in)"], pd.paper_idx, 340.0, theme) { idx =>
+                        Msg.PrintDialogSelectPaper { idx }
+                    }
+
+                    if !pd.printers.is_empty() {
+                        v.text("prt_pr_lbl", "CUPS Printer", bs)
+                        v.row("prt_pr_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                            let cap = if pd.printers.len() < 3 { pd.printers.len() } else { 3u64 }
+                            for i in 0..cap {
+                                let is_cur = i == pd.selected_printer_idx
+                                ui.kit.button(mut v, "prt_p_$i", pd.printers[i], ui.kit.ButtonStyle { kind: if is_cur { .Primary } else { .Secondary }, size: .Sm }, theme, Msg.PrintDialogSelectPrinter { idx: i })
+                            }
+                        }
+                    } else {
+                        draw_wrapped_text(mut v, "prt_no_cups", "No CUPS printer detected. You can open a print-ready 100%-scale vector PDF.", ss)
+                    }
+
+                    if summary_opt is .Some(sum) {
+                        v.text("prt_sum", "${sum.cards_per_sheet} cards/sheet (${sum.sheet_columns} × ${sum.sheet_rows}) • ${sum.sheet_count} sheet(s)", ss)
+                    } else {
+                        let ws = style_warn(mut v, theme)
+                        draw_wrapped_text(mut v, "prt_fit_warn", "Template does not fit on the selected paper size at real size.", ws)
+                    }
+
+                    if pd.status_message is .Some(sm) {
+                        let ok = style_ok(mut v, theme)
+                        draw_wrapped_text(mut v, "prt_stat", sm, ok)
+                    }
+
+                    v.row("prt_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                        ui.kit.button(mut v, "prt_cancel", "Close", ui.kit.ButtonStyle { kind: .Ghost }, theme, Msg.PrintDialogClose)
+                        ui.kit.button(mut v, "prt_pdf", "Open PDF…", ui.kit.ButtonStyle { kind: .Secondary, disabled: summary_opt is .None }, theme, Msg.PrintDialogRun { open_pdf_only: true })
+                        if !pd.printers.is_empty() {
+                            ui.kit.button(mut v, "prt_go", "Print", ui.kit.ButtonStyle { kind: .Primary, disabled: summary_opt is .None }, theme, Msg.PrintDialogRun { open_pdf_only: false })
+                        }
+                    }
+                }
+            }
+        }
     }
 }

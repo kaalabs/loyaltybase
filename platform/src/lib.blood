@@ -1,0 +1,11 @@
+namespace loyaltybase_platform;
+
+pub fn platform_name() -> str {
+    if std.os.linux() {
+        "linux"
+    } else if std.os.macos() {
+        "macos"
+    } else {
+        "other"
+    }
+}

@@ -20,7 +20,7 @@ int32_t lb_vision_locate_barcodes(const uint8_t *rgba, size_t len, int32_t w, in
 int32_t lb_vision_detect_outlines(const uint8_t *rgba, size_t len, int32_t w, int32_t h, uint64_t *out_meta, size_t meta_len);
 int32_t lb_vision_recognize_text(const uint8_t *rgba, size_t len, int32_t w, int32_t h, uint64_t *out_meta, size_t meta_len);
 
-// --- CoreGraphics / CoreText Card Rendering & NSPrintPanel ---
+// --- Card Rendering & Printing ---
 // params_json describes face text, template metrics, barcode/QR modules, rotation, BWR, and ppm.
 int32_t lb_render_card_rgba(
     const uint8_t *art_rgba,
@@ -33,7 +33,7 @@ int32_t lb_render_card_rgba(
     size_t meta_len
 );
 
-// Opens native macOS NSPrintPanel with template/booklet accessory and runs print job.
+// Opens native macOS NSPrintPanel (macOS) or renders/submits imposed print PDF (Linux).
 int32_t lb_print_cards_panel(
     const uint8_t *job_json,
     size_t job_len,
@@ -43,10 +43,13 @@ int32_t lb_print_cards_panel(
     size_t meta_len
 );
 
-// Reads default macOS printer PPD + name + type as JSON.
+// Reads default printer PPD + name + type as JSON.
 int32_t lb_current_printer_ppd(uint64_t *out_meta, size_t meta_len);
 
-// --- AVFoundation Camera ---
+// Lists available CUPS printers + default printer as JSON (used by Linux Print modal).
+int32_t lb_list_printers(uint64_t *out_meta, size_t meta_len);
+
+// --- Camera (AVFoundation on macOS, V4L2 on Linux) ---
 int32_t lb_camera_list_devices(uint64_t *out_meta, size_t meta_len);
 int32_t lb_camera_start(const uint8_t *preferred_id, size_t preferred_len, int32_t wake_fd);
 int32_t lb_camera_select_device(const uint8_t *device_id, size_t len);
@@ -54,7 +57,7 @@ void lb_camera_stop(void);
 int32_t lb_camera_poll_state(uint64_t *out_meta, size_t meta_len);
 int32_t lb_camera_copy_latest_frame(uint64_t last_seq, uint64_t *out_meta, size_t meta_len);
 
-// --- Shell / MenuBar / UserDefaults / System Appearance ---
+// --- Shell / MenuBar / UserDefaults / System Appearance / Linux Desktop ---
 int32_t lb_read_legacy_user_defaults(uint64_t *out_meta, size_t meta_len);
 int32_t lb_statusbar_set(int32_t visible, const uint8_t *state_json, size_t len, int32_t wake_fd);
 int32_t lb_statusbar_pop_action(void);
@@ -62,6 +65,18 @@ void lb_app_activate(void);
 int32_t lb_system_is_dark_mode(void);
 void lb_appearance_start_observing(int32_t wake_fd);
 void lb_appearance_stop_observing(void);
+
+// Cross-platform Linux desktop helpers (no-op stubs on macOS where ui.desktop is used).
+int32_t lb_desktop_open_files(
+    const uint8_t *title,
+    size_t title_len,
+    const uint8_t *exts_csv,
+    size_t exts_len,
+    uint64_t *out_meta,
+    size_t meta_len
+);
+int32_t lb_desktop_open_url(const uint8_t *url, size_t url_len);
+int32_t lb_desktop_clipboard_read_png(uint64_t *out_meta, size_t meta_len);
 
 #ifdef __cplusplus
 }

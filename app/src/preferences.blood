@@ -87,6 +87,15 @@ pub fn app_support_directory() -> str needs { std.sys.Env } {
         if !t.is_empty() { return t }
     }
     let home = std.sys.Env.var("HOME") ?? "/tmp"
+    if std.os.linux() {
+        if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+            let t = xdg.trim()
+            if !t.is_empty() {
+                return std.path.join(t, "loyaltybase")
+            }
+        }
+        return std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "loyaltybase")
+    }
     std.path.join(std.path.join(std.path.join(home, "Library"), "Application Support"), "LoyaltyBase")
 }
 
@@ -167,7 +176,7 @@ pub fn decode_preferences_json(raw: str) -> AppPreferences {
     p
 }
 
-pub fn load_preferences(base_dir: str) -> AppPreferences needs { std.sys.Fs, loyaltybase_platform_macos.LbPlatformFfi } {
+pub fn load_preferences(base_dir: str) -> AppPreferences needs { std.sys.Fs, loyaltybase_platform.LbPlatformFfi } {
     let path = preferences_path(base_dir)
     let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
     if exists {
@@ -181,9 +190,9 @@ pub fn load_preferences(base_dir: str) -> AppPreferences needs { std.sys.Fs, loy
         }
     }
 
-    // One-time migration from legacy Swift NSUserDefaults
+    // One-time migration from legacy Swift NSUserDefaults (macOS only; empty object on Linux)
     let p = AppPreferences.default()
-    let ud = loyaltybase_platform_macos.read_legacy_user_defaults()
+    let ud = loyaltybase_platform.read_legacy_user_defaults()
     if ud.selected_print_template_id is .Some(tpl) {
         p.selected_print_template_id = loyaltybase_core.PrintTemplate.resolve(Option.Some(tpl), loyaltybase_core.PrintTemplate.built_in()).id
     }

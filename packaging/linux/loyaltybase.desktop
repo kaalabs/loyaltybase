@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=LoyaltyBase
+GenericName=Loyalty Card Manager
+Comment=Scan, design, print, and privately sync barcode and QR loyalty cards
+Exec=/usr/bin/loyaltybase %U
+Icon=loyaltybase
+Terminal=false
+Type=Application
+Categories=Utility;Office;Graphics;
+Keywords=loyalty;barcode;qr;cards;wallet;print;
+StartupNotify=true
+StartupWMClass=loyaltybase

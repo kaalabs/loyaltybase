@@ -274,7 +274,7 @@ pub fn gemini_restore_artwork(
 pub fn download_web_candidates(
     urls: [str],
     max_results: u64 = 12
-) -> Vec<DownloadedCandidate> needs { http.Client, loyaltybase_platform_macos.LbPlatformFfi } {
+) -> Vec<DownloadedCandidate> needs { http.Client, loyaltybase_platform.LbPlatformFfi } {
     let reqs: Vec<http.ClientRequest> = []
     let url_list: Vec<str> = []
     let dl_timeout = http.ClientTimeout {
@@ -309,14 +309,14 @@ pub fn download_web_candidates(
             }
             let hash = loyaltybase_core.sha256_hex_bytes(raw)
             if !seen_hashes.insert(move hash) { continue }
-            let prep_res: Result<loyaltybase_core.PreparedImage, loyaltybase_platform_macos.PlatformError> = try {
-                Result.Ok(loyaltybase_platform_macos.prepare_any_image(raw)?)
+            let prep_res: Result<loyaltybase_core.PreparedImage, loyaltybase_platform.PlatformError> = try {
+                Result.Ok(loyaltybase_platform.prepare_any_image(raw)?)
             } catch {
                 e => Result.Err(move e)
             }
             let .Ok(prep) = move prep_res else { continue }
-            let rgba_res: Result<loyaltybase_core.RgbaImage, loyaltybase_platform_macos.PlatformError> = try {
-                Result.Ok(loyaltybase_platform_macos.decode_any_image_rgba(prep.data)?)
+            let rgba_res: Result<loyaltybase_core.RgbaImage, loyaltybase_platform.PlatformError> = try {
+                Result.Ok(loyaltybase_platform.decode_any_image_rgba(prep.data)?)
             } catch {
                 e => Result.Err(move e)
             }

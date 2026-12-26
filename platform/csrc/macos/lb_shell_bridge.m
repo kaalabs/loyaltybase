@@ -390,3 +390,36 @@ void lb_appearance_stop_observing(void) {
         [[LBAppearanceObserver shared] stop];
     }
 }
+
+int32_t lb_list_printers(uint64_t *out_meta, size_t meta_len) {
+    @autoreleasepool {
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        for (NSString *n in [NSPrinter printerNames]) {
+            if (n.length > 0) [names addObject:n];
+        }
+        NSString *defName = [NSPrintInfo sharedPrintInfo].printer.name ?: @"";
+        return lb_shell_return_json(@{ @"default" : defName, @"printers" : names }, out_meta, meta_len);
+    }
+}
+
+int32_t lb_desktop_open_files(
+    const uint8_t *title,
+    size_t title_len,
+    const uint8_t *exts_csv,
+    size_t exts_len,
+    uint64_t *out_meta,
+    size_t meta_len
+) {
+    (void)title; (void)title_len; (void)exts_csv; (void)exts_len; (void)out_meta; (void)meta_len;
+    return -1;
+}
+
+int32_t lb_desktop_open_url(const uint8_t *url, size_t url_len) {
+    (void)url; (void)url_len;
+    return -1;
+}
+
+int32_t lb_desktop_clipboard_read_png(uint64_t *out_meta, size_t meta_len) {
+    (void)out_meta; (void)meta_len;
+    return -1;
+}

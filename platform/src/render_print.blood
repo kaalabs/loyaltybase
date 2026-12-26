@@ -1,4 +1,4 @@
-namespace loyaltybase_platform_macos;
+namespace loyaltybase_platform;
 
 pub struct CardFace {
     pub artwork: loyaltybase_core.RgbaImage
@@ -18,6 +18,21 @@ pub struct PrintPanelOutcome {
     pub printed: bool
     pub selected_template_id: str
     pub error: str
+    pub pdf_path: str = ""
+}
+
+pub struct PrinterListInfo {
+    pub default_printer: str
+    pub printers: Vec<str>
+}
+
+pub struct PrintJobOptions {
+    pub template_id: str = ""
+    pub booklet: bool = false
+    pub paper_width_mm: f64 = 210.0
+    pub paper_height_mm: f64 = 297.0
+    pub printer_name: str = ""
+    pub open_pdf_only: bool = false
 }
 
 priv fn encode_bits_1d(modules: [bool]) -> str {
@@ -167,12 +182,50 @@ pub fn current_printer_ppd() -> PrinterPpdInfo needs { LbPlatformFfi } {
     PrinterPpdInfo { name: name_opt ?? "", printer_type: ptype_opt ?? "", ppd_contents: ppd_opt ?? "" }
 }
 
-/// Presents the native macOS `NSPrintPanel` with the Card Template & Booklet accessory and prints the cards.
+pub fn list_printers() -> PrinterListInfo needs { LbPlatformFfi } {
+    let meta: Vec<u64> = [0, 0]
+    let rc = LbPlatformFfi.list_printers(mut meta)
+    if rc != 0 || meta[0] == 0 {
+        return PrinterListInfo { default_printer: "", printers: [] }
+    }
+    let json = take_c_str(meta[0], meta[1])
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    let def_opt: Option<str> = try { .Some(cur.field("default")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+    let printers: Vec<str> = []
+    let _: Result<(), std.json.Bad> = try {
+        let arr = cur.field("printers")?
+        while arr.next_elem()? is .Some(el) {
+            let p_opt: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
+            if p_opt is .Some(p) {
+                if !p.is_empty() { printers.push(move p) }
+            }
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(move e)
+    }
+    PrinterListInfo { default_printer: def_opt ?? "", printers: move printers }
+}
+
+/// Presents the native macOS `NSPrintPanel` or renders/prints an imposed PDF on Linux.
 pub fn present_print_panel(
     faces: [CardFace],
     initial_template: loyaltybase_core.PrintTemplate
 ) -> PrintPanelOutcome needs { LbPlatformFfi } fails { PlatformError } {
+    present_print_panel_with_options(faces, initial_template, PrintJobOptions {})?
+}
+
+pub fn present_print_panel_with_options(
+    faces: [CardFace],
+    initial_template: loyaltybase_core.PrintTemplate,
+    opts: PrintJobOptions
+) -> PrintPanelOutcome needs { LbPlatformFfi } fails { PlatformError } {
     let templates = loyaltybase_core.PrintTemplate.built_in()
+    let eff_tpl = if opts.template_id.trim().is_empty() {
+        initial_template.clone()
+    } else {
+        loyaltybase_core.PrintTemplate.resolve(.Some(opts.template_id.clone()), templates)
+    }
     let ppd = current_printer_ppd()
     let ppd_opt: Option<str> = if ppd.ppd_contents.is_empty() { .None } else { .Some(ppd.ppd_contents) }
     let name_opt: Option<str> = if ppd.name.is_empty() { .None } else { .Some(ppd.name) }
@@ -182,8 +235,13 @@ pub fn present_print_panel(
     let blob = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
     out.push_str("{")
-    out.push_str("\"initialTemplateId\":"); push_json_str(mut out, initial_template.id)
+    out.push_str("\"initialTemplateId\":"); push_json_str(mut out, eff_tpl.id)
     out.push_str(",\"bwrMM\":${loyaltybase_core.DEFAULT_BAR_WIDTH_REDUCTION_MM}")
+    out.push_str(",\"booklet\":"); out.push_str(if opts.booklet { "true" } else { "false" })
+    out.push_str(",\"paperWidthMM\":${opts.paper_width_mm}")
+    out.push_str(",\"paperHeightMM\":${opts.paper_height_mm}")
+    out.push_str(",\"printerName\":"); push_json_str(mut out, opts.printer_name)
+    out.push_str(",\"openPdfOnly\":"); out.push_str(if opts.open_pdf_only { "true" } else { "false" })
 
     out.push_str(",\"templates\":[")
     for i in 0..templates.len() {
@@ -209,7 +267,7 @@ pub fn present_print_panel(
         let img_len = f.artwork.pixels.len()
         blob.push_bytes(f.artwork.pixels)
         out.push_str("{")
-        push_card_face_fields(mut out, f, initial_template)
+        push_card_face_fields(mut out, f, eff_tpl)
         out.push_str(",\"imgOffset\":${offset}")
         out.push_str(",\"imgLen\":${img_len}")
         out.push_str(",\"imgW\":${f.artwork.width}")
@@ -226,7 +284,8 @@ pub fn present_print_panel(
     let res_json = take_c_str(meta[0], meta[1])
     let cur = std.json.Cursor.new(std.bytes.of_str(res_json))
     let printed = try { cur.field("printed")?.as_bool()? } catch { std.json.Bad { .. } => false }
-    let sel_id = try { cur.field("selectedTemplateId")?.as_str()? } catch { std.json.Bad { .. } => initial_template.id.clone() }
+    let sel_id = try { cur.field("selectedTemplateId")?.as_str()? } catch { std.json.Bad { .. } => eff_tpl.id.clone() }
     let err_opt: Option<str> = try { .Some(cur.field("error")?.as_str()?) } catch { std.json.Bad { .. } => .None }
-    PrintPanelOutcome { printed, selected_template_id: move sel_id, error: err_opt ?? "" }
+    let pdf_opt: Option<str> = try { .Some(cur.field("pdfPath")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+    PrintPanelOutcome { printed, selected_template_id: move sel_id, error: err_opt ?? "", pdf_path: pdf_opt ?? "" }
 }

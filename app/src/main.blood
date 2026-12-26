@@ -100,27 +100,27 @@ priv fn parse_opt_i64(raw: str) -> Option<i64> {
     }
 }
 
-priv fn try_decode_rgba(raw: [u8]) -> Option<loyaltybase_core.RgbaImage> needs { loyaltybase_platform_macos.LbPlatformFfi } {
-    let res: Result<loyaltybase_core.RgbaImage, loyaltybase_platform_macos.PlatformError> = try {
-        Result.Ok(loyaltybase_platform_macos.decode_any_image_rgba(raw)?)
+priv fn try_decode_rgba(raw: [u8]) -> Option<loyaltybase_core.RgbaImage> needs { loyaltybase_platform.LbPlatformFfi } {
+    let res: Result<loyaltybase_core.RgbaImage, loyaltybase_platform.PlatformError> = try {
+        Result.Ok(loyaltybase_platform.decode_any_image_rgba(raw)?)
     } catch { e => Result.Err(move e) }
     res.ok()
 }
 
-priv fn try_prepare_image(raw: [u8]) -> Option<loyaltybase_core.PreparedImage> needs { loyaltybase_platform_macos.LbPlatformFfi } {
-    let res: Result<loyaltybase_core.PreparedImage, loyaltybase_platform_macos.PlatformError> = try {
-        Result.Ok(loyaltybase_platform_macos.prepare_any_image(raw)?)
+priv fn try_prepare_image(raw: [u8]) -> Option<loyaltybase_core.PreparedImage> needs { loyaltybase_platform.LbPlatformFfi } {
+    let res: Result<loyaltybase_core.PreparedImage, loyaltybase_platform.PlatformError> = try {
+        Result.Ok(loyaltybase_platform.prepare_any_image(raw)?)
     } catch { e => Result.Err(move e) }
     res.ok()
 }
 
 priv fn try_render_card(
-    face: loyaltybase_platform_macos.CardFace,
+    face: loyaltybase_platform.CardFace,
     scale: f64,
     tpl: loyaltybase_core.PrintTemplate
-) -> Option<loyaltybase_core.RgbaImage> needs { loyaltybase_platform_macos.LbPlatformFfi } {
-    let res: Result<loyaltybase_core.RgbaImage, loyaltybase_platform_macos.PlatformError> = try {
-        Result.Ok(loyaltybase_platform_macos.render_card_rgba(face, scale, tpl)?)
+) -> Option<loyaltybase_core.RgbaImage> needs { loyaltybase_platform.LbPlatformFfi } {
+    let res: Result<loyaltybase_core.RgbaImage, loyaltybase_platform.PlatformError> = try {
+        Result.Ok(loyaltybase_platform.render_card_rgba(face, scale, tpl)?)
     } catch { e => Result.Err(move e) }
     res.ok()
 }
@@ -149,7 +149,11 @@ priv fn try_owner_login(store: loyaltybase_server.SharedCardStore) -> Option<str
     }
 }
 
-priv fn open_url_quiet(url: str) needs { ui.desktop.Host } {
+priv fn open_url_quiet(url: str) needs { ui.desktop.Host, loyaltybase_platform.LbPlatformFfi } {
+    if std.os.linux() {
+        let _ = loyaltybase_platform.desktop_open_url(url)
+        return
+    }
     let _: Result<(), ui.desktop.Error> = try { Result.Ok(ui.desktop.open_url(url)?) } catch { e => Result.Err(move e) }
 }
 
@@ -185,23 +189,34 @@ priv fn resolve_edge_helper_path() -> str needs { std.sys.Process, std.sys.Fs } 
     let self_opt: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch { std.sys.IoError { .. } => .None }
     let self_exe = self_opt ?? ""
     if !self_exe.is_empty() {
-        // Inside LoyaltyBase.app/Contents/MacOS/LoyaltyBase -> Contents/Helpers/loyaltybase-tsnet-edge
-        let macos_opt: Option<str> = try { Option.Some(std.path.parent(self_exe)?) } catch { NotFound => .None }
-        if macos_opt is .Some(macos_dir) {
-            let contents_opt: Option<str> = try { Option.Some(std.path.parent(macos_dir)?) } catch { NotFound => .None }
-            if contents_opt is .Some(contents_dir) {
-                let bundled = std.path.join(std.path.join(contents_dir, "Helpers"), "loyaltybase-tsnet-edge")
-                if (try { std.sys.Fs.exists(bundled)? } catch { std.sys.IoError { .. } => false }) {
-                    return bundled
+        let bin_opt: Option<str> = try { Option.Some(std.path.parent(self_exe)?) } catch { NotFound => .None }
+        if bin_opt is .Some(bin_dir) {
+            let parent_opt: Option<str> = try { Option.Some(std.path.parent(bin_dir)?) } catch { NotFound => .None }
+            if parent_opt is .Some(parent_dir) {
+                // macOS bundle: Contents/MacOS/LoyaltyBase -> Contents/Helpers/loyaltybase-tsnet-edge
+                let mac_bundled = std.path.join(std.path.join(parent_dir, "Helpers"), "loyaltybase-tsnet-edge")
+                if (try { std.sys.Fs.exists(mac_bundled)? } catch { std.sys.IoError { .. } => false }) {
+                    return mac_bundled
+                }
+                // Linux FHS/Arch install: /usr/bin/loyaltybase -> /usr/lib/loyaltybase/loyaltybase-tsnet-edge
+                let linux_bundled = std.path.join(std.path.join(std.path.join(parent_dir, "lib"), "loyaltybase"), "loyaltybase-tsnet-edge")
+                if (try { std.sys.Fs.exists(linux_bundled)? } catch { std.sys.IoError { .. } => false }) {
+                    return linux_bundled
                 }
             }
+        }
+    }
+    if std.os.linux() {
+        let sys_linux = "/usr/lib/loyaltybase/loyaltybase-tsnet-edge"
+        if (try { std.sys.Fs.exists(sys_linux)? } catch { std.sys.IoError { .. } => false }) {
+            return sys_linux
         }
     }
     let dev = ".build/helpers/loyaltybase-tsnet-edge"
     if (try { std.sys.Fs.exists(dev)? } catch { std.sys.IoError { .. } => false }) {
         return dev
     }
-    "Contents/Helpers/loyaltybase-tsnet-edge"
+    if std.os.linux() { "/usr/lib/loyaltybase/loyaltybase-tsnet-edge" } else { "Contents/Helpers/loyaltybase-tsnet-edge" }
 }
 
 priv fn detect_remote_access_build(helper_path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -247,7 +262,7 @@ priv linear struct JobWorkerBundle {
 
 priv fn run_job_worker_slot(
     move slot: std.sync.Shared<std.sync.Mutex<Option<JobWorkerBundle>>>
-) needs { std.os.Libc, http.Client, loyaltybase_platform_macos.LbPlatformFfi } {
+) needs { std.os.Libc, http.Client, loyaltybase_platform.LbPlatformFfi } {
     let opt = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s, .None) }
     std.sync.Shared.release_mutex_with(move slot) { move s =>
         match move s {
@@ -697,6 +712,31 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
             s.confirm_delete = false
             .None
         }
+        .PrintDialogSelectTemplate { id } => {
+            s.print_dialog.template_id = move id
+            s.print_dialog.status_message = .None
+            .None
+        }
+        .PrintDialogToggleBooklet => {
+            s.print_dialog.booklet = !s.print_dialog.booklet
+            s.print_dialog.status_message = .None
+            .None
+        }
+        .PrintDialogSelectPaper { idx } => {
+            s.print_dialog.paper_idx = idx
+            s.print_dialog.status_message = .None
+            .None
+        }
+        .PrintDialogSelectPrinter { idx } => {
+            s.print_dialog.selected_printer_idx = idx
+            s.print_dialog.status_message = .None
+            .None
+        }
+        .PrintDialogClose => {
+            s.print_dialog.open = false
+            s.print_dialog.status_message = .None
+            .None
+        }
         .OpenNewCard => {
             open_new_editor_state(mut s)
             .None
@@ -882,9 +922,9 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
     }
 }
 
-priv fn sync_status_bar(s: AppState, wake_write_fd: i32) needs { loyaltybase_platform_macos.LbPlatformFfi } {
+priv fn sync_status_bar(s: AppState, wake_write_fd: i32) needs { loyaltybase_platform.LbPlatformFfi } {
     if !s.remote_access_enabled_build {
-        loyaltybase_platform_macos.set_status_bar(false, loyaltybase_platform_macos.StatusBarState {
+        loyaltybase_platform.set_status_bar(false, loyaltybase_platform.StatusBarState {
             symbol: "creditcard", summary: "", endpoint_url: "", is_running: false, needs_login: false, https_disabled: false, is_enabled: false, can_serve: false
         }, wake_write_fd)
         return
@@ -898,7 +938,7 @@ priv fn sync_status_bar(s: AppState, wake_write_fd: i32) needs { loyaltybase_pla
         .Failed { .. } => ("exclamationmark.triangle.fill", "LoyaltyBase Server: Error", "", false, false, false)
         .Stopped => ("creditcard", "LoyaltyBase Server: Stopped", "", false, false, false)
     }
-    loyaltybase_platform_macos.set_status_bar(s.prefs.show_menu_bar_extra, loyaltybase_platform_macos.StatusBarState {
+    loyaltybase_platform.set_status_bar(s.prefs.show_menu_bar_extra, loyaltybase_platform.StatusBarState {
         symbol: sym
         summary: sum
         endpoint_url: move ep
@@ -914,7 +954,7 @@ priv fn sync_window_textures(
     mut runner: ui.app.Runner<WinId, Msg>,
     mut s: AppState,
     store: loyaltybase_server.SharedCardStore
-) needs { ui.WindowHost, std.sys.Fs, loyaltybase_platform_macos.LbPlatformFfi } {
+) needs { ui.WindowHost, std.sys.Fs, loyaltybase_platform.LbPlatformFfi } {
     // 1. Main window detail preview & thumbnails
     if s.main_open && (s.thumbs_dirty || s.detail_dirty) {
         let cards_snap = s.cards.clone()
@@ -930,7 +970,7 @@ priv fn sync_window_textures(
                     let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option.None }
                     if raw_opt is .Some(raw) {
                         if try_decode_rgba(raw) is .Some(art) {
-                            let face = loyaltybase_platform_macos.CardFace {
+                            let face = loyaltybase_platform.CardFace {
                                 artwork: move art
                                 member_name: card.member_name.clone()
                                 expiry_display: card.expiry_display()
@@ -995,7 +1035,7 @@ priv fn sync_window_textures(
                     let exp: Option<str> = if s.editor.model.draft.expiry_month is .Some(m) && s.editor.model.draft.expiry_year is .Some(y) {
                         .Some(loyaltybase_core.expiry_display(m, y))
                     } else { .None }
-                    let face = loyaltybase_platform_macos.CardFace {
+                    let face = loyaltybase_platform.CardFace {
                         artwork: art.clone()
                         member_name: s.editor.model.draft.member_name.clone()
                         expiry_display: move exp
@@ -1060,7 +1100,7 @@ priv fn sync_window_textures(
             if s.camera.review_dirty {
                 if s.camera.review_artwork is .Some(art) {
                     let num = if !s.camera.review_barcodes.is_empty() { s.camera.review_barcodes[0].clone() } else { "" }
-                    let face = loyaltybase_platform_macos.CardFace {
+                    let face = loyaltybase_platform.CardFace {
                         artwork: art.clone()
                         member_name: ""
                         expiry_display: .None
@@ -1129,7 +1169,7 @@ pub fn main() -> u8 {
         ui.WindowHost,
         ui.desktop.Host.Live,
         ui.desktop.CredentialHost.Live,
-        loyaltybase_platform_macos.LbPlatformFfi,
+        loyaltybase_platform.LbPlatformFfi,
         loyaltybase_server.PosixServerFfi,
     } {
         std.sys.Process.ignore_sigpipe()
@@ -1210,7 +1250,7 @@ pub fn main() -> u8 {
             .None => ""
         }
 
-        let init_system_dark = loyaltybase_platform_macos.system_is_dark_mode()
+        let init_system_dark = loyaltybase_platform.system_is_dark_mode()
 
         let state = AppState {
             main_open: true
@@ -1251,9 +1291,9 @@ pub fn main() -> u8 {
 
             let runner = ui.app.Runner.open<WinId, Msg>()
             defer runner.close()
-            loyaltybase_platform_macos.start_observing_appearance(wake_write_raw)
-            defer loyaltybase_platform_macos.stop_observing_appearance()
-            state.system_is_dark = loyaltybase_platform_macos.system_is_dark_mode()
+            loyaltybase_platform.start_observing_appearance(wake_write_raw)
+            defer loyaltybase_platform.stop_observing_appearance()
+            state.system_is_dark = loyaltybase_platform.system_is_dark_mode()
             if remote_build && state.prefs.remote_access_enabled {
                 runner.set_quit_policy(.Explicit)
             } else {
@@ -1343,14 +1383,34 @@ pub fn main() -> u8 {
                             }
                         }
                         .PrintSelected => {
+                            if std.os.linux() {
+                                let pinfo = loyaltybase_platform.list_printers()
+                                let def_idx: u64 = 0
+                                for i in 0..pinfo.printers.len() {
+                                    if pinfo.printers[i] == pinfo.default_printer {
+                                        def_idx = i
+                                        break
+                                    }
+                                }
+                                s.print_dialog = PrintDialogState {
+                                    open: true
+                                    template_id: s.prefs.selected_print_template_id.clone()
+                                    booklet: false
+                                    paper_idx: 0
+                                    printers: move pinfo.printers
+                                    selected_printer_idx: def_idx
+                                    status_message: .None
+                                }
+                                return
+                            }
                             let sel = s.selected_cards()
-                            let faces: Vec<loyaltybase_platform_macos.CardFace> = []
+                            let faces: Vec<loyaltybase_platform.CardFace> = []
                             for c in sel {
                                 let path = store.with { mut st => st.image_path(c.image_filename) }
                                 let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
                                 if raw_opt is .Some(raw) {
                                     if try_decode_rgba(raw) is .Some(art) {
-                                        faces.push(loyaltybase_platform_macos.CardFace {
+                                        faces.push(loyaltybase_platform.CardFace {
                                             artwork: move art
                                             member_name: c.member_name.clone()
                                             expiry_display: c.expiry_display()
@@ -1362,8 +1422,8 @@ pub fn main() -> u8 {
                             }
                             if !faces.is_empty() {
                                 let init_tpl = s.selected_print_template()
-                                let out_res: Result<loyaltybase_platform_macos.PrintPanelOutcome, loyaltybase_platform_macos.PlatformError> = try {
-                                    Result.Ok(loyaltybase_platform_macos.present_print_panel(faces, init_tpl)?)
+                                let out_res: Result<loyaltybase_platform.PrintPanelOutcome, loyaltybase_platform.PlatformError> = try {
+                                    Result.Ok(loyaltybase_platform.present_print_panel(faces, init_tpl)?)
                                 } catch { e => Result.Err(move e) }
                                 if out_res is .Ok(out) {
                                     if !out.selected_template_id.is_empty() {
@@ -1374,20 +1434,84 @@ pub fn main() -> u8 {
                                 }
                             }
                         }
-                        .EditorPickFile => {
-                            let opts = ui.desktop.OpenFileOptions {
-                                title: .Some("Choose Card Image")
-                                allowed_extensions: ["png", "jpg", "jpeg", "webp", "heic", "tif", "tiff", "gif", "pdf"]
+                        .PrintDialogRun { open_pdf_only } => {
+                            let sel = s.selected_cards()
+                            let faces: Vec<loyaltybase_platform.CardFace> = []
+                            for c in sel {
+                                let path = store.with { mut st => st.image_path(c.image_filename) }
+                                let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+                                if raw_opt is .Some(raw) {
+                                    if try_decode_rgba(raw) is .Some(art) {
+                                        faces.push(loyaltybase_platform.CardFace {
+                                            artwork: move art
+                                            member_name: c.member_name.clone()
+                                            expiry_display: c.expiry_display()
+                                            display_number: c.display_number()
+                                            template: c.template
+                                        })
+                                    }
+                                }
                             }
-                            let paths_res: Result<Option<Vec<str>>, ui.desktop.Error> = try {
-                                Result.Ok(ui.desktop.open_files(opts)?)
-                            } catch { e => Result.Err(move e) }
-                            if paths_res is .Ok(.Some(paths)) {
+                            if !faces.is_empty() {
+                                let cur_tpl = loyaltybase_core.PrintTemplate.resolve(.Some(s.print_dialog.template_id.clone()), loyaltybase_core.PrintTemplate.built_in())
+                                let (pw, ph): (f64, f64) = if s.print_dialog.paper_idx == 1 { (215.9, 279.4) } else { (210.0, 297.0) }
+                                let pr_name = if s.print_dialog.selected_printer_idx < s.print_dialog.printers.len() {
+                                    s.print_dialog.printers[s.print_dialog.selected_printer_idx].clone()
+                                } else { "" }
+                                let opts = loyaltybase_platform.PrintJobOptions {
+                                    template_id: cur_tpl.id.clone()
+                                    booklet: cur_tpl.supports_booklet() && s.print_dialog.booklet
+                                    paper_width_mm: pw
+                                    paper_height_mm: ph
+                                    printer_name: move pr_name
+                                    open_pdf_only
+                                }
+                                let out_res: Result<loyaltybase_platform.PrintPanelOutcome, loyaltybase_platform.PlatformError> = try {
+                                    Result.Ok(loyaltybase_platform.present_print_panel_with_options(faces, cur_tpl, opts)?)
+                                } catch { e => Result.Err(move e) }
+                                match move out_res {
+                                    .Ok(out) => {
+                                        if !out.selected_template_id.is_empty() {
+                                            s.prefs.selected_print_template_id = out.selected_template_id
+                                            save_preferences(s.app_dir, s.prefs)
+                                            s.detail_dirty = true
+                                        }
+                                        if !out.error.is_empty() {
+                                            s.print_dialog.status_message = .Some(out.error)
+                                        } else if open_pdf_only {
+                                            s.print_dialog.status_message = .Some("Opened print-ready PDF: ${out.pdf_path}")
+                                        } else {
+                                            s.print_dialog.open = false
+                                        }
+                                    }
+                                    .Err(_) => {
+                                        s.print_dialog.status_message = .Some("Could not generate print output.")
+                                    }
+                                }
+                            }
+                        }
+                        .EditorPickFile => {
+                            let picked_paths: Option<Vec<str>> = if std.os.linux() {
+                                loyaltybase_platform.desktop_open_files("Choose Card Image", "png,jpg,jpeg,webp,gif,tif,tiff")
+                            } else {
+                                let opts = ui.desktop.OpenFileOptions {
+                                    title: .Some("Choose Card Image")
+                                    allowed_extensions: ["png", "jpg", "jpeg", "webp", "heic", "tif", "tiff", "gif", "pdf"]
+                                }
+                                let paths_res: Result<Option<Vec<str>>, ui.desktop.Error> = try {
+                                    Result.Ok(ui.desktop.open_files(opts)?)
+                                } catch { e => Result.Err(move e) }
+                                match move paths_res {
+                                    .Ok(p) => move p
+                                    .Err(_) => .None
+                                }
+                            }
+                            if picked_paths is .Some(paths) {
                                 if !paths.is_empty() {
                                     let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(paths[0])?) } catch { std.sys.IoError { .. } => .None }
                                     if raw_opt is .Some(raw) {
                                         if try_decode_rgba(raw) is .Some(img) {
-                                            if loyaltybase_platform_macos.extract_card_from_photo(img) is .Some(cap) {
+                                            if loyaltybase_platform.extract_card_from_photo(img) is .Some(cap) {
                                                 if cap.artwork.encode_png() is .Some(png) {
                                                     s.editor.model.chosen = .Some(loyaltybase_core.PreparedImage { data: move png, file_extension: "png" })
                                                 }
@@ -1423,10 +1547,18 @@ pub fn main() -> u8 {
                             }
                         }
                         .EditorPasteImage => {
-                            let png_res: Result<Option<Vec<u8>>, ui.desktop.Error> = try {
-                                Result.Ok(ui.desktop.clipboard_read_png()?)
-                            } catch { e => Result.Err(move e) }
-                            if png_res is .Ok(.Some(png)) {
+                            let png_opt: Option<Vec<u8>> = if std.os.linux() {
+                                loyaltybase_platform.desktop_clipboard_read_png()
+                            } else {
+                                let png_res: Result<Option<Vec<u8>>, ui.desktop.Error> = try {
+                                    Result.Ok(ui.desktop.clipboard_read_png()?)
+                                } catch { e => Result.Err(move e) }
+                                match move png_res {
+                                    .Ok(p) => move p
+                                    .Err(_) => .None
+                                }
+                            }
+                            if png_opt is .Some(png) {
                                 if try_decode_rgba(png) is .Some(img) {
                                     s.editor.model.chosen = .Some(loyaltybase_core.PreparedImage { data: move png, file_extension: "png" })
                                     s.editor.chosen_rgba = .Some(move img)
@@ -1437,9 +1569,9 @@ pub fn main() -> u8 {
                         .EditorOpenCamera => {
                             s.camera = CameraWindowState {}
                             s.camera.open = true
-                            s.camera.devices = loyaltybase_platform_macos.camera_list_devices()
+                            s.camera.devices = loyaltybase_platform.camera_list_devices()
                             let pref: Option<str> = if s.prefs.camera_scanner_device_id.is_empty() { .None } else { .Some(s.prefs.camera_scanner_device_id.clone()) }
-                            loyaltybase_platform_macos.camera_start(pref, wake_write_raw)
+                            loyaltybase_platform.camera_start(pref, wake_write_raw)
                         }
                         .EditorStartSearch => {
                             let kr_opt = resolve_effective_gemini_key()
@@ -1541,18 +1673,18 @@ pub fn main() -> u8 {
                             }
                         }
                         .CloseCamera => {
-                            loyaltybase_platform_macos.camera_stop()
+                            loyaltybase_platform.camera_stop()
                             s.camera.open = false
                         }
                         .CameraSelectDevice { id } => {
                             s.prefs.camera_scanner_device_id = id.clone()
                             save_preferences(s.app_dir, s.prefs)
                             s.camera.active_device_id = id.clone()
-                            loyaltybase_platform_macos.camera_select_device(id)
+                            loyaltybase_platform.camera_select_device(id)
                         }
                         .CameraManualCapture => {
                             if s.camera.live_rgba is .Some(frame) {
-                                if loyaltybase_platform_macos.extract_card_from_photo(frame) is .Some(cap) {
+                                if loyaltybase_platform.extract_card_from_photo(frame) is .Some(cap) {
                                     s.camera.review_artwork = .Some(move cap.artwork)
                                     s.camera.review_rectified = .Some(move cap.rectified_card)
                                     if !s.camera.artwork_only {
@@ -1565,7 +1697,7 @@ pub fn main() -> u8 {
                                 } else {
                                     s.camera.review_artwork = .Some(frame.clone())
                                     s.camera.review_rectified = .Some(frame.clone())
-                                    let codes = loyaltybase_platform_macos.vision_locate_barcodes(frame)
+                                    let codes = loyaltybase_platform.vision_locate_barcodes(frame)
                                     if !s.camera.artwork_only && !codes.is_empty() {
                                         s.camera.review_barcodes = [codes[0].payload.clone()]
                                         s.camera.review_template = codes[0].template
@@ -1619,17 +1751,17 @@ pub fn main() -> u8 {
                                 }
                                 s.editor.chosen_preview_dirty = true
                             }
-                            loyaltybase_platform_macos.camera_stop()
+                            loyaltybase_platform.camera_stop()
                             s.camera.open = false
                         }
                         .CameraTick => {
                             if s.camera.open && s.camera.review_artwork is .None {
-                                let cs = loyaltybase_platform_macos.camera_poll_state()
+                                let cs = loyaltybase_platform.camera_poll_state()
                                 s.camera.availability = cs.availability
                                 if cs.active_device is .Some(d) {
                                     s.camera.active_device_id = d.id
                                 }
-                                if loyaltybase_platform_macos.camera_copy_latest_frame(s.camera.last_seq) is .Some(fr) {
+                                if loyaltybase_platform.camera_copy_latest_frame(s.camera.last_seq) is .Some(fr) {
                                     s.camera.last_seq = fr.sequence
                                     s.camera.live_rgba = .Some(move fr.image)
                                     s.camera.live_dirty = true
@@ -1656,7 +1788,7 @@ pub fn main() -> u8 {
                             s.has_gemini_key = kr is .Some(_)
                             s.settings.gemini_status = match move err {
                                 .Some(e) => .Some(move e)
-                                .None => .Some(if s.settings.gemini_key_field.value.trim().is_empty() { "Key removed." } else { "Saved to Keychain." })
+                                .None => .Some(if s.settings.gemini_key_field.value.trim().is_empty() { "Key removed." } else { "Saved to ${secret_storage_label()}." })
                             }
                         }
                         .SettingsPickVisionModel { idx } => {
@@ -1711,7 +1843,7 @@ pub fn main() -> u8 {
                             let err = keychain_save(TAILSCALE_AUTHKEY_ACCOUNT, s.settings.auth_key_field.value)
                             s.settings.auth_key_status = match move err {
                                 .Some(e) => .Some(move e)
-                                .None => .Some(if s.settings.auth_key_field.value.trim().is_empty() { "Auth key removed." } else { "Auth key saved to Keychain." })
+                                .None => .Some(if s.settings.auth_key_field.value.trim().is_empty() { "Auth key removed." } else { "Auth key saved to ${secret_storage_label()}." })
                             }
                         }
                         .SettingsRestartServer => {
@@ -1781,26 +1913,26 @@ pub fn main() -> u8 {
                         }
                         .WakeInbox => {
                             drain_pipe(wake_read_raw)
-                            // 0. Sync macOS system appearance for System theme mode
-                            let next_dark = loyaltybase_platform_macos.system_is_dark_mode()
+                            // 0. Sync system appearance for System theme mode
+                            let next_dark = loyaltybase_platform.system_is_dark_mode()
                             if next_dark != s.system_is_dark {
                                 s.system_is_dark = next_dark
                             }
                             // 1. Drain status bar menu clicks
                             while true {
-                                match loyaltybase_platform_macos.pop_status_bar_action() {
+                                match loyaltybase_platform.pop_status_bar_action() {
                                     .None => break
                                     .OpenMain => {
                                         s.main_open = true
-                                        loyaltybase_platform_macos.activate_app()
+                                        loyaltybase_platform.activate_app()
                                     }
                                     .OpenSettings => {
                                         s.settings.open = true
-                                        loyaltybase_platform_macos.activate_app()
+                                        loyaltybase_platform.activate_app()
                                     }
                                     .PairDevice => {
                                         cmds.send(Msg.OpenPairDevice)
-                                        loyaltybase_platform_macos.activate_app()
+                                        loyaltybase_platform.activate_app()
                                     }
                                     .ToggleServe => cmds.send(Msg.SettingsToggleRemoteAccess)
                                     .OpenLoginUrl => {
@@ -1939,7 +2071,7 @@ pub fn main() -> u8 {
                 }
             }
 
-            loyaltybase_platform_macos.camera_stop()
+            loyaltybase_platform.camera_stop()
             sup.terminate_child_now()
             sup.request_shutdown()
             let _ = job_sink.try_send(.Shutdown)

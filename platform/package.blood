@@ -1,0 +1,67 @@
+Package {
+    name: "loyaltybase_platform"
+    src: "src"
+    caps: [.Fs, .Clock, .Random, .Env, .Stdio]
+    ffi: Ffi {
+        symbols: ["lb_*"]
+        common: Link {
+            include_dirs: ["csrc"]
+        }
+        macos: Link {
+            c_sources: [
+                "csrc/macos/lb_vision_bridge.m"
+                "csrc/macos/lb_render_print_bridge.m"
+                "csrc/macos/lb_camera_bridge.m"
+                "csrc/macos/lb_shell_bridge.m"
+            ]
+            include_dirs: ["csrc"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: [
+                "AppKit"
+                "AVFoundation"
+                "CoreGraphics"
+                "CoreImage"
+                "CoreMedia"
+                "CoreText"
+                "CoreVideo"
+                "Foundation"
+                "ImageIO"
+                "UniformTypeIdentifiers"
+                "Vision"
+                "ApplicationServices"
+            ]
+        }
+        linux: Link {
+            c_sources: [
+                "csrc/linux/lb_vision_bridge_linux.c"
+                "csrc/linux/lb_render_print_bridge_linux.c"
+                "csrc/linux/lb_camera_bridge_linux.c"
+                "csrc/linux/lb_shell_bridge_linux.c"
+            ]
+            include_dirs: ["csrc", "csrc/linux"]
+            c_flags: [
+                "-std=c11"
+                "-D_POSIX_C_SOURCE=200809L"
+                "-I/usr/include/cairo"
+                "-I/usr/include/pango-1.0"
+                "-I/usr/include/glib-2.0"
+                "-I/usr/lib/glib-2.0/include"
+                "-I/usr/include/harfbuzz"
+                "-I/usr/include/freetype2"
+            ]
+            libs: [
+                "cairo"
+                "pangocairo-1.0"
+                "pango-1.0"
+                "gobject-2.0"
+                "glib-2.0"
+                "zbar"
+                "m"
+                "pthread"
+            ]
+        }
+    }
+    deps: [
+        Dep { name: "loyaltybase_core", source: .Path { path: "../core" }, caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
+    ]
+}

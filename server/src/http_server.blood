@@ -405,6 +405,13 @@ priv fn handle_client_fd(
             let _: Result<(), std.os.Errno> = try { Result.Ok(std.os.write_all(fd, wire)?) } catch { e => Result.Err(e) }
         }
         .Sse { initial_revision, device_id } => {
+            // Subscribe before sending HTTP headers so no live revision or revocation event can be missed.
+            let (sub_id, ch) = broadcaster.subscribe(.Some(move device_id))
+            defer {
+                broadcaster.unsubscribe(sub_id)
+                std.sync.Channel.release(move ch)
+            }
+
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\nX-Accel-Buffering: no\r\n\r\n"
             let ok_head = try { std.os.write_all(fd, std.bytes.of_str(head))?; true } catch { std.os.Errno { .. } => false }
             if !ok_head { return }
@@ -412,12 +419,6 @@ priv fn handle_client_fd(
             let init_ev = "event: revision\ndata: ${loyaltybase_core.encode_revision_event_json(initial_revision)}\n\n"
             let ok_init = try { std.os.write_all(fd, std.bytes.of_str(init_ev))?; true } catch { std.os.Errno { .. } => false }
             if !ok_init { return }
-
-            let (sub_id, ch) = broadcaster.subscribe(.Some(move device_id))
-            defer {
-                broadcaster.unsubscribe(sub_id)
-                std.sync.Channel.release(move ch)
-            }
 
             let safe_ka = if keepalive_ns < 50_000_000 { 50_000_000u64 } else { keepalive_ns }
             while !is_flag_set(stop) {

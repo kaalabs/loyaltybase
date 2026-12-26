@@ -1,7 +1,7 @@
 Workspace {
     members: [
         "core"
-        "platform-macos"
+        "platform"
         "server"
         "app"
     ]

@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "loyaltybase_core", source: .Path { path: "../core" }, caps: [.Fs, .Clock, .Random, .Env, .Stdio] }
-        Dep { name: "loyaltybase_platform_macos", source: .Path { path: "../platform-macos" }, caps: [.Fs, .Clock, .Random, .Env, .Stdio], allow_ffi: true }
+        Dep { name: "loyaltybase_platform", source: .Path { path: "../platform" }, caps: [.Fs, .Clock, .Random, .Env, .Stdio], allow_ffi: true }
         Dep { name: "loyaltybase_server", source: .Path { path: "../server" }, caps: [.Fs, .Clock, .Random, .Env, .Stdio, .Net, .Process, .Scheduler], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }

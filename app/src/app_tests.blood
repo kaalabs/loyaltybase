@@ -76,7 +76,7 @@ test "theme mode resolution, serialization, and system appearance updates" {
 }
 
 test "keychain adapter save, read, and delete with Memory credential host" {
-    provide { std.sys.Host, ui.desktop.CredentialHost.Memory } {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, loyaltybase_server.PosixServerFfi } {
         assert keychain_read(GEMINI_KEY_ACCOUNT) is .None
         assert keychain_save(GEMINI_KEY_ACCOUNT, "AIza-test-key-123") is .None
         assert keychain_read(GEMINI_KEY_ACCOUNT) == .Some("AIza-test-key-123")
@@ -177,7 +177,7 @@ test "headless UI layout and render pass across all 5 macOS windows" {
     assert lib_shell.quads > 0
     assert lib_shell.runs > 0
     if lib_scene.rect_of(ui.key("lib_stack").child("lib_root").child("toolbar").child("app_title")) is .Some(r) {
-        assert r.x >= MAC_TRAFFIC_LIGHTS_INSET
+        assert r.x >= toolbar_leading_inset()
         assert r.y > 0.0 && r.y + r.h <= MAC_TOOLBAR_HEIGHT
     } else {
         assert false
@@ -292,7 +292,7 @@ test "headless UI layout and render pass across all 5 macOS windows" {
     assert ed_scene.node_count() > 10
     assert ed_shell.quads > 0
     if ed_scene.rect_of(ui.key("ed_root").child("ed_top").child("ed_title")) is .Some(r) {
-        assert r.x >= MAC_TRAFFIC_LIGHTS_INSET
+        assert r.x >= toolbar_leading_inset()
     } else {
         assert false
     }
@@ -359,7 +359,7 @@ test "headless UI layout and render pass across all 5 macOS windows" {
     assert cam_scene.node_count() > 5
     assert cam_shell.quads > 0
     if cam_scene.rect_of(ui.key("cam_root").child("cam_hdr").child("cam_title")) is .Some(r) {
-        assert r.x >= MAC_TRAFFIC_LIGHTS_INSET
+        assert r.x >= toolbar_leading_inset()
     } else {
         assert false
     }
@@ -370,7 +370,7 @@ test "headless UI layout and render pass across all 5 macOS windows" {
     let _ = set_scene.step_outline_with(state, mut set_shell, ui.OutlineText {}, draw_settings_window)
     assert set_scene.node_count() > 10
     if set_scene.rect_of(ui.key("set_stack").child("set_root").child("set_hdr").child("set_title")) is .Some(r) {
-        assert r.x >= MAC_TRAFFIC_LIGHTS_INSET
+        assert r.x >= toolbar_leading_inset()
     } else {
         assert false
     }
@@ -389,7 +389,7 @@ test "headless UI layout and render pass across all 5 macOS windows" {
     assert pair_scene.node_count() > 5
     assert pair_shell.runs > 0
     if pair_scene.rect_of(ui.key("pair_root").child("pair_hdr").child("pair_title")) is .Some(r) {
-        assert r.x >= MAC_TRAFFIC_LIGHTS_INSET
+        assert r.x >= toolbar_leading_inset()
     } else {
         assert false
     }

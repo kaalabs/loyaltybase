@@ -5,14 +5,15 @@
 <h1 align="center">LoyaltyBase</h1>
 
 <p align="center">
-  A native macOS loyalty card manager for scanning, designing, printing, and privately syncing barcode and QR code cards.
+  A native macOS and Linux (Omarchy / Arch) loyalty card manager for scanning, designing, printing, and privately syncing barcode and QR code cards.
 </p>
 
 <p align="center">
   <a href="https://github.com/kaalabs/loyaltybase/releases/latest">
     <img src="https://img.shields.io/github/v/release/kaalabs/loyaltybase?sort=semver" alt="Latest Release">
   </a>
-  <img src="https://img.shields.io/badge/platform-macOS%2015%2B%20(Apple%20Silicon)-blue" alt="Platform: macOS 15+ Apple Silicon">
+  <img src="https://img.shields.io/badge/macOS-15%2B%20(Apple%20Silicon)-blue" alt="Platform: macOS 15+ Apple Silicon">
+  <img src="https://img.shields.io/badge/Linux-Omarchy%20%2F%20Arch%20(x86__64)-1793d1" alt="Platform: Linux Omarchy / Arch x86_64">
   <img src="https://img.shields.io/badge/written%20in-Blood-crimson" alt="Written in Blood">
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/license-GPL--3.0-green" alt="License: GPL-3.0">
@@ -43,22 +44,24 @@
 
 ## Overview
 
-**LoyaltyBase** helps you digitize physical and digital loyalty cards on macOS, restore or generate crisp full-bleed card artwork, print accurately sized cards or nested A4 pocket booklets with scannable barcodes and QR codes, and optionally sync your card library privately to iOS over your own Tailscale tailnet — with no third-party cloud database.
+**LoyaltyBase** helps you digitize physical and digital loyalty cards on **macOS** and **Linux / Omarchy (Arch Linux + Hyprland/Wayland)**, restore or generate crisp full-bleed card artwork, print accurately sized cards or nested A4 pocket booklets with scannable barcodes and QR codes, and optionally sync your card library privately to iOS over your own Tailscale tailnet — with no third-party cloud database.
 
-The macOS app, core domain library, barcode/QR encoders, print imposition engine, SQLite store, and sync server are written in [Blood](https://github.com/anomalyco/blood) with thin native Objective-C/AppKit bridges for macOS Vision, ImageIO, CoreGraphics/CoreText, AVFoundation, and `NSPrintPanel`.
+The desktop application, core domain library, barcode/QR encoders, print imposition engine, SQLite store, and sync server are written in [Blood](https://github.com/anomalyco/blood) with thin native platform bridges:
+- **macOS:** Metal + AppKit (`pkg/ui`), Apple Vision, ImageIO, CoreGraphics/CoreText, AVFoundation, and `NSPrintPanel`.
+- **Linux / Omarchy:** Native Wayland/X11 + Vulkan/wgpu (`pkg/ui`), HarfBuzz/FreeType/Fontconfig, Cairo/Pango vector card & PDF/CUPS printing, ZBar barcode/QR decoding, V4L2 camera capture, and live Omarchy theme tracking (`~/.config/omarchy/current/theme/`).
 
 ---
 
 ## Features
 
-### Card Library & Native macOS UI
-- **Dark, Light & System Appearance**: Automatically follows macOS system appearance in real time or lets you force Light or Dark mode across all windows.
-- **Fast Organization**: Drag-and-drop card reordering (with native macOS reorder handles), multi-card selection (`⌘`-click, `⇧`-click, `⇧↑`/`⇧↓`), and full keyboard arrow navigation with automatic sidebar scrolling.
+### Card Library & Native Desktop UI
+- **Dark, Light & System Appearance**: Automatically follows macOS system appearance or your active **Omarchy** / Freedesktop desktop theme in real time, or lets you force Light or Dark mode across all windows.
+- **Fast Organization**: Drag-and-drop card reordering (with native reorder handles), multi-card selection (`⌘`/`Ctrl`-click, `⇧`-click, `⇧↑`/`⇧↓`), and full keyboard arrow navigation with automatic sidebar scrolling.
 - **1D Barcode & QR Code Templates**: Pure-Blood **EAN-13**, **Code 128**, and **ISO 18004 QR Code** encoders with live print-accurate previews and barcode density warnings.
 
 ### Camera Scanning & Photo Import
-- **Live Camera Card Scanner**: Uses AVFoundation and Apple Vision to detect card outlines, rectify perspective, and decode barcodes or QR codes directly from your Mac camera (including two-sided front-artwork + back-barcode capture).
-- **Photo Rectification**: Import or paste a photo of a physical card to automatically rectify artwork and extract card numbers.
+- **Live Camera Card Scanner**: Uses AVFoundation + Apple Vision on macOS and V4L2 + ZBar on Linux to capture cards and decode barcodes or QR codes directly from your camera (including two-sided front-artwork + back-barcode capture).
+- **Photo Rectification**: Import or paste a photo of a physical card to extract artwork and card numbers.
 
 ### Google Gemini AI & Artwork Studio *(Optional)*
 - **Google-Grounded Web Artwork Search**: Discovers official brand card graphics in a single Google Search-grounded Gemini pass (`gemini-4-hydrogen` default) with clickable grounding chips.
@@ -71,8 +74,8 @@ The macOS app, core domain library, barcode/QR encoders, print imposition engine
   - **Full-Sheet Compact** — `75.0 × 47.3 mm` with crop marks
   - **Full-Sheet Standard (ID-1)** — `85.6 × 53.98 mm` (standard credit-card size) with crop marks
   - **Pocket Page** — `90.0 × 140.0 mm` (3 cards per page, `64.0 × 40.36 mm` each)
-- **Nested A4 Booklet Imposition**: Prints multi-card pocket booklets with automatic page layout, crop marks, and native `NSPrintPanel` template/booklet accessory controls.
-- **Print-Grade Rendering**: CoreGraphics/CoreText rendering with printer PPD awareness and barcode eligibility checks.
+- **Nested A4 Booklet Imposition**: Prints multi-card pocket booklets with automatic page layout, crop marks, native `NSPrintPanel` template/booklet accessory controls on macOS, and a built-in Print & Vector PDF modal with CUPS printing on Linux.
+- **Print-Grade Rendering**: CoreGraphics/CoreText (macOS) and Cairo/PangoCairo vector PDF (Linux) rendering with printer PPD awareness and barcode eligibility checks.
 
 ### Private Remote Access & iOS Companion Sync *(Optional)*
 - **Embedded Tailscale Node**: Runs a private built-in Tailscale edge (`loyaltybase-tsnet-edge`) over HTTPS with WhoIs identity verification — no public ports required.
@@ -89,13 +92,14 @@ The macOS app, core domain library, barcode/QR encoders, print imposition engine
 ## Requirements
 
 ### Running LoyaltyBase
-- **macOS 15.0 (Sequoia) or later** on **Apple Silicon (`arm64`)**
+- **macOS:** macOS 15.0 (Sequoia) or later on Apple Silicon (`arm64`)
+- **Linux / Omarchy:** Arch Linux / Omarchy (`x86_64`) on Wayland (Hyprland) or X11 with Vulkan (hardware driver or `vulkan-swrast`); `libwgpu_native.so` and `loyaltybase-tsnet-edge` are bundled directly in the `.pkg.tar.zst` package
 - *(Optional)* A **Google Gemini API key** for web artwork search, visual ranking, Artwork Studio, and AI field extraction
 - *(Optional)* A **Tailscale** (or **Headscale**) account for syncing cards to iOS
 
 ### Building from Source
-- **macOS 15+ (Apple Silicon)** with **Xcode Command Line Tools / Clang 16+**
-- **[Blood](https://github.com/anomalyco/blood) toolchain** (`blood` CLI and `std-store`)
+- **macOS:** macOS 15+ (Apple Silicon) with Xcode Command Line Tools / Clang 16+ and the [Blood](https://github.com/anomalyco/blood) toolchain
+- **Linux / Omarchy:** Arch Linux / Omarchy (`x86_64`) with Clang 19+, Blood toolchain (with `#6534` Linux `.blood.deplibs` support), `wgpu-native` v29, Wayland/Cairo/Pango/ZBar development headers, and `base-devel` (`makepkg`) — or Docker/Colima on macOS to build the Arch package cleanly via `scripts/package-linux.sh`
 - *(Optional)* **Go 1.27+** if packaging with `--remote-access` (to build `Tools/tsnet-edge`)
 
 ---
@@ -104,11 +108,20 @@ The macOS app, core domain library, barcode/QR encoders, print imposition engine
 
 ### Download Release (Recommended)
 
-1. Download the latest `LoyaltyBase-<version>.dmg` from [GitHub Releases](https://github.com/kaalabs/loyaltybase/releases/latest).
+#### macOS (Apple Silicon)
+1. Download `LoyaltyBase-<version>.dmg` from [GitHub Releases](https://github.com/kaalabs/loyaltybase/releases/latest).
 2. Open the `.dmg` and drag **LoyaltyBase.app** into **Applications**.
 3. Launch **LoyaltyBase** from Applications.
 
-> **Note:** Release `.dmg` bundles never include a card database. On first launch, LoyaltyBase initializes an empty local store in `~/Library/Application Support/LoyaltyBase/`.
+#### Linux / Omarchy (Arch Linux `x86_64`)
+1. Download `loyaltybase-<version>-1-x86_64.pkg.tar.zst` from [GitHub Releases](https://github.com/kaalabs/loyaltybase/releases/latest).
+2. Install natively with `pacman`:
+   ```bash
+   sudo pacman -U loyaltybase-<version>-1-x86_64.pkg.tar.zst
+   ```
+3. Launch **LoyaltyBase** from Walker / your Hyprland app launcher (`Super+Space`) or run `loyaltybase`.
+
+> **Note:** Release packages never include a card database. On first launch, LoyaltyBase initializes an empty local store in `~/Library/Application Support/LoyaltyBase/` (macOS) or `~/.local/share/loyaltybase/` (Linux).
 
 ### Build & Package from Source
 
@@ -119,11 +132,11 @@ cd loyaltybase
 # Run tests and type checks
 blood check && blood test
 
-# Build and package LoyaltyBase.app (standard build)
-./scripts/package-app.sh --no-bump
-
-# Or package with built-in Tailscale Remote Access and a compressed .dmg
+# macOS: Build and package LoyaltyBase.app + .dmg
 ./scripts/package-app.sh --no-bump --remote-access --dmg
+
+# Linux / Omarchy: Build native Arch .pkg.tar.zst (runs natively on Arch/Omarchy, or via Docker on macOS)
+./scripts/package-linux.sh --remote-access
 ```
 
 #### Packaging Script Options (`scripts/package-app.sh`)
@@ -147,7 +160,7 @@ Set `CODESIGN_IDENTITY` (for example, `CODESIGN_IDENTITY="Apple Development: ...
 
 Open **Settings** (gear icon in the top-right toolbar) → **General** → **Appearance** to choose between:
 
-- **System** *(default)* — Follows your macOS Light/Dark appearance and updates live when macOS switches themes.
+- **System** *(default)* — Follows your macOS Light/Dark appearance or your active **Omarchy** (`~/.config/omarchy/current/theme/`) / Freedesktop desktop theme and updates live when you switch themes.
 - **Light** — Always uses Light mode across all windows.
 - **Dark** — Always uses Dark mode across all windows.
 
@@ -175,11 +188,14 @@ When packaged with `--remote-access` (or enabled via `--remote-access` / `LOYALT
 ### Local Data Storage
 
 By default, LoyaltyBase stores all user data under:
+- **macOS:** `~/Library/Application Support/LoyaltyBase/`
+- **Linux / Omarchy:** `${XDG_DATA_HOME:-~/.local/share}/loyaltybase/`
 
 ```text
-~/Library/Application Support/LoyaltyBase/
+<data-dir>/
 ├── store.sqlite          # Card metadata, sync revisions, tombstones, paired devices
 ├── preferences.json      # Theme mode, print template, camera, AI & remote access settings
+├── .secrets.json         # Mode-0600 API/auth secrets on Linux (macOS uses Keychain)
 ├── images/               # Card artwork files (PNG/JPEG)
 ├── backups/              # Rolling automatic pre-migration SQLite backups
 └── tailscale-state/      # Embedded Tailscale node state (when Remote Access is enabled)
@@ -207,17 +223,17 @@ In the main Library window:
 
 ```mermaid
 flowchart LR
-    App["app (loyaltybase_app) — Multi-window Blood UI"]
+    App["app (loyaltybase_app) — Cross-platform Blood UI"]
     Core["core (loyaltybase_core) — Barcodes/QR, Print, Scan, AI, bsqlite Store"]
-    Mac["platform-macos — AppKit, Vision, CoreGraphics, AVFoundation, PrintPanel"]
+    Plat["platform (loyaltybase_platform) — macOS (AppKit/Vision/CG) & Linux (Cairo/Pango/ZBar/V4L2/Omarchy)"]
     Srv["server (loyaltybase_server) — HTTP/1.1 + SSE Sync, Pairing, EdgeSupervisor"]
     Edge["Tools/tsnet-edge (Go) — Embedded Tailscale TLS/WhoIs Proxy"]
     iOS["Apps/LoyaltyBaseClient — Offline-first SwiftUI iOS App"]
 
     App --> Core
-    App --> Mac
+    App --> Plat
     App --> Srv
-    Mac --> Core
+    Plat --> Core
     Srv --> Core
     Srv <-->|AF_UNIX| Edge
     Edge <-->|Tailscale HTTPS + SSE| iOS
@@ -229,12 +245,13 @@ flowchart LR
 | :--- | :--- |
 | [`workspace.blood`](workspace.blood) | Blood 4-package workspace manifest and capability grants |
 | [`core/`](core/) | Pure-Blood domain types, EAN-13/Code 128/QR encoders, print templates & booklet layout, scan math, Gemini API codecs, and `bsqlite` card store |
-| [`platform-macos/`](platform-macos/) | Thin Objective-C/C FFI bridge for Vision, ImageIO, CoreGraphics/CoreText card rendering, `NSPrintPanel`, AVFoundation camera, menu bar status item, and macOS system appearance observation |
+| [`platform/`](platform/) | Cross-platform native FFI bridges: macOS Objective-C (`csrc/macos/` — Vision, ImageIO, CoreGraphics/CoreText, `NSPrintPanel`, AVFoundation, menu bar, appearance) and Linux C (`csrc/linux/` — Cairo/Pango card & vector PDF/CUPS printing, ZBar barcode/QR decoding, V4L2 camera, Omarchy/XDG live appearance watcher, Wayland/XDG desktop helpers) |
 | [`server/`](server/) | Structured-concurrency HTTP/1.1 + SSE sync server, single-use rate-limited pairing manager, and `EdgeSupervisor` |
-| [`app/`](app/) | Native macOS Blood UI (Library, Card Editor, Camera Scanner, Settings, Pair iOS Device), Keychain adapter, preferences, and Gemini HTTP client |
+| [`app/`](app/) | Native macOS & Linux/Omarchy Blood UI (Library, Card Editor, Camera Scanner, Settings, Pair iOS Device, Linux Print Dialog), credential adapter, preferences, and Gemini HTTP client |
 | [`Tools/tsnet-edge/`](Tools/tsnet-edge/) | Go `tsnet` helper binary terminating Tailscale TLS and forwarding WhoIs identity over an `AF_UNIX` socket |
 | [`Apps/LoyaltyBaseClient/`](Apps/LoyaltyBaseClient/) | Companion offline-first SwiftUI iOS client |
-| [`scripts/`](scripts/) | App bundle & `.dmg` packaging ([`package-app.sh`](scripts/package-app.sh)), version management ([`bump-version.sh`](scripts/bump-version.sh)), icon, and `Info.plist` |
+| [`packaging/`](packaging/) | Arch Linux / Omarchy `PKGBUILD`, `.desktop` entry (`StartupWMClass=loyaltybase`), and reproducible Arch Docker builder |
+| [`scripts/`](scripts/) | macOS `.app`/`.dmg` packaging ([`package-app.sh`](scripts/package-app.sh)), Linux/Omarchy `.pkg.tar.zst` packaging ([`package-linux.sh`](scripts/package-linux.sh)), version management ([`bump-version.sh`](scripts/bump-version.sh)), icon, and `Info.plist` |
 
 ---
 
@@ -247,7 +264,7 @@ blood test
 # Run targeted test files during development
 blood test app/src/app_tests.blood
 blood test core/src/core_tests.blood
-blood test platform-macos/src/platform_tests.blood
+blood test platform/src/platform_tests.blood
 blood test server/src/server_tests.blood
 
 # Full static verification

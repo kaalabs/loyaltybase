@@ -1,0 +1,56 @@
+# Maintainer: KaaLabs <hello@kaalabs.com>
+# Native Arch Linux / Omarchy (Hyprland + Wayland) package for LoyaltyBase.
+# Built from Blood source via `scripts/package-linux.sh` or directly on Arch/Omarchy
+# with Blood 0.0.20+, Clang 19+, wgpu-native v29, and Go (optional, for Tailscale sync).
+
+pkgname=loyaltybase
+pkgver=2.3.0
+pkgrel=1
+pkgdesc="Native loyalty card manager for scanning, designing, printing, and privately syncing barcode and QR cards"
+arch=('x86_64')
+url="https://github.com/kaalabs/loyaltybase"
+license=('GPL-3.0-or-later')
+depends=(
+    'cairo'
+    'fontconfig'
+    'freetype2'
+    'glib2'
+    'harfbuzz'
+    'hicolor-icon-theme'
+    'libxcb'
+    'libxkbcommon'
+    'pango'
+    'vulkan-icd-loader'
+    'wayland'
+    'xdg-utils'
+    'zbar'
+)
+optdepends=(
+    'cups: direct printing to local and network printers'
+    'wl-clipboard: paste card images from Wayland clipboard (preinstalled on Omarchy)'
+    'zenity: native file picker dialog for importing card images'
+    'vulkan-driver: hardware-accelerated Vulkan rendering'
+    'vulkan-swrast: software Vulkan fallback (lavapipe)'
+)
+options=('!strip' '!debug')
+
+package() {
+    local stage="${LB_STAGE_DIR:-${startdir}/stage}"
+
+    install -Dm755 "${stage}/loyaltybase" "${pkgdir}/usr/bin/loyaltybase"
+    install -Dm755 "${stage}/libwgpu_native.so" "${pkgdir}/usr/lib/loyaltybase/libwgpu_native.so"
+
+    if [ -f "${stage}/loyaltybase-tsnet-edge" ]; then
+        install -Dm755 "${stage}/loyaltybase-tsnet-edge" "${pkgdir}/usr/lib/loyaltybase/loyaltybase-tsnet-edge"
+    fi
+
+    install -Dm644 "${stage}/loyaltybase.desktop" "${pkgdir}/usr/share/applications/loyaltybase.desktop"
+    install -Dm644 "${stage}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+
+    for sz in 16 32 48 64 128 256 512; do
+        if [ -f "${stage}/icons/icon_${sz}.png" ]; then
+            install -Dm644 "${stage}/icons/icon_${sz}.png" \
+                "${pkgdir}/usr/share/icons/hicolor/${sz}x${sz}/apps/loyaltybase.png"
+        fi
+    done
+}

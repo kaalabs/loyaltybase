@@ -30,6 +30,12 @@ pub enum Msg {
     ConfirmDelete
     CancelDelete
     PrintSelected
+    PrintDialogSelectTemplate { id: str }
+    PrintDialogToggleBooklet
+    PrintDialogSelectPaper { idx: u64 }
+    PrintDialogSelectPrinter { idx: u64 }
+    PrintDialogRun { open_pdf_only: bool }
+    PrintDialogClose
     ReloadLibrary
 
     // Editor
@@ -203,8 +209,8 @@ pub fn EditorWindowState.new_empty() -> EditorWindowState {
 
 pub struct CameraWindowState {
     pub open: bool = false
-    pub availability: loyaltybase_platform_macos.CameraAvailability = .Starting
-    pub devices: Vec<loyaltybase_platform_macos.CameraDeviceOption> = []
+    pub availability: loyaltybase_platform.CameraAvailability = .Starting
+    pub devices: Vec<loyaltybase_platform.CameraDeviceOption> = []
     pub active_device_id: str = ""
     pub artwork_only: bool = false
     pub last_seq: u64 = 0
@@ -255,6 +261,16 @@ pub struct PairWindowState {
     pub qr_dirty: bool = false
 }
 
+pub struct PrintDialogState {
+    pub open: bool = false
+    pub template_id: str = "compact"
+    pub booklet: bool = false
+    pub paper_idx: u64 = 0 // 0 = A4 (210x297mm), 1 = US Letter (215.9x279.4mm)
+    pub printers: Vec<str> = []
+    pub selected_printer_idx: u64 = 0
+    pub status_message: Option<str> = .None
+}
+
 pub struct AppState {
     pub main_open: bool = true
     pub remote_access_enabled_build: bool = false
@@ -296,6 +312,7 @@ pub struct AppState {
     pub camera: CameraWindowState
     pub settings: SettingsWindowState
     pub pairing: PairWindowState
+    pub print_dialog: PrintDialogState = PrintDialogState {}
 
     // Wake fd for Shell.fd
     pub wake_read_fd: i32 = -1
