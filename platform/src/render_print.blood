@@ -2,6 +2,7 @@ namespace loyaltybase_platform;
 
 pub struct CardFace {
     pub artwork: loyaltybase_core.RgbaImage
+    pub program_name: str = ""
     pub member_name: str
     pub expiry_display: Option<str>
     pub display_number: str
@@ -53,7 +54,57 @@ priv fn encode_bits_qr(matrix: loyaltybase_core.QrCodeMatrix) -> str {
     opt ?? ""
 }
 
-priv fn push_template_json(mut out: std.bytes.Bytes, t: loyaltybase_core.PrintTemplate) {
+priv fn format_block_label(b: loyaltybase_core.PrintBlock) -> str {
+    let prog = b.program_name.trim()
+    let mem = b.member_name.trim()
+    if !prog.is_empty() && !mem.is_empty() {
+        "$prog — $mem"
+    } else if !prog.is_empty() {
+        prog
+    } else if !mem.is_empty() {
+        mem
+    } else {
+        "Card"
+    }
+}
+
+pub fn format_barcode_density_warning(
+    candidates: [loyaltybase_core.PrintCandidate],
+    tpl: loyaltybase_core.PrintTemplate,
+    all_templates: [loyaltybase_core.PrintTemplate]
+) -> str {
+    let all_blocks = loyaltybase_core.print_blocks(candidates, tpl)
+    let dense: Vec<loyaltybase_core.PrintBlock> = []
+    for b in all_blocks {
+        if b.barcode_too_long {
+            dense.push(b.clone())
+        }
+    }
+    if dense.is_empty() {
+        return ""
+    }
+    let names = ""
+    let shown = if dense.len() < 2 { dense.len() } else { 2u64 }
+    for i in 0..shown {
+        if i > 0 { names.push(", ") }
+        names.push(format_block_label(dense[i]))
+    }
+    let suffix = if dense.len() > 2 { " and ${dense.len() - 2} more" } else { "" }
+    let compat = loyaltybase_core.compatible_templates(candidates, all_templates)
+    let suggestion = if compat.is_empty() {
+        loyaltybase_core.COPY_BARCODE_TOO_LONG
+    } else {
+        let list = ""
+        for i in 0..compat.len() {
+            if i > 0 { list.push(" or ") }
+            list.push(compat[i].name)
+        }
+        "Choose $list."
+    }
+    "Barcode too dense for ${tpl.name}: $names$suffix. $suggestion"
+}
+
+priv fn push_template_json(mut out: std.bytes.Bytes, t: loyaltybase_core.PrintTemplate, barcode_warning: str = "") {
     let fm = t.face_metrics
     out.push_str("{")
     out.push_str("\"id\":"); push_json_str(mut out, t.id)
@@ -62,12 +113,21 @@ priv fn push_template_json(mut out: std.bytes.Bytes, t: loyaltybase_core.PrintTe
     out.push_str(",\"cardWidthMM\":${t.card_width_mm}")
     out.push_str(",\"cardHeightMM\":${t.card_height_mm}")
     out.push_str(",\"cardGapMM\":${t.card_gutter_mm}")
-    out.push_str(",\"supportsBooklet\":")
-    out.push_str(if t.supports_booklet() { "true" } else { "false" })
+    out.push_str(",\"cropMarkGapMM\":${t.crop_mark_gap_mm}")
+    out.push_str(",\"cropMarkLengthMM\":${t.crop_mark_length_mm}")
+    out.push_str(",\"showsCropMarks\":"); out.push_str(if t.shows_crop_marks { "true" } else { "false" })
+    out.push_str(",\"supportsBooklet\":"); out.push_str(if t.supports_booklet() { "true" } else { "false" })
+    out.push_str(",\"barcodeWarning\":"); push_json_str(mut out, barcode_warning)
     if t.target_page is .Some(tp) {
         out.push_str(",\"targetPageWidthMM\":${tp.page_width_mm}")
         out.push_str(",\"targetPageHeightMM\":${tp.page_height_mm}")
-        out.push_str(",\"targetPageMarginMM\":${tp.page_gutter_mm}")
+        out.push_str(",\"targetPageColumns\":${tp.columns}")
+        out.push_str(",\"targetPageRows\":${tp.rows}")
+        out.push_str(",\"targetPageGutterMM\":${tp.page_gutter_mm}")
+        out.push_str(",\"targetPageCropMarkGapMM\":${tp.page_crop_mark_gap_mm}")
+        out.push_str(",\"targetPageCropMarkLengthMM\":${tp.page_crop_mark_length_mm}")
+        out.push_str(",\"showsTargetPageCropMarks\":"); out.push_str(if tp.shows_page_crop_marks { "true" } else { "false" })
+        out.push_str(",\"showsTargetCardCropMarks\":"); out.push_str(if tp.shows_card_crop_marks { "true" } else { "false" })
     }
     out.push_str(",\"bandHeightMM\":${fm.band_height_mm}")
     out.push_str(",\"barcodeHeightMM\":${fm.barcode_height_mm}")
@@ -127,6 +187,217 @@ priv fn push_card_face_fields(mut out: std.bytes.Bytes, face: CardFace, tpl: loy
             }
         }
     }
+}
+
+priv fn push_card_print_fields(
+    mut out: std.bytes.Bytes,
+    face: CardFace,
+    eff_tpl: loyaltybase_core.PrintTemplate,
+    templates: [loyaltybase_core.PrintTemplate]
+) {
+    out.push_str("\"memberName\":"); push_json_str(mut out, face.member_name)
+    if face.expiry_display is .Some(exp) {
+        out.push_str(",\"expiryDisplay\":"); push_json_str(mut out, exp)
+    }
+    out.push_str(",\"displayNumber\":"); push_json_str(mut out, face.display_number)
+    let is_qr = face.template == .QrCode
+    out.push_str(",\"isQR\":")
+    out.push_str(if is_qr { "true" } else { "false" })
+
+    if !is_qr {
+        let bm = loyaltybase_core.barcode_metrics_for_width(face.display_number, eff_tpl.card_width_mm)
+        if !bm.payload.is_empty() {
+            let mods_opt: Option<Vec<bool>> = match bm.kind {
+                .Ean13 => loyaltybase_core.ean13_modules(bm.payload)
+                .Code128 => loyaltybase_core.code128_modules(bm.payload)
+                .QrCode => Option.None
+            }
+            if mods_opt is .Some(mods) {
+                if !mods.is_empty() {
+                    out.push_str(",\"barcodeBits\":"); push_json_str(mut out, encode_bits_1d(mods))
+                    if loyaltybase_core.barcode_placement(bm.kind, mods.len(), eff_tpl.card_width_mm) is .Some(pl) {
+                        out.push_str(",\"leftQuietMM\":${pl.left_quiet_mm}")
+                        out.push_str(",\"barsWidthMM\":${pl.bars_width_mm}")
+                    }
+                    out.push_str(",\"placements\":{")
+                    let first = true
+                    for t in templates {
+                        if loyaltybase_core.barcode_placement(bm.kind, mods.len(), t.card_width_mm) is .Some(pl) {
+                            if !first { out.push_str(",") }
+                            first = false
+                            push_json_str(mut out, t.id)
+                            out.push_str(":{\"leftQuietMM\":${pl.left_quiet_mm},\"barsWidthMM\":${pl.bars_width_mm}}")
+                        }
+                    }
+                    out.push_str("}")
+                }
+            }
+        }
+    } else {
+        let payload = loyaltybase_core.qr_code_payload(face.display_number)
+        if !payload.is_empty() {
+            if loyaltybase_core.qr_code_matrix(payload) is .Some(mat) {
+                out.push_str(",\"qrBits\":"); push_json_str(mut out, encode_bits_qr(mat))
+                out.push_str(",\"qrSize\":${mat.size}")
+                let eff_avail = loyaltybase_core.qr_code_available_side_mm(eff_tpl)
+                if loyaltybase_core.qr_code_placement(mat.size, eff_avail) is .Some(pl) {
+                    out.push_str(",\"qrSymbolSideMM\":${pl.symbol_side_mm}")
+                }
+                out.push_str(",\"placements\":{")
+                let first = true
+                for t in templates {
+                    let avail = loyaltybase_core.qr_code_available_side_mm(t)
+                    if loyaltybase_core.qr_code_placement(mat.size, avail) is .Some(pl) {
+                        if !first { out.push_str(",") }
+                        first = false
+                        push_json_str(mut out, t.id)
+                        out.push_str(":{\"qrSymbolSideMM\":${pl.symbol_side_mm}}")
+                    }
+                }
+                out.push_str("}")
+            }
+        }
+    }
+}
+
+priv fn push_segments_json(mut out: std.bytes.Bytes, segs: [loyaltybase_core.MmSegment]) {
+    out.push_str("[")
+    for i in 0..segs.len {
+        if i > 0 { out.push_str(",") }
+        let s = segs[i]
+        out.push_str("[${s.x1},${s.y1},${s.x2},${s.y2}]")
+    }
+    out.push_str("]")
+}
+
+priv fn push_layout_pages_json(mut out: std.bytes.Bytes, pages: [loyaltybase_core.PrintPage]) {
+    out.push_str("[")
+    for pi in 0..pages.len {
+        if pi > 0 { out.push_str(",") }
+        let p = pages[pi]
+        out.push_str("{\"cards\":[")
+        for ci in 0..p.cards.len() {
+            if ci > 0 { out.push_str(",") }
+            let c = p.cards[ci]
+            out.push_str("{\"cardIndex\":${c.card_index}")
+            out.push_str(",\"x\":${c.rect.x},\"y\":${c.rect.y},\"w\":${c.rect.width},\"h\":${c.rect.height}")
+            out.push_str(",\"rot180\":"); out.push_str(if c.rotation is .Degrees180 { "true" } else { "false" })
+            out.push_str(",\"cropMarks\":"); push_segments_json(mut out, c.crop_marks)
+            out.push_str("}")
+        }
+        out.push_str("],\"targetCrops\":[")
+        let first_tc = true
+        for tp in p.target_pages {
+            for seg in tp.crop_marks {
+                if !first_tc { out.push_str(",") }
+                first_tc = false
+                out.push_str("[${seg.x1},${seg.y1},${seg.x2},${seg.y2}]")
+            }
+        }
+        out.push_str("],\"foldMarks\":"); push_segments_json(mut out, p.fold_marks)
+        out.push_str(",\"trimMarks\":"); push_segments_json(mut out, p.trim_marks)
+        out.push_str("}")
+    }
+    out.push_str("]")
+}
+
+/// Builds the print job JSON and contiguous RGBA artwork blob (pure helper shared by tests and print panel).
+pub fn build_print_job_payload(
+    faces: [CardFace],
+    initial_template: loyaltybase_core.PrintTemplate,
+    options: PrintJobOptions,
+    resolved_settings: [loyaltybase_core.PrintSettingEntry]
+) -> (str, Vec<u8>) {
+    let templates = loyaltybase_core.PrintTemplate.built_in()
+    let eff_tpl = if options.template_id.trim().is_empty() {
+        initial_template.clone()
+    } else {
+        loyaltybase_core.PrintTemplate.resolve(.Some(options.template_id.clone()), templates)
+    }
+
+    let candidates: Vec<loyaltybase_core.PrintCandidate> = []
+    for f in faces {
+        candidates.push(loyaltybase_core.PrintCandidate {
+            program_name: f.program_name.clone()
+            member_name: f.member_name.clone()
+            image_available: true
+            display_number: f.display_number.clone()
+            template: f.template
+        })
+    }
+
+    let margin_mm: f64 = 6.0
+    let sheet = loyaltybase_core.PrintSheet {
+        paper: loyaltybase_core.PageMm { width: options.paper_width_mm, height: options.paper_height_mm }
+        imageable_rect: loyaltybase_core.MmRect {
+            x: margin_mm
+            y: margin_mm
+            width: options.paper_width_mm - 2.0 * margin_mm
+            height: options.paper_height_mm - 2.0 * margin_mm
+        }
+    }
+    let eff_booklet = options.booklet && eff_tpl.supports_booklet()
+    let layout_res = loyaltybase_core.layout_cards_sheet(faces.len, sheet, eff_tpl, eff_booklet)
+
+    let blob = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    out.push_str("\"initialTemplateId\":"); push_json_str(mut out, eff_tpl.id)
+    out.push_str(",\"bwrMM\":${loyaltybase_core.DEFAULT_BAR_WIDTH_REDUCTION_MM}")
+    out.push_str(",\"booklet\":"); out.push_str(if eff_booklet { "true" } else { "false" })
+    out.push_str(",\"paperWidthMM\":${options.paper_width_mm}")
+    out.push_str(",\"paperHeightMM\":${options.paper_height_mm}")
+    out.push_str(",\"imageableXMM\":${margin_mm}")
+    out.push_str(",\"imageableYMM\":${margin_mm}")
+    out.push_str(",\"printerName\":"); push_json_str(mut out, options.printer_name)
+    out.push_str(",\"openPdfOnly\":"); out.push_str(if options.open_pdf_only { "true" } else { "false" })
+
+    match layout_res {
+        .Pages(pages) => {
+            out.push_str(",\"paperTooSmall\":false,\"layoutPages\":")
+            push_layout_pages_json(mut out, pages)
+        }
+        .PaperTooSmall => {
+            out.push_str(",\"paperTooSmall\":true,\"layoutPages\":[]")
+        }
+    }
+
+    out.push_str(",\"templates\":[")
+    for i in 0..templates.len() {
+        if i > 0 { out.push_str(",") }
+        let warn = format_barcode_density_warning(candidates, templates[i], templates)
+        push_template_json(mut out, templates[i], warn)
+    }
+    out.push_str("]")
+
+    out.push_str(",\"ppdSettings\":[")
+    for i in 0..resolved_settings.len {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{\"key\":"); push_json_str(mut out, resolved_settings[i].key)
+        out.push_str(",\"value\":"); push_json_str(mut out, resolved_settings[i].value)
+        out.push_str("}")
+    }
+    out.push_str("]")
+
+    out.push_str(",\"cards\":[")
+    for i in 0..faces.len {
+        if i > 0 { out.push_str(",") }
+        let f = faces[i]
+        let offset = blob.len()
+        let img_len = f.artwork.pixels.len()
+        blob.push_bytes(f.artwork.pixels)
+        out.push_str("{")
+        push_card_print_fields(mut out, f, eff_tpl, templates)
+        out.push_str(",\"imgOffset\":${offset}")
+        out.push_str(",\"imgLen\":${img_len}")
+        out.push_str(",\"imgW\":${f.artwork.width}")
+        out.push_str(",\"imgH\":${f.artwork.height}")
+        out.push_str("}")
+    }
+    out.push_str("]}")
+
+    let json_opt: Option<str> = try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+    (json_opt ?? "{}", std.bytes.Bytes.into_vec(move blob))
 }
 
 /// Renders a LoyaltyBase card face to an RGBA8 bitmap at `pixels_per_mm` (disabling BWR on screen previews).
@@ -218,13 +489,13 @@ pub fn present_print_panel(
 pub fn present_print_panel_with_options(
     faces: [CardFace],
     initial_template: loyaltybase_core.PrintTemplate,
-    opts: PrintJobOptions
+    options: PrintJobOptions
 ) -> PrintPanelOutcome needs { LbPlatformFfi } fails { PlatformError } {
     let templates = loyaltybase_core.PrintTemplate.built_in()
-    let eff_tpl = if opts.template_id.trim().is_empty() {
+    let eff_tpl = if options.template_id.trim().is_empty() {
         initial_template.clone()
     } else {
-        loyaltybase_core.PrintTemplate.resolve(.Some(opts.template_id.clone()), templates)
+        loyaltybase_core.PrintTemplate.resolve(.Some(options.template_id.clone()), templates)
     }
     let ppd = current_printer_ppd()
     let ppd_opt: Option<str> = if ppd.ppd_contents.is_empty() { .None } else { .Some(ppd.ppd_contents) }
@@ -232,52 +503,10 @@ pub fn present_print_panel_with_options(
     let type_opt: Option<str> = if ppd.printer_type.is_empty() { .None } else { .Some(ppd.printer_type) }
     let resolved_settings = loyaltybase_core.resolve_card_printer_settings(ppd_opt, name_opt, type_opt, loyaltybase_core.CardPrinterPreset.default())
 
-    let blob = std.bytes.Bytes.new()
-    let out = std.bytes.Bytes.new()
-    out.push_str("{")
-    out.push_str("\"initialTemplateId\":"); push_json_str(mut out, eff_tpl.id)
-    out.push_str(",\"bwrMM\":${loyaltybase_core.DEFAULT_BAR_WIDTH_REDUCTION_MM}")
-    out.push_str(",\"booklet\":"); out.push_str(if opts.booklet { "true" } else { "false" })
-    out.push_str(",\"paperWidthMM\":${opts.paper_width_mm}")
-    out.push_str(",\"paperHeightMM\":${opts.paper_height_mm}")
-    out.push_str(",\"printerName\":"); push_json_str(mut out, opts.printer_name)
-    out.push_str(",\"openPdfOnly\":"); out.push_str(if opts.open_pdf_only { "true" } else { "false" })
-
-    out.push_str(",\"templates\":[")
-    for i in 0..templates.len() {
-        if i > 0 { out.push_str(",") }
-        push_template_json(mut out, templates[i])
-    }
-    out.push_str("]")
-
-    out.push_str(",\"ppdSettings\":[")
-    for i in 0..resolved_settings.len() {
-        if i > 0 { out.push_str(",") }
-        out.push_str("{\"key\":"); push_json_str(mut out, resolved_settings[i].key)
-        out.push_str(",\"value\":"); push_json_str(mut out, resolved_settings[i].value)
-        out.push_str("}")
-    }
-    out.push_str("]")
-
-    out.push_str(",\"cards\":[")
-    for i in 0..faces.len {
-        if i > 0 { out.push_str(",") }
-        let f = faces[i]
-        let offset = blob.len()
-        let img_len = f.artwork.pixels.len()
-        blob.push_bytes(f.artwork.pixels)
-        out.push_str("{")
-        push_card_face_fields(mut out, f, eff_tpl)
-        out.push_str(",\"imgOffset\":${offset}")
-        out.push_str(",\"imgLen\":${img_len}")
-        out.push_str(",\"imgW\":${f.artwork.width}")
-        out.push_str(",\"imgH\":${f.artwork.height}")
-        out.push_str("}")
-    }
-    out.push_str("]}")
+    let (job_json, blob_bytes) = build_print_job_payload(faces, eff_tpl, options, resolved_settings)
 
     let meta: Vec<u64> = [0, 0]
-    let rc = LbPlatformFfi.print_cards_panel(out.view_of(), blob.view_of(), mut meta)
+    let rc = LbPlatformFfi.print_cards_panel(std.bytes.of_str(job_json), blob_bytes, mut meta)
     if rc != 0 || meta[0] == 0 {
         fail .PrintFailed { message: "Could not display print panel." }
     }

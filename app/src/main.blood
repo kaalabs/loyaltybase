@@ -1412,6 +1412,7 @@ pub fn main() -> u8 {
                                     if try_decode_rgba(raw) is .Some(art) {
                                         faces.push(loyaltybase_platform.CardFace {
                                             artwork: move art
+                                            program_name: c.program_name.clone()
                                             member_name: c.member_name.clone()
                                             expiry_display: c.expiry_display()
                                             display_number: c.display_number()
@@ -1426,7 +1427,7 @@ pub fn main() -> u8 {
                                     Result.Ok(loyaltybase_platform.present_print_panel(faces, init_tpl)?)
                                 } catch { e => Result.Err(move e) }
                                 if out_res is .Ok(out) {
-                                    if !out.selected_template_id.is_empty() {
+                                    if out.printed && !out.selected_template_id.is_empty() {
                                         s.prefs.selected_print_template_id = out.selected_template_id
                                         save_preferences(s.app_dir, s.prefs)
                                         s.detail_dirty = true
@@ -1444,6 +1445,7 @@ pub fn main() -> u8 {
                                     if try_decode_rgba(raw) is .Some(art) {
                                         faces.push(loyaltybase_platform.CardFace {
                                             artwork: move art
+                                            program_name: c.program_name.clone()
                                             member_name: c.member_name.clone()
                                             expiry_display: c.expiry_display()
                                             display_number: c.display_number()
@@ -1471,7 +1473,7 @@ pub fn main() -> u8 {
                                 } catch { e => Result.Err(move e) }
                                 match move out_res {
                                     .Ok(out) => {
-                                        if !out.selected_template_id.is_empty() {
+                                        if out.printed && !out.selected_template_id.is_empty() {
                                             s.prefs.selected_print_template_id = out.selected_template_id
                                             save_preferences(s.app_dir, s.prefs)
                                             s.detail_dirty = true

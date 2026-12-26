@@ -347,6 +347,8 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                 imageable_rect: loyaltybase_core.MmRect { x: 6.0, y: 6.0, width: paper.width - 12.0, height: paper.height - 12.0 }
             }
             let summary_opt = loyaltybase_core.layout_summary_sheet(selected.len(), sheet, cur_tpl, supports_booklet && pd.booklet)
+            let barcode_warn = loyaltybase_platform.format_barcode_density_warning(candidates, cur_tpl, templates)
+            let can_submit_print = summary_opt is .Some(_) && barcode_warn.is_empty()
 
             let backdrop = v.style(ui.Style {
                 bg: .Some(color_backdrop(theme))
@@ -398,10 +400,36 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                     }
 
                     if summary_opt is .Some(sum) {
-                        v.text("prt_sum", "${sum.cards_per_sheet} cards/sheet (${sum.sheet_columns} × ${sum.sheet_rows}) • ${sum.sheet_count} sheet(s)", ss)
+                        let sheet_word = if sum.sheet_count == 1 { "sheet" } else { "sheets" }
+                        let sum_txt = match (sum.target_pages_per_sheet, sum.cards_per_target_page) {
+                            (.Some(pps), .Some(cpp)) => {
+                                let page_word = if pps == 1 { "page" } else { "pages" }
+                                let card_word = if cpp == 1 { "card" } else { "cards" }
+                                if sum.is_booklet {
+                                    "Booklet: $pps $page_word/sheet (2 × 2) • $cpp $card_word/page • ${sum.sheet_count} $sheet_word"
+                                } else {
+                                    "$pps template $page_word/sheet (${sum.sheet_columns} × ${sum.sheet_rows}) • $cpp $card_word/page • ${sum.sheet_count} $sheet_word"
+                                }
+                            }
+                            _ => {
+                                let card_word = if sum.cards_per_sheet == 1 { "card" } else { "cards" }
+                                "${sum.cards_per_sheet} $card_word/sheet (${sum.sheet_columns} × ${sum.sheet_rows}) • ${sum.sheet_count} $sheet_word"
+                            }
+                        }
+                        v.text("prt_sum", sum_txt, ss)
                     } else {
                         let ws = style_warn(mut v, theme)
-                        draw_wrapped_text(mut v, "prt_fit_warn", "Template does not fit on the selected paper size at real size.", ws)
+                        let fit_msg = if supports_booklet && pd.booklet {
+                            loyaltybase_core.COPY_PAPER_TOO_SMALL_FOR_BOOKLET
+                        } else {
+                            loyaltybase_core.COPY_PAPER_TOO_SMALL_FOR_TEMPLATE
+                        }
+                        draw_wrapped_text(mut v, "prt_fit_warn", fit_msg, ws)
+                    }
+
+                    if !barcode_warn.is_empty() {
+                        let ws = style_warn(mut v, theme)
+                        draw_wrapped_text(mut v, "prt_bc_warn", barcode_warn, ws)
                     }
 
                     if pd.status_message is .Some(sm) {
@@ -411,9 +439,9 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
 
                     v.row("prt_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
                         ui.kit.button(mut v, "prt_cancel", "Close", ui.kit.ButtonStyle { kind: .Ghost }, theme, Msg.PrintDialogClose)
-                        ui.kit.button(mut v, "prt_pdf", "Open PDF…", ui.kit.ButtonStyle { kind: .Secondary, disabled: summary_opt is .None }, theme, Msg.PrintDialogRun { open_pdf_only: true })
+                        ui.kit.button(mut v, "prt_pdf", "Open PDF…", ui.kit.ButtonStyle { kind: .Secondary, disabled: !can_submit_print }, theme, Msg.PrintDialogRun { open_pdf_only: true })
                         if !pd.printers.is_empty() {
-                            ui.kit.button(mut v, "prt_go", "Print", ui.kit.ButtonStyle { kind: .Primary, disabled: summary_opt is .None }, theme, Msg.PrintDialogRun { open_pdf_only: false })
+                            ui.kit.button(mut v, "prt_go", "Print", ui.kit.ButtonStyle { kind: .Primary, disabled: !can_submit_print }, theme, Msg.PrintDialogRun { open_pdf_only: false })
                         }
                     }
                 }

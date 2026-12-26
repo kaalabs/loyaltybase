@@ -356,6 +356,11 @@ static void lb_draw_card_cairo(
     const char *display_num = lbj_str(card, "displayNumber", "");
     bool is_qr = lbj_bool(card, "isQR", false);
 
+    const LbJson *placements = lbj_get(card, "placements");
+    const char *tpl_id = lbj_str(tpl, "id", "");
+    const LbJson *placement = (placements && tpl_id[0] != '\0') ? lbj_get(placements, tpl_id) : NULL;
+    if (!placement || placement->type != LBJ_OBJ) placement = card;
+
     if (!is_qr) {
         lb_draw_artwork_aspect_fill(cr, art, rx, ry, rw, rh);
 
@@ -366,8 +371,8 @@ static void lb_draw_card_cairo(
         cairo_fill(cr);
 
         const char *bits = lbj_str(card, "barcodeBits", "");
-        double left_quiet = lbj_num(card, "leftQuietMM", 0.0);
-        double bars_w = lbj_num(card, "barsWidthMM", 0.0);
+        double left_quiet = lbj_num(placement, "leftQuietMM", 0.0);
+        double bars_w = lbj_num(placement, "barsWidthMM", 0.0);
         if (bits[0] != '\0' && bars_w > 0.0) {
             double bars_h = barcode_h_mm * scale_y;
             double bars_y = band_y + barcode_top_pad_mm * scale_y;
@@ -439,7 +444,7 @@ static void lb_draw_card_cairo(
 
         const char *qr_bits = lbj_str(card, "qrBits", "");
         int qr_size = (int)lbj_num(card, "qrSize", 0.0);
-        double sym_side_mm = lbj_num(card, "qrSymbolSideMM", 0.0);
+        double sym_side_mm = lbj_num(placement, "qrSymbolSideMM", 0.0);
         if (qr_size > 0 && sym_side_mm > 0.0) {
             double sw = sym_side_mm * scale_x;
             double sh = sym_side_mm * scale_y;
@@ -696,41 +701,36 @@ int32_t lb_list_printers(uint64_t *out_meta, size_t meta_len) {
     return lb_buf_finish_meta(&b, out_meta, meta_len);
 }
 
-// --- Vector PDF imposition & printing (exact parity with macOS NSPrintPanel engine) ---
+// --- Vector PDF imposition & printing (renders layout computed by core/src/print/layout.blood) ---
 
-static void lb_stroke_crop_box(cairo_t *cr, double x, double y, double w, double h, double len, double off) {
-    double r = x + w, b = y + h;
-    double segs[8][4] = {
-        { x - off - len, y, x - off, y },
-        { x, y - off - len, x, y - off },
-        { r + off, y, r + off + len, y },
-        { r, y - off - len, r, y - off },
-        { x - off - len, b, x - off, b },
-        { x, b + off, x, b + off + len },
-        { r + off, b, r + off + len, b },
-        { r, b + off, r, b + off + len },
-    };
-    cairo_save(cr);
-    cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
-    cairo_set_line_width(cr, 0.25);
-    for (int i = 0; i < 8; i++) {
-        cairo_move_to(cr, lb_pts_from_mm(segs[i][0]), lb_pts_from_mm(segs[i][1]));
-        cairo_line_to(cr, lb_pts_from_mm(segs[i][2]), lb_pts_from_mm(segs[i][3]));
-    }
-    cairo_stroke(cr);
-    cairo_restore(cr);
-}
-
-static void lb_stroke_line_mm(cairo_t *cr, double x1, double y1, double x2, double y2, double gray, double lw, bool dashed) {
+static void lb_stroke_segments_mm(
+    cairo_t *cr,
+    const LbJson *segs,
+    double off_x_mm,
+    double off_y_mm,
+    double gray,
+    double lw,
+    bool dashed
+) {
+    if (!segs || segs->type != LBJ_ARR || segs->count == 0) return;
     cairo_save(cr);
     cairo_set_source_rgb(cr, gray, gray, gray);
     cairo_set_line_width(cr, lw);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
     if (dashed) {
         double pat[2] = { 4.0, 3.0 };
         cairo_set_dash(cr, pat, 2, 0.0);
     }
-    cairo_move_to(cr, lb_pts_from_mm(x1), lb_pts_from_mm(y1));
-    cairo_line_to(cr, lb_pts_from_mm(x2), lb_pts_from_mm(y2));
+    for (size_t i = 0; i < segs->count; i++) {
+        const LbJson *seg = segs->items[i];
+        if (!seg || seg->type != LBJ_ARR || seg->count < 4) continue;
+        double x1 = seg->items[0]->type == LBJ_NUM ? seg->items[0]->nval : 0.0;
+        double y1 = seg->items[1]->type == LBJ_NUM ? seg->items[1]->nval : 0.0;
+        double x2 = seg->items[2]->type == LBJ_NUM ? seg->items[2]->nval : 0.0;
+        double y2 = seg->items[3]->type == LBJ_NUM ? seg->items[3]->nval : 0.0;
+        cairo_move_to(cr, lb_pts_from_mm(off_x_mm + x1), lb_pts_from_mm(off_y_mm + y1));
+        cairo_line_to(cr, lb_pts_from_mm(off_x_mm + x2), lb_pts_from_mm(off_y_mm + y2));
+    }
     cairo_stroke(cr);
     cairo_restore(cr);
 }
@@ -764,21 +764,48 @@ int32_t lb_print_cards_panel(
     const char *tpl_id = lbj_str(job, "initialTemplateId", "compact");
     const LbJson *tpl = lb_find_tpl(templates, tpl_id);
     if (!tpl || !cards || cards->type != LBJ_ARR || cards->count == 0) {
-        lbj_free(job);
         LbBuf err;
         lb_buf_init(&err);
         lb_buf_push_str(&err, "{\"printed\":false,\"selectedTemplateId\":");
         lb_buf_push_json_str(&err, tpl_id);
         lb_buf_push_str(&err, ",\"error\":\"No cards to print.\"}");
+        lbj_free(job);
         return lb_buf_finish_meta(&err, out_meta, meta_len);
     }
 
-    double bwr_mm = lbj_num(job, "bwrMM", 0.015);
-    bool booklet = lbj_bool(job, "booklet", false);
+    const char *bc_warn = lbj_str(tpl, "barcodeWarning", "");
+    if (bc_warn[0] != '\0') {
+        LbBuf err;
+        lb_buf_init(&err);
+        lb_buf_push_str(&err, "{\"printed\":false,\"selectedTemplateId\":");
+        lb_buf_push_json_str(&err, tpl_id);
+        lb_buf_push_str(&err, ",\"error\":");
+        lb_buf_push_json_str(&err, bc_warn);
+        lb_buf_push_ch(&err, '}');
+        lbj_free(job);
+        return lb_buf_finish_meta(&err, out_meta, meta_len);
+    }
+
+    const LbJson *layout_pages = lbj_get(job, "layoutPages");
+    bool paper_too_small = lbj_bool(job, "paperTooSmall", false);
+    if (paper_too_small || !layout_pages || layout_pages->type != LBJ_ARR || layout_pages->count == 0) {
+        LbBuf err;
+        lb_buf_init(&err);
+        lb_buf_push_str(&err, "{\"printed\":false,\"selectedTemplateId\":");
+        lb_buf_push_json_str(&err, tpl_id);
+        lb_buf_push_str(&err, ",\"error\":\"Selected template does not fit on the chosen paper size.\"}");
+        lbj_free(job);
+        return lb_buf_finish_meta(&err, out_meta, meta_len);
+    }
+
+    double bwr_mm = lbj_num(job, "bwrMM", 0.02);
     double paper_w = lbj_num(job, "paperWidthMM", 210.0);
     double paper_h = lbj_num(job, "paperHeightMM", 297.0);
+    double img_x = lbj_num(job, "imageableXMM", 6.0);
+    double img_y = lbj_num(job, "imageableYMM", 6.0);
     const char *printer_name = lbj_str(job, "printerName", "");
     bool open_pdf_only = lbj_bool(job, "openPdfOnly", false);
+    const LbJson *ppd_settings = lbj_get(job, "ppdSettings");
 
     // Decode card artworks
     size_t count = cards->count;
@@ -816,145 +843,38 @@ int32_t lb_print_cards_panel(
     }
     cairo_t *cr = cairo_create(pdf);
 
-    double card_w = lbj_num(tpl, "cardWidthMM", 85.60);
-    double card_h = lbj_num(tpl, "cardHeightMM", 53.98);
-    double gap = lbj_num(tpl, "cardGapMM", 6.0);
-    double crop_len = 4.0, crop_off = 1.0, crop_ext = 5.0, pad = 8.0;
-    double margin = 6.0;
-    double img_x = margin, img_y = margin;
-    double img_w = paper_w - 2.0 * margin;
-    double img_h = paper_h - 2.0 * margin;
-
-    double tw = lbj_num(tpl, "targetPageWidthMM", 0.0);
-    double th = lbj_num(tpl, "targetPageHeightMM", 0.0);
-    double tmargin = lbj_num(tpl, "targetPageMarginMM", 6.0);
-    bool supports_booklet = lbj_bool(tpl, "supportsBooklet", false);
-    bool has_target = (tw > 0.0 && th > 0.0);
-    bool layout_ok = false;
-
-    if (booklet && has_target && supports_booklet) {
-        double usable_w = tw - 2.0 * tmargin;
-        double usable_h = th - 2.0 * tmargin;
-        int p_cols = usable_w >= card_w ? 1 + (int)floor((usable_w - card_w) / (card_w + gap)) : 0;
-        int p_rows = usable_h >= card_h ? 1 + (int)floor((usable_h - card_h) / (card_h + gap)) : 0;
-        int cpp = p_cols * p_rows;
-        if (cpp > 0 && tw <= paper_w / 2.0 + 0.01 && th <= paper_h / 2.0 + 0.01) {
-            layout_ok = true;
-            int per_sheet = cpp * 4;
-            int total_sheets = ((int)count + per_sheet - 1) / per_sheet;
-            if (total_sheets < 1) total_sheets = 1;
-            double half_x = paper_w / 2.0;
-            double half_y = paper_h / 2.0;
-
-            for (int s = 0; s < total_sheets; s++) {
-                int q_pages[4] = { 2 * total_sheets - 1 - s, 2 * total_sheets + s, s, 4 * total_sheets - 1 - s };
-                bool q_rot[4] = { true, true, false, false };
-                double q_ox[4] = { half_x - tw, half_x, half_x - tw, half_x };
-                double q_oy[4] = { half_y - th, half_y - th, half_y, half_y };
-                for (int q = 0; q < 4; q++) {
-                    int logical_page = q_pages[q];
-                    double ox = q_ox[q], oy = q_oy[q];
-                    double gw = p_cols * card_w + (p_cols - 1) * gap;
-                    double gh = p_rows * card_h + (p_rows - 1) * gap;
-                    double start_x = ox + (tw - gw) / 2.0;
-                    double start_y = oy + (th - gh) / 2.0;
-                    for (int slot = 0; slot < cpp; slot++) {
-                        int cidx = logical_page * cpp + slot;
-                        if (cidx >= (int)count) continue;
-                        int r = slot / p_cols;
-                        int c = slot % p_cols;
-                        double cx = q_rot[q] ? (ox + tw - (start_x - ox) - (c + 1) * card_w - c * gap) : (start_x + c * (card_w + gap));
-                        double cy = q_rot[q] ? (oy + th - (start_y - oy) - (r + 1) * card_h - r * gap) : (start_y + r * (card_h + gap));
-                        lb_draw_card_cairo(cr, arts[cidx], cards->items[cidx], tpl,
-                            lb_pts_from_mm(cx), lb_pts_from_mm(cy), lb_pts_from_mm(card_w), lb_pts_from_mm(card_h), q_rot[q], bwr_mm);
-                        lb_stroke_crop_box(cr, cx, cy, card_w, card_h, crop_len, crop_off);
-                    }
-                }
-                lb_stroke_line_mm(cr, img_x, half_y, img_x + img_w, half_y, 0.55, 0.5, false);
-                lb_stroke_line_mm(cr, half_x, img_y, half_x, img_y + img_h, 0.55, 0.5, false);
-                lb_stroke_line_mm(cr, half_x - tw, img_y, half_x - tw, img_y + img_h, 0.25, 0.5, true);
-                lb_stroke_line_mm(cr, half_x + tw, img_y, half_x + tw, img_y + img_h, 0.25, 0.5, true);
-                lb_stroke_line_mm(cr, img_x, half_y - th, img_x + img_w, half_y - th, 0.25, 0.5, true);
-                lb_stroke_line_mm(cr, img_x, half_y + th, img_x + img_w, half_y + th, 0.25, 0.5, true);
-                cairo_show_page(cr);
+    for (size_t pi = 0; pi < layout_pages->count; pi++) {
+        const LbJson *page = layout_pages->items[pi];
+        const LbJson *placed_cards = lbj_get(page, "cards");
+        if (placed_cards && placed_cards->type == LBJ_ARR) {
+            for (size_t ci = 0; ci < placed_cards->count; ci++) {
+                const LbJson *pc = placed_cards->items[ci];
+                int64_t cidx = (int64_t)lbj_num(pc, "cardIndex", -1.0);
+                if (cidx < 0 || (size_t)cidx >= count) continue;
+                double rx = lbj_num(pc, "x", 0.0);
+                double ry = lbj_num(pc, "y", 0.0);
+                double rw = lbj_num(pc, "w", 0.0);
+                double rh = lbj_num(pc, "h", 0.0);
+                bool rot180 = lbj_bool(pc, "rot180", false);
+                lb_draw_card_cairo(
+                    cr,
+                    arts[(size_t)cidx],
+                    cards->items[(size_t)cidx],
+                    tpl,
+                    lb_pts_from_mm(img_x + rx),
+                    lb_pts_from_mm(img_y + ry),
+                    lb_pts_from_mm(rw),
+                    lb_pts_from_mm(rh),
+                    rot180,
+                    bwr_mm
+                );
+                lb_stroke_segments_mm(cr, lbj_get(pc, "cropMarks"), img_x, img_y, 0.0, 0.25, false);
             }
         }
-    } else if (has_target) {
-        double usable_w = tw - 2.0 * tmargin;
-        double usable_h = th - 2.0 * tmargin;
-        int p_cols = usable_w >= card_w ? 1 + (int)floor((usable_w - card_w) / (card_w + gap)) : 0;
-        int p_rows = usable_h >= card_h ? 1 + (int)floor((usable_h - card_h) / (card_h + gap)) : 0;
-        int cpp = p_cols * p_rows;
-        double s_avail_w = img_w - 2.0 * pad - 2.0 * crop_ext;
-        double s_avail_h = img_h - 2.0 * pad - 2.0 * crop_ext;
-        int s_cols = s_avail_w >= tw ? 1 + (int)floor((s_avail_w - tw) / (tw + gap)) : 0;
-        int s_rows = s_avail_h >= th ? 1 + (int)floor((s_avail_h - th) / (th + gap)) : 0;
-        int pps = s_cols * s_rows;
-        if (cpp > 0 && pps > 0) {
-            layout_ok = true;
-            int per_sheet = cpp * pps;
-            int total_sheets = ((int)count + per_sheet - 1) / per_sheet;
-            if (total_sheets < 1) total_sheets = 1;
-            double grid_w = s_cols * tw + (s_cols - 1) * gap;
-            double grid_h = s_rows * th + (s_rows - 1) * gap;
-            double base_ox = img_x + (img_w - grid_w) / 2.0;
-            double base_oy = img_y + (img_h - grid_h) / 2.0;
-            for (int s = 0; s < total_sheets; s++) {
-                for (int p = 0; p < pps; p++) {
-                    int pr = p / s_cols, pc = p % s_cols;
-                    double px = base_ox + pc * (tw + gap);
-                    double py = base_oy + pr * (th + gap);
-                    bool any_card = false;
-                    double cgw = p_cols * card_w + (p_cols - 1) * gap;
-                    double cgh = p_rows * card_h + (p_rows - 1) * gap;
-                    double csx = px + (tw - cgw) / 2.0;
-                    double csy = py + (th - cgh) / 2.0;
-                    for (int sl = 0; sl < cpp; sl++) {
-                        int idx = s * per_sheet + p * cpp + sl;
-                        if (idx >= (int)count) break;
-                        any_card = true;
-                        int cr_i = sl / p_cols, cc_i = sl % p_cols;
-                        double cx = csx + cc_i * (card_w + gap);
-                        double cy = csy + cr_i * (card_h + gap);
-                        lb_draw_card_cairo(cr, arts[idx], cards->items[idx], tpl,
-                            lb_pts_from_mm(cx), lb_pts_from_mm(cy), lb_pts_from_mm(card_w), lb_pts_from_mm(card_h), false, bwr_mm);
-                        lb_stroke_crop_box(cr, cx, cy, card_w, card_h, crop_len, crop_off);
-                    }
-                    if (any_card) {
-                        lb_stroke_crop_box(cr, px, py, tw, th, crop_len, crop_off);
-                    }
-                }
-                cairo_show_page(cr);
-            }
-        }
-    } else {
-        double avail_w = img_w - 2.0 * pad - 2.0 * crop_ext;
-        double avail_h = img_h - 2.0 * pad - 2.0 * crop_ext;
-        int cols = avail_w >= card_w ? 1 + (int)floor((avail_w - card_w) / (card_w + gap)) : 0;
-        int rows = avail_h >= card_h ? 1 + (int)floor((avail_h - card_h) / (card_h + gap)) : 0;
-        int per_sheet = cols * rows;
-        if (per_sheet > 0) {
-            layout_ok = true;
-            int total_sheets = ((int)count + per_sheet - 1) / per_sheet;
-            if (total_sheets < 1) total_sheets = 1;
-            double grid_w = cols * card_w + (cols - 1) * gap;
-            double grid_h = rows * card_h + (rows - 1) * gap;
-            double start_x = img_x + (img_w - grid_w) / 2.0;
-            double start_y = img_y + (img_h - grid_h) / 2.0;
-            for (int s = 0; s < total_sheets; s++) {
-                for (int sl = 0; sl < per_sheet; sl++) {
-                    int idx = s * per_sheet + sl;
-                    if (idx >= (int)count) break;
-                    int r = sl / cols, c = sl % cols;
-                    double cx = start_x + c * (card_w + gap);
-                    double cy = start_y + r * (card_h + gap);
-                    lb_draw_card_cairo(cr, arts[idx], cards->items[idx], tpl,
-                        lb_pts_from_mm(cx), lb_pts_from_mm(cy), lb_pts_from_mm(card_w), lb_pts_from_mm(card_h), false, bwr_mm);
-                    lb_stroke_crop_box(cr, cx, cy, card_w, card_h, crop_len, crop_off);
-                }
-                cairo_show_page(cr);
-            }
-        }
+        lb_stroke_segments_mm(cr, lbj_get(page, "targetCrops"), img_x, img_y, 0.0, 0.25, false);
+        lb_stroke_segments_mm(cr, lbj_get(page, "foldMarks"), img_x, img_y, 0.55, 0.5, false);
+        lb_stroke_segments_mm(cr, lbj_get(page, "trimMarks"), img_x, img_y, 0.25, 0.5, true);
+        cairo_show_page(cr);
     }
 
     cairo_destroy(cr);
@@ -965,11 +885,9 @@ int32_t lb_print_cards_panel(
     free(arts);
 
     bool printed = false;
+    bool keep_pdf = true;
     char err_msg[256] = "";
-    if (!layout_ok) {
-        unlink(pdf_path);
-        snprintf(err_msg, sizeof(err_msg), "Selected template does not fit on the chosen paper size.");
-    } else if (open_pdf_only) {
+    if (open_pdf_only) {
         // Open generated print-ready PDF in user's default viewer (e.g., Evince / Zathura / Chromium)
         pid_t pid = fork();
         if (pid == 0) {
@@ -981,33 +899,63 @@ int32_t lb_print_cards_panel(
         }
         printed = true;
     } else {
-        // Submit to CUPS via `lp` at exact 100% scale (no fit-to-page distortion)
+        // Submit to CUPS via `lp` at exact 100% scale (no fit-to-page distortion) with resolved PPD options
         char media_opt[64];
         if (fabs(paper_w - 215.9) < 2.0 && fabs(paper_h - 279.4) < 2.0) {
             snprintf(media_opt, sizeof(media_opt), "media=Letter");
         } else {
             snprintf(media_opt, sizeof(media_opt), "media=A4");
         }
-        char *lp_argv[16];
+
+        size_t ppd_count = (ppd_settings && ppd_settings->type == LBJ_ARR) ? ppd_settings->count : 0;
+        size_t argv_cap = 16 + ppd_count * 2;
+        char **lp_argv = (char **)calloc(argv_cap, sizeof(char *));
+        char **owned_opts = ppd_count > 0 ? (char **)calloc(ppd_count, sizeof(char *)) : NULL;
+        size_t owned_n = 0;
         int argc = 0;
-        lp_argv[argc++] = "lp";
-        if (printer_name && printer_name[0] != '\0') {
-            lp_argv[argc++] = "-d";
-            lp_argv[argc++] = (char *)printer_name;
+
+        if (lp_argv) {
+            lp_argv[argc++] = "lp";
+            if (printer_name && printer_name[0] != '\0') {
+                lp_argv[argc++] = "-d";
+                lp_argv[argc++] = (char *)printer_name;
+            }
+            lp_argv[argc++] = "-t";
+            lp_argv[argc++] = "LoyaltyBase Cards";
+            lp_argv[argc++] = "-o";
+            lp_argv[argc++] = media_opt;
+            lp_argv[argc++] = "-o";
+            lp_argv[argc++] = "print-scaling=none";
+
+            if (owned_opts) {
+                for (size_t i = 0; i < ppd_count; i++) {
+                    const LbJson *kv = ppd_settings->items[i];
+                    const char *k = lbj_str(kv, "key", "");
+                    const char *v = lbj_str(kv, "value", "");
+                    if (k[0] == '\0' || v[0] == '\0') continue;
+                    size_t n = strlen(k) + 1 + strlen(v) + 1;
+                    char *opt = (char *)malloc(n);
+                    if (!opt) continue;
+                    snprintf(opt, n, "%s=%s", k, v);
+                    owned_opts[owned_n++] = opt;
+                    lp_argv[argc++] = "-o";
+                    lp_argv[argc++] = opt;
+                }
+            }
+            lp_argv[argc++] = pdf_path;
+            lp_argv[argc] = NULL;
         }
-        lp_argv[argc++] = "-t";
-        lp_argv[argc++] = "LoyaltyBase Cards";
-        lp_argv[argc++] = "-o";
-        lp_argv[argc++] = media_opt;
-        lp_argv[argc++] = "-o";
-        lp_argv[argc++] = "print-scaling=none";
-        lp_argv[argc++] = pdf_path;
-        lp_argv[argc] = NULL;
 
         int rc = -1;
-        char *out = lb_run_capture(lp_argv, &rc);
+        char *out = lp_argv ? lb_run_capture(lp_argv, &rc) : NULL;
         free(out);
+        for (size_t i = 0; i < owned_n; i++) free(owned_opts[i]);
+        free(owned_opts);
+        free(lp_argv);
+
         if (rc == 0) {
+            unlink(pdf_path);
+            keep_pdf = false;
             printed = true;
         } else {
             // Fall back to opening the PDF so the user can print from their PDF viewer
@@ -1031,7 +979,7 @@ int32_t lb_print_cards_panel(
     lb_buf_push_str(&res, ",\"selectedTemplateId\":");
     lb_buf_push_json_str(&res, tpl_id);
     lb_buf_push_str(&res, ",\"pdfPath\":");
-    lb_buf_push_json_str(&res, layout_ok ? pdf_path : "");
+    lb_buf_push_json_str(&res, keep_pdf ? pdf_path : "");
     lb_buf_push_str(&res, ",\"error\":");
     lb_buf_push_json_str(&res, err_msg);
     lb_buf_push_ch(&res, '}');

@@ -56,16 +56,59 @@ test "pocket page folded booklet imposition on a4 portrait" {
     match layout_cards(15, a4p, pocket, true) {
         .Pages(sheets) => {
             assert sheets.len() == 2
+            // Saddle-stitch page order: sheet 0 gets pages 0, 1, 6, 7 -> pages 0 & 1 (6 cards);
+            // sheet 1 gets pages 2, 3, 4, 5 -> pages 2, 3, 4 (9 cards).
+            assert sheets[0].cards.len() == 6
+            assert sheets[1].cards.len() == 9
             assert !sheets[0].fold_marks.is_empty()
             assert !sheets[0].trim_marks.is_empty()
-            // Top quadrants rotated 180 deg, bottom quadrants 0 deg
+            // Top quadrants rotated 180 deg, bottom quadrants 0 deg; no card crop marks in booklet
             let has_rot180 = false
             let has_rot0 = false
             for c in sheets[0].cards {
+                assert c.crop_marks.is_empty()
                 if c.rotation is .Degrees180 { has_rot180 = true }
                 if c.rotation is .Degrees0 { has_rot0 = true }
             }
             assert has_rot180 && has_rot0
+            assert sheets[0].target_pages.len() == 2
+            assert sheets[0].target_pages[0].page_index == 0
+            assert sheets[0].target_pages[1].page_index == 1
+            assert sheets[1].target_pages.len() == 3
+            assert sheets[1].target_pages[0].page_index == 2
+            assert sheets[1].target_pages[1].page_index == 3
+            assert sheets[1].target_pages[2].page_index == 4
+        }
+        .PaperTooSmall => assert false
+    }
+
+    // Realistic printer margins (4.2 mm) on A4 portrait (201.6 x 288.6 mm imageable):
+    // Compact -> 10 cards/sheet (2x5), Standard ID-1 -> 8 cards/sheet (2x4), Pocket non-booklet -> 4 pages x 3 cards = 12 cards/sheet
+    let a4_inset = PrintSheet {
+        paper: a4p
+        imageable_rect: MmRect { x: 4.2, y: 4.2, width: 201.6, height: 288.6 }
+    }
+    let .Some(c_sum) = layout_summary_sheet(1, a4_inset, PrintTemplate.compact(), false) else { assert false; return }
+    assert c_sum.sheet_columns == 2 && c_sum.sheet_rows == 5 && c_sum.cards_per_sheet == 10
+
+    let .Some(id1_sum) = layout_summary_sheet(1, a4_inset, PrintTemplate.standard_id1(), false) else { assert false; return }
+    assert id1_sum.sheet_columns == 2 && id1_sum.sheet_rows == 4 && id1_sum.cards_per_sheet == 8
+
+    let .Some(p_sum) = layout_summary_sheet(1, a4_inset, pocket, false) else { assert false; return }
+    assert p_sum.sheet_columns == 2 && p_sum.sheet_rows == 2 && p_sum.cards_per_sheet == 12
+    assert p_sum.target_pages_per_sheet == .Some(4) && p_sum.cards_per_target_page == .Some(3)
+
+    // Non-booklet Pocket Page with 1 card centers 1 target page with 8 page crop marks and 0 card crop marks
+    match layout_cards_sheet(1, a4_inset, pocket, false) {
+        .Pages(pages) => {
+            assert pages.len() == 1
+            assert pages[0].cards.len() == 1
+            assert pages[0].cards[0].crop_marks.is_empty()
+            assert pages[0].target_pages.len() == 1
+            assert pages[0].target_pages[0].crop_marks.len() == 8
+            let tp = pages[0].target_pages[0].rect
+            assert std.f64.abs((tp.x + tp.width / 2.0) - 100.8) < 0.001
+            assert std.f64.abs((tp.y + tp.height / 2.0) - 144.3) < 0.001
         }
         .PaperTooSmall => assert false
     }

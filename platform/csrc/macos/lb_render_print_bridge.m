@@ -372,6 +372,10 @@ static void lb_draw_card_dict(CGImageRef art, NSDictionary *card, NSDictionary *
     NSString *displayNumber = [card[@"displayNumber"] isKindOfClass:[NSString class]] ? card[@"displayNumber"] : @"";
     BOOL isQR = [card[@"isQR"] boolValue];
 
+    NSDictionary *placements = [card[@"placements"] isKindOfClass:[NSDictionary class]] ? card[@"placements"] : nil;
+    NSString *tplID = [tpl[@"id"] isKindOfClass:[NSString class]] ? tpl[@"id"] : nil;
+    NSDictionary *placement = (placements && tplID && [placements[tplID] isKindOfClass:[NSDictionary class]]) ? placements[tplID] : card;
+
     if (!isQR) {
         lb_draw_artwork_aspect_fill(art, rect, ctx);
         CGFloat bandH = (CGFloat)bandHMM * scaleY;
@@ -380,8 +384,8 @@ static void lb_draw_card_dict(CGImageRef art, NSDictionary *card, NSDictionary *
         CGContextFillRect(ctx, CGRectMake(rect.origin.x, rect.origin.y, rect.size.width, bandH));
 
         NSString *bits = [card[@"barcodeBits"] isKindOfClass:[NSString class]] ? card[@"barcodeBits"] : @"";
-        double leftQuiet = lb_num(card, @"leftQuietMM", 0.0);
-        double barsW = lb_num(card, @"barsWidthMM", 0.0);
+        double leftQuiet = lb_num(placement, @"leftQuietMM", 0.0);
+        double barsW = lb_num(placement, @"barsWidthMM", 0.0);
         if (bits.length > 0 && barsW > 0) {
             CGFloat barsH = (CGFloat)barcodeHMM * scaleY;
             CGFloat barsMaxY = bandTop - (CGFloat)barcodeTopPadMM * scaleY;
@@ -451,7 +455,7 @@ static void lb_draw_card_dict(CGImageRef art, NSDictionary *card, NSDictionary *
 
         NSString *qrBits = [card[@"qrBits"] isKindOfClass:[NSString class]] ? card[@"qrBits"] : @"";
         NSInteger qrSize = (NSInteger)lb_num(card, @"qrSize", 0);
-        double symSideMM = lb_num(card, @"qrSymbolSideMM", 0.0);
+        double symSideMM = lb_num(placement, @"qrSymbolSideMM", 0.0);
         if (qrSize > 0 && symSideMM > 0) {
             CGFloat sw = (CGFloat)symSideMM * scaleX;
             CGFloat sh = (CGFloat)symSideMM * scaleY;
@@ -625,101 +629,242 @@ static NSString *const LBPrintBookletKey = @"app.loyaltybase.printBooklet";
 @implementation LBPrintLayoutResult
 @end
 
-static NSArray<NSArray<NSNumber *> *> *lb_crop_marks(double x, double y, double w, double h, double len, double offset) {
+static NSInteger lb_grid_capacity(double available, double item, double gutter) {
+    if (!isfinite(available) || !isfinite(item) || !isfinite(gutter) || item <= 0.0 || gutter < 0.0 || available < item) {
+        return 0;
+    }
+    return (NSInteger)floor((available + gutter) / (item + gutter));
+}
+
+static NSArray<NSArray<NSNumber *> *> *lb_crop_marks(double x, double y, double w, double h, double gap, double length) {
     double r = x + w, b = y + h;
+    double near = gap;
+    double far = gap + length;
     return @[
-        @[@(x - offset - len), @(y), @(x - offset), @(y)],
-        @[@(x), @(y - offset - len), @(x), @(y - offset)],
-        @[@(r + offset), @(y), @(r + offset + len), @(y)],
-        @[@(r), @(y - offset - len), @(r), @(y - offset)],
-        @[@(x - offset - len), @(b), @(x - offset), @(b)],
-        @[@(x), @(b + offset), @(x), @(b + offset + len)],
-        @[@(r + offset), @(b), @(r + offset + len), @(b)],
-        @[@(r), @(b + offset), @(r), @(b + offset + len)],
+        @[@(x - far), @(y), @(x - near), @(y)],
+        @[@(x), @(y - far), @(x), @(y - near)],
+        @[@(r + near), @(y), @(r + far), @(y)],
+        @[@(r), @(y - far), @(r), @(y - near)],
+        @[@(x - far), @(b), @(x - near), @(b)],
+        @[@(x), @(b + near), @(x), @(b + far)],
+        @[@(r + near), @(b), @(r + far), @(b)],
+        @[@(r), @(b + near), @(r), @(b + far)],
     ];
 }
 
-static LBPrintLayoutResult *lb_compute_layout(NSInteger count, NSPrintInfo *info, NSDictionary *tpl, BOOL booklet) {
+static NSArray<NSNumber *> *lb_shift_seg(double x1, double y1, double x2, double y2, double ox, double oy) {
+    return @[@(x1 - ox), @(y1 - oy), @(x2 - ox), @(y2 - oy)];
+}
+
+static NSArray<NSArray<NSNumber *> *> *lb_booklet_trim_marks(
+    double halfW, double halfH, double pageW, double pageH,
+    double pMinX, double pMinY, double pMaxX, double pMaxY,
+    double ox, double oy
+) {
+    NSMutableArray *marks = [NSMutableArray array];
+    if (halfW - pageW > 0.5) {
+        double lx = halfW - pageW;
+        if (lx >= pMinX && lx <= pMaxX) {
+            [marks addObject:lb_shift_seg(lx, pMinY, lx, pMaxY, ox, oy)];
+        }
+        double rx = halfW + pageW;
+        if (rx >= pMinX && rx <= pMaxX) {
+            [marks addObject:lb_shift_seg(rx, pMinY, rx, pMaxY, ox, oy)];
+        }
+    }
+    if (halfH - pageH > 0.5) {
+        double ty = halfH - pageH;
+        if (ty >= pMinY && ty <= pMaxY) {
+            [marks addObject:lb_shift_seg(pMinX, ty, pMaxX, ty, ox, oy)];
+        }
+        double by = halfH + pageH;
+        if (by >= pMinY && by <= pMaxY) {
+            [marks addObject:lb_shift_seg(pMinX, by, pMaxX, by, ox, oy)];
+        }
+    }
+    return marks;
+}
+
+static NSArray<NSArray<NSNumber *> *> *lb_booklet_fold_marks(
+    double midX, double midY, double pageW, double pageH,
+    double pMinX, double pMinY, double pMaxX, double pMaxY,
+    double ox, double oy, double minClearX, double minClearY
+) {
+    NSMutableArray *marks = [NSMutableArray array];
+    double edgeInset = 2.0;
+    double tickLen = 6.0;
+    double crossX = fmin(4.0, fmax(1.0, minClearX - 1.0));
+    double crossY = fmin(4.0, fmax(1.0, minClearY - 1.0));
+    BOOL hasRightTrim = (midX - pageW) > 0.5;
+    BOOL hasBottomTrim = (midY - pageH) > 0.5;
+
+    double lStart = pMinX + edgeInset;
+    double lLim = hasRightTrim ? fmin(midX - crossX - 2.0, (midX - pageW) - 2.0) : (midX - crossX - 2.0);
+    double lEnd = fmin(lStart + tickLen, lLim);
+    if (lEnd - lStart > 0.5) {
+        [marks addObject:lb_shift_seg(lStart, midY, lEnd, midY, ox, oy)];
+    }
+
+    double rEnd = pMaxX - edgeInset;
+    double rLim = hasRightTrim ? fmax(midX + crossX + 2.0, (midX + pageW) + 2.0) : (midX + crossX + 2.0);
+    double rStart = fmax(rEnd - tickLen, rLim);
+    if (rEnd - rStart > 0.5) {
+        [marks addObject:lb_shift_seg(rStart, midY, rEnd, midY, ox, oy)];
+    }
+
+    double tStart = pMinY + edgeInset;
+    double tLim = hasBottomTrim ? fmin(midY - crossY - 2.0, (midY - pageH) - 2.0) : (midY - crossY - 2.0);
+    double tEnd = fmin(tStart + tickLen, tLim);
+    if (tEnd - tStart > 0.5) {
+        [marks addObject:lb_shift_seg(midX, tStart, midX, tEnd, ox, oy)];
+    }
+
+    double bEnd = pMaxY - edgeInset;
+    double bLim = hasBottomTrim ? fmax(midY + crossY + 2.0, (midY + pageH) + 2.0) : (midY + crossY + 2.0);
+    double bStart = fmax(bEnd - tickLen, bLim);
+    if (bEnd - bStart > 0.5) {
+        [marks addObject:lb_shift_seg(midX, bStart, midX, bEnd, ox, oy)];
+    }
+
+    [marks addObject:lb_shift_seg(midX - crossX, midY, midX + crossX, midY, ox, oy)];
+    [marks addObject:lb_shift_seg(midX, midY - crossY, midX, midY + crossY, ox, oy)];
+    return marks;
+}
+
+static LBPrintLayoutResult *lb_compute_layout_sheet(
+    NSInteger count,
+    double paperW, double paperH,
+    double imgX, double imgY, double imgW, double imgH,
+    NSDictionary *tpl,
+    BOOL booklet
+) {
     LBPrintLayoutResult *res = [[LBPrintLayoutResult alloc] init];
-    double cardW = lb_num(tpl, @"cardWidthMM", 85.60);
-    double cardH = lb_num(tpl, @"cardHeightMM", 53.98);
-    double gap = lb_num(tpl, @"cardGapMM", 6.0);
-    double cropLen = 4.0, cropOff = 1.0, cropExt = 5.0;
-    double pad = 8.0;
+    double cardW = lb_num(tpl, @"cardWidthMM", 75.00);
+    double cardH = lb_num(tpl, @"cardHeightMM", 47.30);
+    double gap = lb_num(tpl, @"cardGapMM", 8.0);
+    double cropGap = lb_num(tpl, @"cropMarkGapMM", 1.0);
+    double cropLen = lb_num(tpl, @"cropMarkLengthMM", 2.5);
+    BOOL showsCropMarks = tpl[@"showsCropMarks"] != nil ? [tpl[@"showsCropMarks"] boolValue] : YES;
 
-    double paperW = lb_mm_from_pts(info.paperSize.width);
-    double paperH = lb_mm_from_pts(info.paperSize.height);
-    NSRect img = info.imageablePageBounds;
-    double imgX = lb_mm_from_pts(img.origin.x);
-    double imgY = lb_mm_from_pts(info.paperSize.height - NSMaxY(img));
-    double imgW = lb_mm_from_pts(img.size.width);
-    double imgH = lb_mm_from_pts(img.size.height);
+    if (count <= 0 || !isfinite(cardW) || cardW <= 0.0 || !isfinite(cardH) || cardH <= 0.0 || !isfinite(gap) || gap < 0.0) {
+        res.paperTooSmall = YES;
+        return res;
+    }
 
-    BOOL hasTarget = tpl[@"targetPageWidthMM"] != nil && [tpl[@"targetPageWidthMM"] doubleValue] > 0;
+    double tw = lb_num(tpl, @"targetPageWidthMM", 0.0);
+    double th = lb_num(tpl, @"targetPageHeightMM", 0.0);
+    BOOL hasTarget = (tw > 0.0 && th > 0.0);
+
     if (booklet && hasTarget && [tpl[@"supportsBooklet"] boolValue]) {
-        double tw = lb_num(tpl, @"targetPageWidthMM", 0);
-        double th = lb_num(tpl, @"targetPageHeightMM", 0);
-        double tmargin = lb_num(tpl, @"targetPageMarginMM", 6.0);
-        double usableW = tw - 2 * tmargin;
-        double usableH = th - 2 * tmargin;
-        NSInteger pCols = usableW >= cardW ? 1 + (NSInteger)floor((usableW - cardW) / (cardW + gap)) : 0;
-        NSInteger pRows = usableH >= cardH ? 1 + (NSInteger)floor((usableH - cardH) / (cardH + gap)) : 0;
-        NSInteger cpp = pCols * pRows;
-        double sheetW = paperW / 2.0, sheetH = paperH / 2.0;
-        if (cpp <= 0 || tw > sheetW + 0.01 || th > sheetH + 0.01 || imgW < cardW || imgH < cardH) {
+        NSInteger tCols = (NSInteger)lb_num(tpl, @"targetPageColumns", 0);
+        NSInteger tRows = (NSInteger)lb_num(tpl, @"targetPageRows", 0);
+        if (!isfinite(paperW) || paperW <= 0.0 || !isfinite(paperH) || paperH <= 0.0
+            || !isfinite(imgX) || !isfinite(imgY) || !isfinite(imgW) || imgW <= 0.0
+            || !isfinite(imgH) || imgH <= 0.0 || tCols <= 0 || tRows <= 0) {
             res.paperTooSmall = YES;
             return res;
         }
-        NSInteger perSheet = cpp * 4;
-        NSInteger totalSheets = count > 0 ? (count + perSheet - 1) / perSheet : 1;
-        res.sheetCount = totalSheets;
-        res.cardsPerSheet = perSheet;
+        double pMinX = fmax(0.0, imgX);
+        double pMinY = fmax(0.0, imgY);
+        double pMaxX = fmin(paperW, imgX + imgW);
+        double pMaxY = fmin(paperH, imgY + imgH);
+        if (pMaxX <= pMinX || pMaxY <= pMinY) {
+            res.paperTooSmall = YES;
+            return res;
+        }
+        double halfW = paperW / 2.0;
+        double halfH = paperH / 2.0;
+        if (halfW < tw - 1e-9 || halfH < th - 1e-9) {
+            res.paperTooSmall = YES;
+            return res;
+        }
+
+        double innerW = (double)tCols * cardW + (double)(tCols - 1) * gap;
+        double innerH = (double)tRows * cardH + (double)(tRows - 1) * gap;
+
+        // Saddle-stitch nested booklet quadrants (exact parity with core/src/print/layout.blood):
+        // 0: TL (rot 180), 1: BL (rot 0), 2: BR (rot 0), 3: TR (rot 180)
+        NSInteger qCol[4] = { 0, 0, 1, 1 };
+        NSInteger qRow[4] = { 0, 1, 1, 0 };
+        BOOL qRot[4] = { YES, NO, NO, YES };
+        double innerOx[4];
+        double innerOy[4];
+        double minClearX = INFINITY;
+        double minClearY = INFINITY;
+
+        for (int q = 0; q < 4; q++) {
+            double pageX = qCol[q] == 0 ? (halfW - tw) : halfW;
+            double pageY = qRow[q] == 0 ? (halfH - th) : halfH;
+            double sMinX = fmax(pageX, pMinX);
+            double sMaxX = fmin(pageX + tw, pMaxX);
+            double sMinY = fmax(pageY, pMinY);
+            double sMaxY = fmin(pageY + th, pMaxY);
+            if (sMaxX - sMinX < innerW - 1e-9 || sMaxY - sMinY < innerH - 1e-9) {
+                res.paperTooSmall = YES;
+                return res;
+            }
+            double idealX = pageX + (tw - innerW) / 2.0;
+            double idealY = pageY + (th - innerH) / 2.0;
+            double originX = fmin(fmax(idealX, sMinX), sMaxX - innerW);
+            double originY = fmin(fmax(idealY, sMinY), sMaxY - innerH);
+
+            double cxClear = qCol[q] == 0 ? (halfW - (originX + innerW)) : (originX - halfW);
+            double cyClear = qRow[q] == 0 ? (halfH - (originY + innerH)) : (originY - halfH);
+            minClearX = fmin(minClearX, cxClear);
+            minClearY = fmin(minClearY, cyClear);
+
+            innerOx[q] = originX - imgX;
+            innerOy[q] = originY - imgY;
+        }
+
+        NSArray *foldMarks = lb_booklet_fold_marks(halfW, halfH, tw, th, pMinX, pMinY, pMaxX, pMaxY, imgX, imgY, minClearX, minClearY);
+        NSArray *trimMarks = lb_booklet_trim_marks(halfW, halfH, tw, th, pMinX, pMinY, pMaxX, pMaxY, imgX, imgY);
+
+        NSInteger perTp = tCols * tRows;
+        NSInteger tpPerSheet = 4;
+        NSInteger totalTps = (count + perTp - 1) / perTp;
+        NSInteger sheetCount = (totalTps + tpPerSheet - 1) / tpPerSheet;
+        NSInteger totalBookletPages = sheetCount * tpPerSheet;
+
+        res.sheetCount = sheetCount;
+        res.cardsPerSheet = tpPerSheet * perTp;
         res.sheetCols = 2;
         res.sheetRows = 2;
-        res.targetPagesPerSheet = 4;
-        res.cardsPerTargetPage = cpp;
+        res.targetPagesPerSheet = tpPerSheet;
+        res.cardsPerTargetPage = perTp;
         res.isBooklet = YES;
-        NSMutableArray *pages = [NSMutableArray array];
-        double halfX = paperW / 2.0 - imgX;
-        double halfY = paperH / 2.0 - imgY;
-        for (NSInteger s = 0; s < totalSheets; s++) {
+
+        NSMutableArray *pages = [NSMutableArray arrayWithCapacity:(NSUInteger)sheetCount];
+        for (NSInteger s = 0; s < sheetCount; s++) {
+            NSInteger qPages[4] = {
+                2 * s,
+                2 * s + 1,
+                totalBookletPages - 2 - 2 * s,
+                totalBookletPages - 1 - 2 * s,
+            };
             NSMutableArray *placed = [NSMutableArray array];
-            NSInteger qPages[4] = { 2 * totalSheets - 1 - s, 2 * totalSheets + s, s, 4 * totalSheets - 1 - s };
-            BOOL qRot[4] = { YES, YES, NO, NO };
-            double qOx[4] = { halfX - tw, halfX, halfX - tw, halfX };
-            double qOy[4] = { halfY - th, halfY - th, halfY, halfY };
-            for (int q = 0; q < 4; q++) {
-                NSInteger logicalPage = qPages[q];
-                double ox = qOx[q], oy = qOy[q];
-                double gw = pCols * cardW + (pCols - 1) * gap;
-                double gh = pRows * cardH + (pRows - 1) * gap;
-                double startX = ox + (tw - gw) / 2.0;
-                double startY = oy + (th - gh) / 2.0;
-                for (NSInteger slot = 0; slot < cpp; slot++) {
-                    NSInteger cardIdx = logicalPage * cpp + slot;
-                    if (cardIdx >= count) continue;
-                    NSInteger r = slot / pCols;
-                    NSInteger c = slot % pCols;
-                    double cx = qRot[q] ? (ox + tw - (startX - ox) - (c + 1) * cardW - c * gap) : (startX + c * (cardW + gap));
-                    double cy = qRot[q] ? (oy + th - (startY - oy) - (r + 1) * cardH - r * gap) : (startY + r * (cardH + gap));
+            for (int qi = 0; qi < 4; qi++) {
+                NSInteger bp = qPages[qi];
+                NSInteger firstCard = bp * perTp;
+                if (firstCard >= count) continue;
+                BOOL rot = qRot[qi];
+                NSInteger avail = count - firstCard;
+                NSInteger nCards = avail < perTp ? avail : perTp;
+                for (NSInteger si = 0; si < nCards; si++) {
+                    NSInteger ucol = si % tCols;
+                    NSInteger urow = si / tCols;
+                    NSInteger pcol = rot ? (tCols - 1 - ucol) : ucol;
+                    NSInteger prow = rot ? (tRows - 1 - urow) : urow;
+                    double cx = innerOx[qi] + (double)pcol * (cardW + gap);
+                    double cy = innerOy[qi] + (double)prow * (cardH + gap);
                     [placed addObject:@{
-                        @"cardIndex" : @(cardIdx),
+                        @"cardIndex" : @(firstCard + si),
                         @"x" : @(cx), @"y" : @(cy), @"w" : @(cardW), @"h" : @(cardH),
-                        @"rot180" : @(qRot[q]),
-                        @"cropMarks" : lb_crop_marks(cx, cy, cardW, cardH, cropLen, cropOff),
+                        @"rot180" : @(rot),
+                        @"cropMarks" : @[],
                     }];
                 }
             }
-            NSArray *foldMarks = @[
-                @[@(0.0), @(halfY), @(imgW), @(halfY)],
-                @[@(halfX), @(0.0), @(halfX), @(imgH)],
-            ];
-            NSArray *trimMarks = @[
-                @[@(halfX - tw), @(0.0), @(halfX - tw), @(imgH)],
-                @[@(halfX + tw), @(0.0), @(halfX + tw), @(imgH)],
-                @[@(0.0), @(halfY - th), @(imgW), @(halfY - th)],
-                @[@(0.0), @(halfY + th), @(imgW), @(halfY + th)],
-            ];
             [pages addObject:@{ @"cards" : placed, @"targetCrops" : @[], @"foldMarks" : foldMarks, @"trimMarks" : trimMarks }];
         }
         res.pages = pages;
@@ -727,110 +872,143 @@ static LBPrintLayoutResult *lb_compute_layout(NSInteger count, NSPrintInfo *info
     }
 
     if (hasTarget) {
-        double tw = lb_num(tpl, @"targetPageWidthMM", 0);
-        double th = lb_num(tpl, @"targetPageHeightMM", 0);
-        double tmargin = lb_num(tpl, @"targetPageMarginMM", 6.0);
-        double usableW = tw - 2 * tmargin;
-        double usableH = th - 2 * tmargin;
-        NSInteger pCols = usableW >= cardW ? 1 + (NSInteger)floor((usableW - cardW) / (cardW + gap)) : 0;
-        NSInteger pRows = usableH >= cardH ? 1 + (NSInteger)floor((usableH - cardH) / (cardH + gap)) : 0;
-        NSInteger cpp = pCols * pRows;
-        double sAvailW = imgW - 2 * pad - 2 * cropExt;
-        double sAvailH = imgH - 2 * pad - 2 * cropExt;
-        NSInteger sCols = sAvailW >= tw ? 1 + (NSInteger)floor((sAvailW - tw) / (tw + gap)) : 0;
-        NSInteger sRows = sAvailH >= th ? 1 + (NSInteger)floor((sAvailH - th) / (th + gap)) : 0;
-        NSInteger pps = sCols * sRows;
-        if (cpp <= 0 || pps <= 0) {
+        double pg = lb_num(tpl, @"targetPageGutterMM", 6.0);
+        NSInteger tCols = (NSInteger)lb_num(tpl, @"targetPageColumns", 0);
+        NSInteger tRows = (NSInteger)lb_num(tpl, @"targetPageRows", 0);
+        NSInteger perTp = tCols * tRows;
+        NSInteger capCols = lb_grid_capacity(imgW, tw, pg);
+        NSInteger capRows = lb_grid_capacity(imgH, th, pg);
+        if (capCols <= 0 || capRows <= 0 || perTp <= 0) {
             res.paperTooSmall = YES;
             return res;
         }
-        NSInteger perSheet = cpp * pps;
-        NSInteger totalSheets = count > 0 ? (count + perSheet - 1) / perSheet : 1;
-        res.sheetCount = totalSheets;
-        res.cardsPerSheet = perSheet;
-        res.sheetCols = sCols;
-        res.sheetRows = sRows;
-        res.targetPagesPerSheet = pps;
-        res.cardsPerTargetPage = cpp;
-        double gridW = sCols * tw + (sCols - 1) * gap;
-        double gridH = sRows * th + (sRows - 1) * gap;
-        double baseOriginX = (imgW - gridW) / 2.0;
-        double baseOriginY = (imgH - gridH) / 2.0;
-        NSMutableArray *pages = [NSMutableArray array];
-        for (NSInteger s = 0; s < totalSheets; s++) {
+        BOOL showsPageCrops = tpl[@"showsTargetPageCropMarks"] != nil ? [tpl[@"showsTargetPageCropMarks"] boolValue] : YES;
+        BOOL showsCardCrops = tpl[@"showsTargetCardCropMarks"] != nil ? [tpl[@"showsTargetCardCropMarks"] boolValue] : NO;
+        double pageCropGap = lb_num(tpl, @"targetPageCropMarkGapMM", 1.0);
+        double pageCropLen = lb_num(tpl, @"targetPageCropMarkLengthMM", 1.8);
+
+        NSInteger tpPerSheet = capCols * capRows;
+        NSInteger totalTps = (count + perTp - 1) / perTp;
+        NSInteger sheetCount = (totalTps + tpPerSheet - 1) / tpPerSheet;
+
+        res.sheetCount = sheetCount;
+        res.cardsPerSheet = tpPerSheet * perTp;
+        res.sheetCols = capCols;
+        res.sheetRows = capRows;
+        res.targetPagesPerSheet = tpPerSheet;
+        res.cardsPerTargetPage = perTp;
+        res.isBooklet = NO;
+
+        double innerW = (double)tCols * cardW + (double)(tCols - 1) * gap;
+        double innerH = (double)tRows * cardH + (double)(tRows - 1) * gap;
+        double innerOx = (tw - innerW) / 2.0;
+        double innerOy = (th - innerH) / 2.0;
+
+        NSMutableArray *pages = [NSMutableArray arrayWithCapacity:(NSUInteger)sheetCount];
+        NSInteger remTps = totalTps;
+        NSInteger remCards = count;
+        NSInteger nextCard = 0;
+
+        while (remTps > 0) {
+            NSInteger sheetTps = remTps < tpPerSheet ? remTps : tpPerSheet;
+            NSInteger cols = sheetTps < capCols ? sheetTps : capCols;
+            NSInteger rows = (sheetTps + cols - 1) / cols;
+            double gridW = (double)cols * tw + (double)(cols - 1) * pg;
+            double gridH = (double)rows * th + (double)(rows - 1) * pg;
+            double ox = (imgW - gridW) / 2.0;
+            double oy = (imgH - gridH) / 2.0;
+
             NSMutableArray *placed = [NSMutableArray array];
             NSMutableArray *tcrops = [NSMutableArray array];
-            for (NSInteger p = 0; p < pps; p++) {
-                NSInteger pr = p / sCols, pc = p % sCols;
-                double px = baseOriginX + pc * (tw + gap);
-                double py = baseOriginY + pr * (th + gap);
-                BOOL anyCard = NO;
-                double cgw = pCols * cardW + (pCols - 1) * gap;
-                double cgh = pRows * cardH + (pRows - 1) * gap;
-                double csx = px + (tw - cgw) / 2.0;
-                double csy = py + (th - cgh) / 2.0;
-                for (NSInteger sl = 0; sl < cpp; sl++) {
-                    NSInteger idx = s * perSheet + p * cpp + sl;
-                    if (idx >= count) break;
-                    anyCard = YES;
-                    NSInteger cr = sl / pCols, cc = sl % pCols;
-                    double cx = csx + cc * (cardW + gap);
-                    double cy = csy + cr * (cardH + gap);
+            for (NSInteger tpI = 0; tpI < sheetTps; tpI++) {
+                NSInteger tc = tpI % cols;
+                NSInteger tr = tpI / cols;
+                double px = ox + (double)tc * (tw + pg);
+                double py = oy + (double)tr * (th + pg);
+                if (showsPageCrops) {
+                    [tcrops addObjectsFromArray:lb_crop_marks(px, py, tw, th, pageCropGap, pageCropLen)];
+                }
+                NSInteger nCards = remCards < perTp ? remCards : perTp;
+                for (NSInteger slot = 0; slot < nCards; slot++) {
+                    NSInteger cc = slot % tCols;
+                    NSInteger cr = slot / tCols;
+                    double cx = px + innerOx + (double)cc * (cardW + gap);
+                    double cy = py + innerOy + (double)cr * (cardH + gap);
+                    NSArray *cmarks = showsCardCrops ? lb_crop_marks(cx, cy, cardW, cardH, cropGap, cropLen) : @[];
                     [placed addObject:@{
-                        @"cardIndex" : @(idx),
+                        @"cardIndex" : @(nextCard),
                         @"x" : @(cx), @"y" : @(cy), @"w" : @(cardW), @"h" : @(cardH),
                         @"rot180" : @NO,
-                        @"cropMarks" : lb_crop_marks(cx, cy, cardW, cardH, cropLen, cropOff),
+                        @"cropMarks" : cmarks,
                     }];
+                    nextCard += 1;
                 }
-                if (anyCard) {
-                    [tcrops addObjectsFromArray:lb_crop_marks(px, py, tw, th, cropLen, cropOff)];
-                }
+                remCards -= nCards;
             }
             [pages addObject:@{ @"cards" : placed, @"targetCrops" : tcrops, @"foldMarks" : @[], @"trimMarks" : @[] }];
+            remTps -= sheetTps;
         }
         res.pages = pages;
         return res;
     }
 
-    double availW = imgW - 2 * pad - 2 * cropExt;
-    double availH = imgH - 2 * pad - 2 * cropExt;
-    NSInteger cols = availW >= cardW ? 1 + (NSInteger)floor((availW - cardW) / (cardW + gap)) : 0;
-    NSInteger rows = availH >= cardH ? 1 + (NSInteger)floor((availH - cardH) / (cardH + gap)) : 0;
-    NSInteger perSheet = cols * rows;
-    if (perSheet <= 0) {
+    NSInteger capCols = lb_grid_capacity(imgW, cardW, gap);
+    NSInteger capRows = lb_grid_capacity(imgH, cardH, gap);
+    NSInteger perPage = capCols * capRows;
+    if (capCols <= 0 || capRows <= 0) {
         res.paperTooSmall = YES;
         return res;
     }
-    NSInteger totalSheets = count > 0 ? (count + perSheet - 1) / perSheet : 1;
-    res.sheetCount = totalSheets;
-    res.cardsPerSheet = perSheet;
-    res.sheetCols = cols;
-    res.sheetRows = rows;
-    double gridW = cols * cardW + (cols - 1) * gap;
-    double gridH = rows * cardH + (rows - 1) * gap;
-    double startX = (imgW - gridW) / 2.0;
-    double startY = (imgH - gridH) / 2.0;
-    NSMutableArray *pages = [NSMutableArray array];
-    for (NSInteger s = 0; s < totalSheets; s++) {
-        NSMutableArray *placed = [NSMutableArray array];
-        for (NSInteger sl = 0; sl < perSheet; sl++) {
-            NSInteger idx = s * perSheet + sl;
-            if (idx >= count) break;
-            NSInteger r = sl / cols, c = sl % cols;
-            double cx = startX + c * (cardW + gap);
-            double cy = startY + r * (cardH + gap);
+    NSInteger sheetCount = (count + perPage - 1) / perPage;
+    res.sheetCount = sheetCount;
+    res.cardsPerSheet = perPage;
+    res.sheetCols = capCols;
+    res.sheetRows = capRows;
+    res.isBooklet = NO;
+
+    NSMutableArray *pages = [NSMutableArray arrayWithCapacity:(NSUInteger)sheetCount];
+    NSInteger remaining = count;
+    NSInteger nextIdx = 0;
+    while (remaining > 0) {
+        NSInteger pageCount = remaining < perPage ? remaining : perPage;
+        NSInteger cols = pageCount < capCols ? pageCount : capCols;
+        NSInteger rows = (pageCount + cols - 1) / cols;
+        double gridW = (double)cols * cardW + (double)(cols - 1) * gap;
+        double gridH = (double)rows * cardH + (double)(rows - 1) * gap;
+        double ox = (imgW - gridW) / 2.0;
+        double oy = (imgH - gridH) / 2.0;
+
+        NSMutableArray *placed = [NSMutableArray arrayWithCapacity:(NSUInteger)pageCount];
+        for (NSInteger idx = 0; idx < pageCount; idx++) {
+            NSInteger col = idx % cols;
+            NSInteger row = idx / cols;
+            double cx = ox + (double)col * (cardW + gap);
+            double cy = oy + (double)row * (cardH + gap);
+            NSArray *marks = showsCropMarks ? lb_crop_marks(cx, cy, cardW, cardH, cropGap, cropLen) : @[];
             [placed addObject:@{
-                @"cardIndex" : @(idx),
+                @"cardIndex" : @(nextIdx),
                 @"x" : @(cx), @"y" : @(cy), @"w" : @(cardW), @"h" : @(cardH),
                 @"rot180" : @NO,
-                @"cropMarks" : lb_crop_marks(cx, cy, cardW, cardH, cropLen, cropOff),
+                @"cropMarks" : marks,
             }];
+            nextIdx += 1;
         }
         [pages addObject:@{ @"cards" : placed, @"targetCrops" : @[], @"foldMarks" : @[], @"trimMarks" : @[] }];
+        remaining -= pageCount;
     }
     res.pages = pages;
     return res;
+}
+
+static LBPrintLayoutResult *lb_compute_layout(NSInteger count, NSPrintInfo *info, NSDictionary *tpl, BOOL booklet) {
+    double paperW = lb_mm_from_pts(info.paperSize.width);
+    double paperH = lb_mm_from_pts(info.paperSize.height);
+    NSRect img = info.imageablePageBounds;
+    double imgX = lb_mm_from_pts(img.origin.x);
+    double imgY = lb_mm_from_pts(info.paperSize.height - NSMaxY(img));
+    double imgW = lb_mm_from_pts(img.size.width);
+    double imgH = lb_mm_from_pts(img.size.height);
+    return lb_compute_layout_sheet(count, paperW, paperH, imgX, imgY, imgW, imgH, tpl, booklet);
 }
 
 static NSDictionary *lb_find_template(NSArray<NSDictionary *> *templates, NSString *tplId) {
@@ -849,6 +1027,7 @@ static NSDictionary *lb_find_template(NSArray<NSDictionary *> *templates, NSStri
 @property (nonatomic, strong) NSButton *bookletCheckbox;
 @property (nonatomic, strong) NSTextField *summaryLabel;
 @property (nonatomic, strong) NSTextField *warningLabel;
+- (void)refreshStatus;
 @end
 
 @implementation LBPrintTemplateAccessoryController
@@ -858,7 +1037,7 @@ static NSDictionary *lb_find_template(NSArray<NSDictionary *> *templates, NSStri
     if (self) {
         _templates = templates;
         _cardCount = cardCount;
-        _selectedTemplateID = initialId ?: (templates.firstObject[@"id"] ?: @"id1");
+        _selectedTemplateID = initialId ?: (templates.firstObject[@"id"] ?: @"compact");
         _bookletEnabled = NO;
         self.title = @"Card Template";
     }
@@ -874,7 +1053,7 @@ static NSDictionary *lb_find_template(NSArray<NSDictionary *> *templates, NSStri
     if ([representedObject isKindOfClass:[NSPrintInfo class]]) {
         NSPrintInfo *info = (NSPrintInfo *)representedObject;
         NSDictionary *tpl = [self currentTemplate];
-        info.dictionary[LBPrintTemplateKey] = tpl[@"id"] ?: @"id1";
+        info.dictionary[LBPrintTemplateKey] = tpl[@"id"] ?: @"compact";
         info.dictionary[LBPrintBookletKey] = @(self.bookletEnabled && [tpl[@"supportsBooklet"] boolValue]);
     }
     [self refreshStatus];
@@ -900,6 +1079,7 @@ static NSDictionary *lb_find_template(NSArray<NSDictionary *> *templates, NSStri
     row.spacing = 8;
 
     self.bookletCheckbox = [NSButton checkboxWithTitle:@"Print as folded booklet" target:self action:@selector(bookletChanged:)];
+    self.bookletCheckbox.toolTip = @"Arrange 4 pocket pages per A4 sheet so folding each sheet twice in half and nesting them in order forms a single upright booklet.";
     self.summaryLabel = [NSTextField wrappingLabelWithString:@""];
     self.summaryLabel.font = [NSFont systemFontOfSize:[NSFont smallSystemFontSize]];
     self.summaryLabel.textColor = [NSColor secondaryLabelColor];
@@ -921,6 +1101,9 @@ static NSDictionary *lb_find_template(NSArray<NSDictionary *> *templates, NSStri
         [stack.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:12],
         [stack.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-12],
         [stack.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-8],
+        [row.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
+        [self.summaryLabel.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
+        [self.warningLabel.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
     ]];
     self.view = root;
     [self refreshStatus];
@@ -951,6 +1134,34 @@ static NSDictionary *lb_find_template(NSArray<NSDictionary *> *templates, NSStri
     [self refreshStatus];
 }
 
+- (NSString *)formatSummary:(LBPrintLayoutResult *)layout {
+    NSString *sheetWord = layout.sheetCount == 1 ? @"sheet" : @"sheets";
+    if (layout.targetPagesPerSheet > 0 && layout.cardsPerTargetPage > 0) {
+        NSString *pageWord = layout.targetPagesPerSheet == 1 ? @"page" : @"pages";
+        NSString *cardWord = layout.cardsPerTargetPage == 1 ? @"card" : @"cards";
+        if (layout.isBooklet) {
+            NSString *instructions = layout.sheetCount > 1
+                ? @"Fold each sheet horizontally (blank sides together), then vertically, nest in order (sheet 1 outside), and trim right & bottom edges."
+                : @"Fold horizontally (blank sides together), then vertically, and trim right & bottom edges.";
+            return [NSString stringWithFormat:@"Booklet: %ld %@/sheet (2 × 2) • %ld %@/page • %ld %@\n%@",
+                (long)layout.targetPagesPerSheet, pageWord,
+                (long)layout.cardsPerTargetPage, cardWord,
+                (long)layout.sheetCount, sheetWord,
+                instructions];
+        }
+        return [NSString stringWithFormat:@"%ld template %@/sheet (%ld × %ld) • %ld %@/page • %ld %@",
+            (long)layout.targetPagesPerSheet, pageWord,
+            (long)layout.sheetCols, (long)layout.sheetRows,
+            (long)layout.cardsPerTargetPage, cardWord,
+            (long)layout.sheetCount, sheetWord];
+    }
+    NSString *cardWord = layout.cardsPerSheet == 1 ? @"card" : @"cards";
+    return [NSString stringWithFormat:@"%ld %@/sheet (%ld × %ld) • %ld %@",
+        (long)layout.cardsPerSheet, cardWord,
+        (long)layout.sheetCols, (long)layout.sheetRows,
+        (long)layout.sheetCount, sheetWord];
+}
+
 - (void)refreshStatus {
     NSDictionary *tpl = [self currentTemplate];
     for (NSInteger i = 0; i < (NSInteger)self.templates.count; i++) {
@@ -965,32 +1176,94 @@ static NSDictionary *lb_find_template(NSArray<NSDictionary *> *templates, NSStri
     self.bookletCheckbox.state = active ? NSControlStateValueOn : NSControlStateValueOff;
     self.bookletCheckbox.title = supports ? @"Print as folded booklet" : @"Print as folded booklet (Pocket Page only)";
 
+    NSMutableArray<NSString *> *warnings = [NSMutableArray array];
     if ([self.representedObject isKindOfClass:[NSPrintInfo class]]) {
         LBPrintLayoutResult *layout = lb_compute_layout(self.cardCount, (NSPrintInfo *)self.representedObject, tpl, active);
         if (layout.paperTooSmall) {
             self.summaryLabel.stringValue = active
                 ? @"Does not fit as a 4-page folded booklet on current paper at real size."
                 : @"Does not fit on current paper at real size.";
-            self.warningLabel.stringValue = @"Choose a larger paper size or a smaller template.";
-            self.warningLabel.hidden = NO;
+            [warnings addObject:(active
+                ? @"This paper is too small for a 4-page folded booklet at real size. Choose portrait A4 or a larger paper size. Cards are never scaled down."
+                : @"This paper is too small for the selected template at real size. Choose a larger paper size or a different template. Cards are never scaled down.")];
         } else {
-            self.summaryLabel.stringValue = [NSString stringWithFormat:@"%ld cards/sheet (%ld × %ld) • %ld sheet(s)",
-                (long)layout.cardsPerSheet, (long)layout.sheetCols, (long)layout.sheetRows, (long)layout.sheetCount];
-            self.warningLabel.hidden = YES;
+            self.summaryLabel.stringValue = [self formatSummary:layout];
         }
+    }
+
+    NSString *bcWarn = [tpl[@"barcodeWarning"] isKindOfClass:[NSString class]] ? tpl[@"barcodeWarning"] : @"";
+    if (bcWarn.length > 0) {
+        [warnings addObject:bcWarn];
+    }
+
+    if (warnings.count == 0) {
+        self.warningLabel.stringValue = @"";
+        self.warningLabel.hidden = YES;
+    } else {
+        self.warningLabel.stringValue = [warnings componentsJoinedByString:@"\n"];
+        self.warningLabel.hidden = NO;
     }
 }
 
 - (NSArray<NSDictionary<NSPrintPanelAccessorySummaryKey, NSString *> *> *)localizedSummaryItems {
     NSDictionary *tpl = [self currentTemplate];
-    return @[@{
+    NSMutableArray *items = [NSMutableArray arrayWithObject:@{
         NSPrintPanelAccessorySummaryItemNameKey : @"Card Template",
         NSPrintPanelAccessorySummaryItemDescriptionKey : (tpl[@"menuTitle"] ?: @"Card"),
     }];
+    if ([tpl[@"supportsBooklet"] boolValue]) {
+        [items addObject:@{
+            NSPrintPanelAccessorySummaryItemNameKey : @"Booklet Format",
+            NSPrintPanelAccessorySummaryItemDescriptionKey : (self.bookletEnabled ? @"Folded booklet (4 pages/sheet)" : @"Cut pages"),
+        }];
+    }
+    return items;
 }
 
 - (NSSet<NSString *> *)keyPathsForValuesAffectingPreview {
     return [NSSet setWithObjects:@"selectedTemplateID", @"bookletEnabled", nil];
+}
+
+@end
+
+@interface LBCardPrintPanel : NSPrintPanel
+@property (nonatomic, strong) NSArray<NSDictionary *> *templates;
+@property (nonatomic, assign) NSInteger cardCount;
+@property (nonatomic, copy) NSString *confirmBlockTitle;
+@property (nonatomic, copy) NSString *confirmBlockDetail;
+@end
+
+@implementation LBCardPrintPanel
+
+- (NSInteger)runModalWithPrintInfo:(NSPrintInfo *)printInfo {
+    self.confirmBlockTitle = nil;
+    self.confirmBlockDetail = nil;
+    NSInteger result = [super runModalWithPrintInfo:printInfo];
+    if (result != NSModalResponseOK) {
+        return result;
+    }
+    NSString *tplId = printInfo.dictionary[LBPrintTemplateKey] ?: @"compact";
+    NSDictionary *tpl = lb_find_template(self.templates, tplId);
+    BOOL booklet = [tpl[@"supportsBooklet"] boolValue] && [printInfo.dictionary[LBPrintBookletKey] boolValue];
+    LBPrintLayoutResult *layout = lb_compute_layout(self.cardCount, printInfo, tpl, booklet);
+    if (layout.paperTooSmall) {
+        NSString *menuTitle = tpl[@"menuTitle"] ?: tpl[@"name"] ?: @"Card";
+        if (booklet) {
+            self.confirmBlockTitle = @"This paper is too small for a 4-page folded booklet at real size. Choose portrait A4 or a larger paper size. Cards are never scaled down.";
+            self.confirmBlockDetail = [NSString stringWithFormat:@"Selected template: %@ (Folded booklet).", menuTitle];
+        } else {
+            self.confirmBlockTitle = @"This paper is too small for the selected template at real size. Choose a larger paper size or a different template. Cards are never scaled down.";
+            self.confirmBlockDetail = [NSString stringWithFormat:@"Selected template: %@.", menuTitle];
+        }
+        return NSModalResponseCancel;
+    }
+    NSString *bcWarn = [tpl[@"barcodeWarning"] isKindOfClass:[NSString class]] ? tpl[@"barcodeWarning"] : @"";
+    if (bcWarn.length > 0) {
+        self.confirmBlockTitle = @"One or more selected cards have a barcode too dense for this template. Choose a template with wider cards.";
+        self.confirmBlockDetail = bcWarn;
+        return NSModalResponseCancel;
+    }
+    return result;
 }
 
 @end
@@ -1001,6 +1274,7 @@ static NSDictionary *lb_find_template(NSArray<NSDictionary *> *templates, NSStri
 @property (nonatomic, strong) NSPrintInfo *configuredInfo;
 @property (nonatomic, strong) LBPrintLayoutResult *layout;
 @property (nonatomic, assign) double bwrMM;
+@property (nonatomic, copy) void (^onPageLayoutChange)(void);
 @end
 
 @implementation LBCardPrintView
@@ -1026,14 +1300,17 @@ static NSDictionary *lb_find_template(NSArray<NSDictionary *> *templates, NSStri
     info.horizontalPagination = NSPrintingPaginationModeClip;
     info.verticalPagination = NSPrintingPaginationModeClip;
     [self setFrameSize:info.paperSize];
-    NSString *tplId = info.dictionary[LBPrintTemplateKey] ?: @"id1";
-    BOOL booklet = [info.dictionary[LBPrintBookletKey] boolValue];
+    NSString *tplId = info.dictionary[LBPrintTemplateKey] ?: @"compact";
     NSDictionary *tpl = lb_find_template(self.templates, tplId);
+    BOOL booklet = [tpl[@"supportsBooklet"] boolValue] && [info.dictionary[LBPrintBookletKey] boolValue];
     self.layout = lb_compute_layout((NSInteger)self.items.count, info, tpl, booklet);
     if (self.layout.paperTooSmall || self.layout.pages.count == 0) {
         *range = NSMakeRange(1, 0);
     } else {
         *range = NSMakeRange(1, self.layout.pages.count);
+    }
+    if (self.onPageLayoutChange) {
+        self.onPageLayoutChange();
     }
     return YES;
 }
@@ -1068,10 +1345,11 @@ static NSDictionary *lb_find_template(NSArray<NSDictionary *> *templates, NSStri
     CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
     if (!ctx || !self.layout) return;
     NSPrintInfo *info = [NSPrintOperation currentOperation].printInfo ?: self.configuredInfo;
+    info.scalingFactor = 1.0;
     NSInteger pageIdx = ([NSPrintOperation currentOperation].currentPage ?: 1) - 1;
     if (pageIdx < 0 || (NSUInteger)pageIdx >= self.layout.pages.count) return;
     NSDictionary *page = self.layout.pages[(NSUInteger)pageIdx];
-    NSString *tplId = info.dictionary[LBPrintTemplateKey] ?: @"id1";
+    NSString *tplId = info.dictionary[LBPrintTemplateKey] ?: @"compact";
     NSDictionary *tpl = lb_find_template(self.templates, tplId);
 
     NSRect imgBounds = info.imageablePageBounds;
@@ -1119,8 +1397,8 @@ int32_t lb_print_cards_panel(
         NSArray<NSDictionary *> *templates = [job[@"templates"] isKindOfClass:[NSArray class]] ? job[@"templates"] : @[];
         NSArray<NSDictionary *> *cards = [job[@"cards"] isKindOfClass:[NSArray class]] ? job[@"cards"] : @[];
         NSArray<NSDictionary *> *ppdSettings = [job[@"ppdSettings"] isKindOfClass:[NSArray class]] ? job[@"ppdSettings"] : @[];
-        NSString *initialTpl = [job[@"initialTemplateId"] isKindOfClass:[NSString class]] ? job[@"initialTemplateId"] : @"id1";
-        double bwrMM = lb_num(job, @"bwrMM", 0.015);
+        NSString *initialTpl = [job[@"initialTemplateId"] isKindOfClass:[NSString class]] ? job[@"initialTemplateId"] : @"compact";
+        double bwrMM = lb_num(job, @"bwrMM", 0.02);
 
         NSMutableArray<LBPrintCardItem *> *items = [NSMutableArray arrayWithCapacity:cards.count];
         for (NSDictionary *c in cards) {
@@ -1142,6 +1420,13 @@ int32_t lb_print_cards_panel(
             printInfo.horizontalPagination = NSPrintingPaginationModeClip;
             printInfo.verticalPagination = NSPrintingPaginationModeClip;
             printInfo.scalingFactor = 1.0;
+            printInfo.horizontallyCentered = NO;
+            printInfo.verticallyCentered = NO;
+            printInfo.topMargin = 0.0;
+            printInfo.bottomMargin = 0.0;
+            printInfo.leftMargin = 0.0;
+            printInfo.rightMargin = 0.0;
+            printInfo.dictionary[NSPrintHeaderAndFooter] = @NO;
             printInfo.dictionary[LBPrintTemplateKey] = initialTpl;
             printInfo.dictionary[LBPrintBookletKey] = @NO;
 
@@ -1162,14 +1447,30 @@ int32_t lb_print_cards_panel(
 
             LBCardPrintView *view = [[LBCardPrintView alloc] initWithItems:items templates:templates printInfo:printInfo bwrMM:bwrMM];
             NSPrintOperation *op = [NSPrintOperation printOperationWithView:view printInfo:printInfo];
-            op.showsPrintPanel = YES;
-            op.showsProgressPanel = YES;
-            op.printPanel.options = (op.printPanel.options | NSPrintPanelShowsPreview | NSPrintPanelShowsPaperSize | NSPrintPanelShowsOrientation) & ~NSPrintPanelShowsScaling;
+            LBCardPrintPanel *panel = [[LBCardPrintPanel alloc] init];
+            panel.templates = templates;
+            panel.cardCount = (NSInteger)items.count;
+            panel.options = (op.printPanel.options | NSPrintPanelShowsPreview | NSPrintPanelShowsPaperSize | NSPrintPanelShowsOrientation) & ~NSPrintPanelShowsScaling;
 
             LBPrintTemplateAccessoryController *acc = [[LBPrintTemplateAccessoryController alloc] initWithTemplates:templates initialId:initialTpl cardCount:(NSInteger)items.count];
-            [op.printPanel addAccessoryController:acc];
+            [panel addAccessoryController:acc];
+            __weak LBPrintTemplateAccessoryController *weakAcc = acc;
+            view.onPageLayoutChange = ^{
+                [weakAcc refreshStatus];
+            };
+
+            op.printPanel = panel;
+            op.showsPrintPanel = YES;
+            op.showsProgressPanel = YES;
 
             BOOL printed = [op runOperation];
+            if (panel.confirmBlockTitle.length > 0) {
+                NSAlert *alert = [[NSAlert alloc] init];
+                alert.messageText = panel.confirmBlockTitle;
+                alert.informativeText = panel.confirmBlockDetail ?: @"";
+                [alert runModal];
+                printed = NO;
+            }
             NSString *chosen = printInfo.dictionary[LBPrintTemplateKey] ?: initialTpl;
             resultDict = @{ @"printed" : @(printed), @"selectedTemplateId" : chosen, @"error" : @"" };
         };

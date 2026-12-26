@@ -112,3 +112,111 @@ test "system appearance query and observer lifecycle are safe" {
         assert first == second
     }
 }
+
+test "build_print_job_payload emits per-template placements, barcode warnings, and exact core layout" {
+    let art = solid_rgba(16, 10, 40, 80, 120)
+    let ean_face = CardFace {
+        artwork: art.clone()
+        program_name: "Albert Heijn"
+        member_name: "Remco"
+        expiry_display: .None
+        display_number: "4006381333931"
+        template: .Barcode
+    }
+    let qr_face = CardFace {
+        artwork: art.clone()
+        program_name: "Club"
+        member_name: "Alex"
+        expiry_display: .None
+        display_number: "LOYALTY-QR-998877"
+        template: .QrCode
+    }
+    // 20-char Code 128B (275 modules): fits Compact (75mm) & ID-1 (85.6mm), too dense for Pocket Page (64mm)
+    let dense_face = CardFace {
+        artwork: art.clone()
+        program_name: "LongClub"
+        member_name: "Sam"
+        expiry_display: .None
+        display_number: "ABCDEFGHIJKLMNOPQRST"
+        template: .Barcode
+    }
+
+    let (json, blob) = build_print_job_payload(
+        [ean_face, qr_face, dense_face],
+        loyaltybase_core.PrintTemplate.compact(),
+        PrintJobOptions { template_id: "pocket-90x140", booklet: true },
+        []
+    )
+    assert blob.len() == 3 * 16 * 10 * 4
+
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    assert cur.field("initialTemplateId")?.as_str()? == "pocket-90x140"
+    assert cur.field("booklet")?.as_bool()? == true
+    assert cur.field("paperTooSmall")?.as_bool()? == false
+
+    // Verify all 3 templates carry complete layout metadata & accurate per-template barcodeWarning
+    let tpls = cur.field("templates")?
+    let saw_pocket = false
+    let saw_compact = false
+    let saw_id1 = false
+    while tpls.next_elem()? is .Some(t) {
+        let tid = t.field("id")?.as_str()?
+        let warn = t.field("barcodeWarning")?.as_str()?
+        if tid == "pocket-90x140" {
+            saw_pocket = true
+            assert t.field("targetPageColumns")?.as_u64()? == 1
+            assert t.field("targetPageRows")?.as_u64()? == 3
+            assert t.field("targetPageGutterMM")?.as_f64()? == 6.0
+            assert t.field("showsCropMarks")?.as_bool()? == false
+            assert t.field("showsTargetPageCropMarks")?.as_bool()? == true
+            assert t.field("showsTargetCardCropMarks")?.as_bool()? == false
+            assert warn.contains("LongClub") && warn.contains("Pocket Page")
+        } else if tid == "compact" {
+            saw_compact = true
+            assert t.field("showsCropMarks")?.as_bool()? == true
+            assert warn.is_empty()
+        } else if tid == "standard-id1" {
+            saw_id1 = true
+            assert t.field("showsCropMarks")?.as_bool()? == true
+            assert warn.is_empty()
+        }
+    }
+    assert saw_pocket && saw_compact && saw_id1
+
+    // Verify per-template placements stay within each template's card bounds (no overflow on template switch!)
+    let cards = cur.field("cards")?
+    let .Some(c0) = cards.next_elem()? else { assert false; return }
+    let p0 = c0.field("placements")?
+    let p0_id1 = p0.field("standard-id1")?
+    let p0_pocket = p0.field("pocket-90x140")?
+    let id1_right = p0_id1.field("leftQuietMM")?.as_f64()? + p0_id1.field("barsWidthMM")?.as_f64()?
+    let pocket_right = p0_pocket.field("leftQuietMM")?.as_f64()? + p0_pocket.field("barsWidthMM")?.as_f64()?
+    assert id1_right < 85.60
+    assert pocket_right < 64.00
+    assert id1_right > 64.00 // Confirms old single-template bug would have overflowed 64mm Pocket Page!
+
+    let .Some(c1) = cards.next_elem()? else { assert false; return }
+    let p1 = c1.field("placements")?
+    let qr_id1 = p1.field("standard-id1")?.field("qrSymbolSideMM")?.as_f64()?
+    let qr_pocket = p1.field("pocket-90x140")?.field("qrSymbolSideMM")?.as_f64()?
+    assert qr_pocket < qr_id1 && qr_pocket <= 25.6
+
+    // Verify layoutPages for 3 cards in booklet mode -> 1 sheet, 3 cards in quadrant 0 (180°), 0 card crop marks
+    let pages = cur.field("layoutPages")?
+    let n_pages: u64 = 0
+    let n_placed: u64 = 0
+    while pages.next_elem()? is .Some(pg) {
+        n_pages += 1
+        let pg_cards = pg.field("cards")?
+        while pg_cards.next_elem()? is .Some(pc) {
+            n_placed += 1
+            assert pc.field("w")?.as_f64()? == 64.0
+            assert pc.field("h")?.as_f64()? == 40.36
+            assert pc.field("rot180")?.as_bool()? == true
+            let cm = pc.field("cropMarks")?
+            assert cm.next_elem()? is .None
+        }
+    }
+    assert n_pages == 1
+    assert n_placed == 3
+}

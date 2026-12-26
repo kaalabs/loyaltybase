@@ -553,3 +553,51 @@ test "Gemini HTTP client applies full artwork timeout budget and surfaces transp
     }
     assert describe_gemini_client_error(eof_err).contains("connection ended")
 }
+
+test "Linux print dialog shows barcode density warning for narrow template and clears on wider template" {
+    let dense_card = loyaltybase_core.StoredCard {
+        id: "dense-1"
+        program_name: "LongClub"
+        member_name: "Sam"
+        card_number: "ABCDEFGHIJKLMNOPQRST"
+        expiry_month: .None
+        expiry_year: .None
+        note: ""
+        template: .Barcode
+        image_filename: "dense-1.png"
+        created_at_ns: 1_700_000_000_000_000_000
+        updated_at_ns: 1_700_000_000_000_000_000
+        sort_order: .Some(0)
+    }
+    let state = AppState {
+        prefs: AppPreferences.default()
+        cards: [dense_card]
+        selected_ids: ["dense-1"]
+        detail_card_id: "dense-1"
+        editor: EditorWindowState.new_empty()
+        camera: CameraWindowState {}
+        settings: SettingsWindowState {}
+        pairing: PairWindowState {}
+        print_dialog: PrintDialogState {
+            open: true
+            template_id: "pocket-90x140"
+            booklet: true
+            paper_idx: 0
+            printers: ["PrinterA"]
+            selected_printer_idx: 0
+            status_message: .None
+        }
+    }
+
+    let scene = ui.Scene.new<Msg>(820.0, 560.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    let modal = ui.key("lib_stack").child("prt_backdrop").child("prt_modal")
+    assert scene.rect_of(modal.child("prt_bc_warn")) is .Some(_)
+
+    // Switching to Standard ID-1 clears the barcode density warning
+    assert apply_pure_ui_msg(mut state, .PrintDialogSelectTemplate { id: "standard-id1" }) is .None
+    scene.invalidate()
+    let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    assert scene.rect_of(modal.child("prt_bc_warn")) is .None
+}
