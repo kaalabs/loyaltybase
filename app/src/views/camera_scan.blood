@@ -1,76 +1,85 @@
 namespace loyaltybase_app;
 
 pub fn draw_camera_window(s: AppState, mut v: ui.View<Msg>) {
+    let theme = s.effective_theme()
     let cam = s.camera
-    let root_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(12, 12, 14, 1.0)) })
+    let root_st = v.style(ui.Style { bg: .Some(color_bg_camera_stage(theme)) })
+    let header_st = style_header_bar(mut v, theme)
+    let stage_st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 12.0) })
     let bar_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(26, 26, 30, 1.0))
-        border: .Some(color_border_subtle())
-        border_w: 1.0
-        pad: ui.Insets.xy(14.0, 12.0)
+        bg: .Some(color_bg_camera_bar(theme))
+        pad: ui.Insets.xy(16.0, 12.0)
     })
 
     v.col("cam_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // Unified Top Header Bar (clears native macOS traffic lights)
+        v.row("cam_hdr", ui.Box { w: .Fill, h: .Fixed { pt: MAC_TOOLBAR_HEIGHT }, gap: 8.0, align: .Center, style: header_st }) { mut v =>
+            let hs = style_heading(mut v, theme)
+            let hdr_title = if cam.review_artwork is .Some(_) { "Review Scanned Card" } else { "Scan Loyalty Card" }
+            v.text("cam_title", hdr_title, hs)
+            if cam.artwork_only && cam.review_artwork is .None {
+                ui.kit.badge(mut v, "front_badge", "Front Side Artwork Mode", .Accent, theme)
+            }
+        }
+        draw_h_divider(mut v, "cam_hdr_div", theme)
+
         // Stage
-        v.col("cam_stage", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+        v.col("cam_stage", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 12.0, style: stage_st }) { mut v =>
             if cam.review_artwork is .Some(_) {
-                let hs = style_heading(mut v)
-                v.text("rev_hdr", "Review Scanned Card", hs)
                 if cam.review_img is .Some(img_id) {
                     let rst = v.style(ui.Style {
                         radius: 12.0
-                        border: .Some(color_border_subtle())
+                        border: .Some(color_border_subtle(theme))
                         border_w: 1.0
                         clip_children: true
                     })
                     v.image_styled("rev_preview", ui.Size { w: 460.0, h: 290.0 }, img_id, rst)
                 }
                 if !cam.review_barcodes.is_empty() {
-                    let ok = style_ok(mut v)
+                    let ok = style_ok(mut v, theme)
                     let kind = if cam.review_template == .QrCode { "QR Code" } else { "Barcode" }
                     v.text("rev_code", "$kind: ${cam.review_barcodes[0]}", ok)
                 } else {
-                    let ws = style_warn(mut v)
+                    let ws = style_warn(mut v, theme)
                     v.text("rev_nocode", "No barcode decoded automatically (you can enter it manually)", ws)
                 }
             } else {
                 match cam.availability {
                     .Starting => {
-                        let ss = style_secondary(mut v)
+                        let ss = style_secondary(mut v, theme)
                         v.text("cam_starting", "Starting camera…", ss)
                     }
                     .Denied => {
-                        let ds = style_danger(mut v)
+                        let ds = style_danger(mut v, theme)
                         v.text("cam_denied", loyaltybase_core.COPY_CAMERA_DENIED, ds)
                     }
                     .Unavailable => {
-                        let ws = style_warn(mut v)
+                        let ws = style_warn(mut v, theme)
                         v.text("cam_unavail", loyaltybase_core.COPY_CAMERA_UNAVAILABLE, ws)
                     }
                     .Failed => {
-                        let ds = style_danger(mut v)
+                        let ds = style_danger(mut v, theme)
                         v.text("cam_failed", loyaltybase_core.COPY_CAMERA_FAILED, ds)
                     }
                     .Ready => {
-                        if cam.artwork_only {
-                            ui.kit.badge(mut v, "front_badge", "Front Side Artwork Mode", .Accent, APP_THEME)
-                        }
                         if cam.live_img is .Some(img_id) {
                             let lst = v.style(ui.Style {
                                 radius: 10.0
-                                border: .Some(if cam.hold_progress > 0.1 { color_ok() } else { color_accent() })
+                                border: .Some(if cam.hold_progress > 0.1 { color_ok(theme) } else { color_accent(theme) })
                                 border_w: 2.0
                                 clip_children: true
                             })
-                            v.image_styled("cam_live", ui.Size { w: 640.0, h: 380.0 }, img_id, lst)
+                            v.image_styled("cam_live", ui.Size { w: 600.0, h: 356.0 }, img_id, lst)
                         }
                         let cue_st = v.style(ui.Style {
-                            bg: .Some(color_bg_surface())
+                            bg: .Some(color_bg_surface(theme))
+                            border: .Some(color_border_subtle(theme))
+                            border_w: 1.0
                             radius: 14.0
                             pad: ui.Insets.xy(14.0, 6.0)
                         })
                         v.row("cue_pill", ui.Box { w: .Hug, h: .Hug, style: cue_st }) { mut v =>
-                            let bs = style_body(mut v)
+                            let bs = style_body(mut v, theme)
                             v.text("cue_txt", cam.cue_text, bs)
                         }
                     }
@@ -79,24 +88,25 @@ pub fn draw_camera_window(s: AppState, mut v: ui.View<Msg>) {
         }
 
         // Bottom Controls Bar
+        draw_h_divider(mut v, "cam_bar_div", theme)
         v.row("cam_bar", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: bar_st }) { mut v =>
             if cam.review_artwork is .Some(_) {
-                ui.kit.button(mut v, "c_retake", "Retake", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.CameraRetake)
-                ui.kit.button(mut v, "c_rot", "Rotate 180°", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.CameraRotateReview180)
-                ui.kit.button(mut v, "c_front", "Scan Front Side", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.CameraScanFrontSide)
+                ui.kit.button(mut v, "c_retake", "Retake", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.CameraRetake)
+                ui.kit.button(mut v, "c_rot", "Rotate 180°", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.CameraRotateReview180)
+                ui.kit.button(mut v, "c_front", "Scan Front Side", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.CameraScanFrontSide)
                 v.spacer("cr_sp", .Fill, .Fixed { pt: 1.0 })
-                ui.kit.button(mut v, "c_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost }, APP_THEME, Msg.CloseCamera)
-                ui.kit.button(mut v, "c_use", "Use Card", ui.kit.ButtonStyle { kind: .Primary }, APP_THEME, Msg.CameraUseCapture)
+                ui.kit.button(mut v, "c_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost }, theme, Msg.CloseCamera)
+                ui.kit.button(mut v, "c_use", "Use Card", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.CameraUseCapture)
             } else {
                 // Camera Device Switcher buttons
                 for i in 0..cam.devices.len() {
                     let d = cam.devices[i]
                     let is_act = d.id == cam.active_device_id
-                    ui.kit.button(mut v, "dev_$i", d.name, ui.kit.ButtonStyle { kind: if is_act { .Primary } else { .Ghost }, size: .Sm }, APP_THEME, Msg.CameraSelectDevice { id: d.id.clone() })
+                    ui.kit.button(mut v, "dev_$i", d.name, ui.kit.ButtonStyle { kind: if is_act { .Primary } else { .Ghost }, size: .Sm }, theme, Msg.CameraSelectDevice { id: d.id.clone() })
                 }
                 v.spacer("cl_sp", .Fill, .Fixed { pt: 1.0 })
-                ui.kit.button(mut v, "c_manual", "Capture Now", ui.kit.ButtonStyle { kind: .Primary, disabled: cam.availability != .Ready }, APP_THEME, Msg.CameraManualCapture)
-                ui.kit.button(mut v, "c_close", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.CloseCamera)
+                ui.kit.button(mut v, "c_manual", "Capture Now", ui.kit.ButtonStyle { kind: .Primary, disabled: cam.availability != .Ready }, theme, Msg.CameraManualCapture)
+                ui.kit.button(mut v, "c_close", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.CloseCamera)
             }
         }
     }

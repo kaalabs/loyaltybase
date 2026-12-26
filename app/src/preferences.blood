@@ -1,7 +1,58 @@
 namespace loyaltybase_app;
 
+@derive(Copy, Eq)
+pub enum ThemeMode {
+    System
+    Light
+    Dark
+}
+
+pub fn ThemeMode.to_pref_str(m: ThemeMode) -> str {
+    match m {
+        .System => "system"
+        .Light => "light"
+        .Dark => "dark"
+    }
+}
+
+pub fn ThemeMode.from_pref_str(raw: str) -> ThemeMode {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "light" {
+        .Light
+    } else if low == "dark" {
+        .Dark
+    } else {
+        .System
+    }
+}
+
+pub fn ThemeMode.segment_index(m: ThemeMode) -> u64 {
+    match m {
+        .System => 0
+        .Light => 1
+        .Dark => 2
+    }
+}
+
+pub fn ThemeMode.from_segment_index(idx: u64) -> ThemeMode {
+    match idx {
+        1 => .Light
+        2 => .Dark
+        _ => .System
+    }
+}
+
+pub fn ThemeMode.resolve(m: ThemeMode, system_is_dark: bool) -> ui.tokens.Theme {
+    match m {
+        .Light => ui.tokens.Theme.Light
+        .Dark => ui.tokens.Theme.Dark
+        .System => if system_is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    }
+}
+
 @derive(Eq)
 pub struct AppPreferences {
+    pub theme_mode: ThemeMode = .System
     pub selected_print_template_id: str = "compact"
     pub camera_scanner_device_id: str = ""
     pub gemini_vision_model_id: str = "gemini-4-hydrogen"
@@ -16,6 +67,7 @@ pub struct AppPreferences {
 
 pub fn AppPreferences.default() -> AppPreferences {
     AppPreferences {
+        theme_mode: .System
         selected_print_template_id: loyaltybase_core.PrintTemplate.default().id
         camera_scanner_device_id: ""
         gemini_vision_model_id: loyaltybase_core.GEMINI_DEFAULT_VISION_MODEL_ID
@@ -49,6 +101,7 @@ priv fn push_jstr(mut out: std.bytes.Bytes, s: str) {
 pub fn encode_preferences_json(p: AppPreferences) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\n")
+    out.push_str("  \"themeMode\": "); push_jstr(mut out, p.theme_mode.to_pref_str()); out.push_str(",\n")
     out.push_str("  \"selectedPrintTemplateID\": "); push_jstr(mut out, p.selected_print_template_id); out.push_str(",\n")
     out.push_str("  \"cameraScannerDeviceID\": "); push_jstr(mut out, p.camera_scanner_device_id); out.push_str(",\n")
     out.push_str("  \"geminiVisionModelID\": "); push_jstr(mut out, p.gemini_vision_model_id); out.push_str(",\n")
@@ -66,6 +119,10 @@ pub fn encode_preferences_json(p: AppPreferences) -> str {
 pub fn decode_preferences_json(raw: str) -> AppPreferences {
     let p = AppPreferences.default()
     let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let theme_opt: Option<str> = try { cur.opt_str("themeMode")? } catch { std.json.Bad { .. } => .None }
+    if theme_opt is .Some(v) {
+        p.theme_mode = ThemeMode.from_pref_str(v)
+    }
     let tpl_opt: Option<str> = try { cur.opt_str("selectedPrintTemplateID")? } catch { std.json.Bad { .. } => .None }
     if tpl_opt is .Some(v) {
         p.selected_print_template_id = loyaltybase_core.PrintTemplate.resolve(Option.Some(v), loyaltybase_core.PrintTemplate.built_in()).id

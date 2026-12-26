@@ -11,14 +11,16 @@ pub fn draw_window(wid: WinId, s: AppState, mut v: ui.View<Msg>) {
 }
 
 pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
+    let theme = s.effective_theme()
     if s.main_open {
         let spec = ui.app.WindowSpec {
             kind: .Standard {
-                initial_size: ui.app.Size.new(960.0, 620.0)
-                min: .Some(ui.app.Size.new(760.0, 480.0))
+                initial_size: ui.app.Size.new(980.0, 640.0)
+                min: .Some(ui.app.Size.new(820.0, 500.0))
+                toolbar: .Unified { sidebar_w: 0.0 }
                 close: .Close
             }
-            theme: APP_THEME
+            theme
         }
         sh.window_with(.Main, "LoyaltyBase", spec)
         sh.on_close(Msg.WindowClosed { id: .Main })
@@ -27,11 +29,12 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
         let title = if s.editor.replacing_id is .Some(_) { "Edit Card" } else { "New Card" }
         let spec = ui.app.WindowSpec {
             kind: .Standard {
-                initial_size: ui.app.Size.new(780.0, 680.0)
-                min: .Some(ui.app.Size.new(660.0, 560.0))
+                initial_size: ui.app.Size.new(820.0, 700.0)
+                min: .Some(ui.app.Size.new(720.0, 580.0))
+                toolbar: .Unified { sidebar_w: 0.0 }
                 close: .Close
             }
-            theme: APP_THEME
+            theme
         }
         sh.window_with(.Editor, title, spec)
         sh.on_close(Msg.WindowClosed { id: .Editor })
@@ -39,11 +42,12 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     if s.camera.open {
         let spec = ui.app.WindowSpec {
             kind: .Standard {
-                initial_size: ui.app.Size.new(780.0, 560.0)
-                min: .Some(ui.app.Size.new(640.0, 480.0))
+                initial_size: ui.app.Size.new(780.0, 600.0)
+                min: .Some(ui.app.Size.new(680.0, 540.0))
+                toolbar: .Unified { sidebar_w: 0.0 }
                 close: .Close
             }
-            theme: APP_THEME
+            theme
         }
         sh.window_with(.CameraScan, "Scan Loyalty Card", spec)
         sh.on_close(Msg.WindowClosed { id: .CameraScan })
@@ -52,11 +56,12 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     if s.settings.open {
         let spec = ui.app.WindowSpec {
             kind: .Standard {
-                initial_size: ui.app.Size.new(600.0, 520.0)
-                min: .Some(ui.app.Size.new(540.0, 420.0))
+                initial_size: ui.app.Size.new(620.0, 580.0)
+                min: .Some(ui.app.Size.new(580.0, 480.0))
+                toolbar: .Unified { sidebar_w: 0.0 }
                 close: .Close
             }
-            theme: APP_THEME
+            theme
         }
         sh.window_with(.Settings, "Settings", spec)
         sh.on_close(Msg.WindowClosed { id: .Settings })
@@ -64,11 +69,12 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     if s.pairing.open {
         let spec = ui.app.WindowSpec {
             kind: .Standard {
-                initial_size: ui.app.Size.new(400.0, 480.0)
-                min: .Some(ui.app.Size.new(380.0, 440.0))
+                initial_size: ui.app.Size.new(440.0, 540.0)
+                min: .Some(ui.app.Size.new(400.0, 500.0))
+                toolbar: .Unified { sidebar_w: 0.0 }
                 close: .Close
             }
-            theme: APP_THEME
+            theme
         }
         sh.window_with(.PairDevice, "Pair iOS Device", spec)
         sh.on_close(Msg.WindowClosed { id: .PairDevice })
@@ -168,7 +174,7 @@ priv fn build_edge_config(
         auth_key: auth_key.clone()
         state_directory: move state_dir
         socket_path: move sock_path
-        server_version: "2.2.1"
+        server_version: "2.3.0"
         helper_path: helper_path.clone()
         max_auto_restarts: 3
         base_env: loyaltybase_server.capture_current_env()
@@ -442,6 +448,88 @@ pub fn open_edit_editor_state(mut s: AppState, card: loyaltybase_core.StoredCard
     s.editor = move ed
 }
 
+pub fn compute_reordered_ids(ids: [str], from_idx: u64, to_idx: u64) -> Vec<str> {
+    if from_idx >= ids.len || to_idx >= ids.len || from_idx == to_idx {
+        let same: Vec<str> = []
+        for id in ids { same.push(id.clone()) }
+        return same
+    }
+    let moved = ids[from_idx].clone()
+    let without: Vec<str> = []
+    for i in 0..ids.len {
+        if i != from_idx {
+            without.push(ids[i].clone())
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..without.len() {
+        if i == to_idx {
+            out.push(moved.clone())
+        }
+        out.push(without[i].clone())
+    }
+    if to_idx >= without.len() {
+        out.push(move moved)
+    }
+    out
+}
+
+priv fn active_card_index(s: AppState) -> Option<u64> {
+    if !s.detail_card_id.is_empty() {
+        for i in 0..s.cards.len() {
+            if s.cards[i].id == s.detail_card_id { return .Some(i) }
+        }
+    }
+    for i in 0..s.cards.len() {
+        if s.selected_ids.contains(s.cards[i].id) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn select_card_at_index(mut s: AppState, idx: u64, extend: bool) {
+    if idx >= s.cards.len() { return }
+    let target_id = s.cards[idx].id.clone()
+    if extend {
+        if !s.selected_ids.contains(target_id) {
+            s.selected_ids.push(target_id.clone())
+        }
+    } else {
+        s.selected_ids = [target_id.clone()]
+    }
+    if s.detail_card_id != target_id {
+        s.detail_card_id = move target_id
+        s.detail_dirty = true
+    } else if extend {
+        s.detail_dirty = true
+    }
+    s.scroll_to_selected_card = true
+}
+
+pub fn scroll_selected_card_into_view(mut scene: ui.Scene<Msg>, selected_card_id: str, now_ns: u64) -> bool {
+    if selected_card_id.is_empty() { return false }
+    let sidebar_id = ui.key("lib_stack").child("lib_root").child("split").child("sidebar")
+    let row_id = sidebar_id.child("card_list").child("card_row_$selected_card_id")
+    let .Some(sb_r) = scene.rect_of(sidebar_id) else { return false }
+    let .Some(row_r) = scene.rect_of(row_id) else { return false }
+    let pad: f32 = 16.0
+    let top_edge = sb_r.y + pad
+    let bot_edge = sb_r.y + sb_r.h - pad
+    let dy: f32 = if row_r.y < top_edge {
+        row_r.y - top_edge
+    } else if row_r.y + row_r.h > bot_edge {
+        (row_r.y + row_r.h) - bot_edge
+    } else {
+        0.0
+    }
+    if dy == 0.0 { return false }
+    let most = match scene.scroll_range(sb_r.x + 1.0, sb_r.y + 1.0) {
+        .Some(sr) => sr.most
+        .None => 0.0
+    }
+    if most <= 0.0 { return false }
+    scene.eph.scroll_by(sidebar_id, dy, most, now_ns)
+}
+
 pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
     match move msg {
         .SelectCard { id } => {
@@ -459,10 +547,144 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
                     if x != id { next.push(x.clone()) }
                 }
                 s.selected_ids = move next
+                if s.detail_card_id == id {
+                    s.detail_card_id = if !s.selected_ids.is_empty() { s.selected_ids[0].clone() } else { "" }
+                }
             } else {
                 s.selected_ids.push(id.clone())
+                s.detail_card_id = move id
             }
             s.detail_dirty = true
+            .None
+        }
+        .SelectCardRange { id } => {
+            let anchor_id = if !s.detail_card_id.is_empty() {
+                s.detail_card_id.clone()
+            } else if !s.selected_ids.is_empty() {
+                s.selected_ids[0].clone()
+            } else {
+                id.clone()
+            }
+            let anchor_idx: Option<u64> = .None
+            let target_idx: Option<u64> = .None
+            for i in 0..s.cards.len() {
+                if s.cards[i].id == anchor_id { anchor_idx = .Some(i) }
+                if s.cards[i].id == id { target_idx = .Some(i) }
+            }
+            if anchor_idx is .Some(a) && target_idx is .Some(b) {
+                let lo = if a <= b { a } else { b }
+                let hi = if a <= b { b } else { a }
+                let next: Vec<str> = []
+                for i in lo..=hi {
+                    next.push(s.cards[i].id.clone())
+                }
+                s.selected_ids = move next
+                s.detail_card_id = move id
+                s.detail_dirty = true
+            } else {
+                s.selected_ids = [id.clone()]
+                s.detail_card_id = move id
+                s.detail_dirty = true
+            }
+            .None
+        }
+        .SelectPrevCard => {
+            if !s.confirm_delete && !s.cards.is_empty() {
+                let target = match active_card_index(s) {
+                    .Some(i) if i > 0 => i - 1
+                    _ => 0u64
+                }
+                select_card_at_index(mut s, target, false)
+            }
+            .None
+        }
+        .SelectNextCard => {
+            if !s.confirm_delete && !s.cards.is_empty() {
+                let last = s.cards.len() - 1
+                let target = match active_card_index(s) {
+                    .Some(i) if i < last => i + 1
+                    .Some(_) => last
+                    .None => 0u64
+                }
+                select_card_at_index(mut s, target, false)
+            }
+            .None
+        }
+        .ExtendSelectPrevCard => {
+            if !s.confirm_delete && !s.cards.is_empty() {
+                let target = match active_card_index(s) {
+                    .Some(i) if i > 0 => i - 1
+                    _ => 0u64
+                }
+                select_card_at_index(mut s, target, true)
+            }
+            .None
+        }
+        .ExtendSelectNextCard => {
+            if !s.confirm_delete && !s.cards.is_empty() {
+                let last = s.cards.len() - 1
+                let target = match active_card_index(s) {
+                    .Some(i) if i < last => i + 1
+                    .Some(_) => last
+                    .None => 0u64
+                }
+                select_card_at_index(mut s, target, true)
+            }
+            .None
+        }
+        .SelectFirstCard => {
+            if !s.confirm_delete && !s.cards.is_empty() {
+                select_card_at_index(mut s, 0, false)
+            }
+            .None
+        }
+        .SelectLastCard => {
+            if !s.confirm_delete && !s.cards.is_empty() {
+                select_card_at_index(mut s, s.cards.len() - 1, false)
+            }
+            .None
+        }
+        .CardPointerDown { id, abs_y, row_h } => {
+            s.selected_ids = [id.clone()]
+            if s.detail_card_id != id {
+                s.detail_card_id = id.clone()
+                s.detail_dirty = true
+            }
+            s.drag_card_id = .Some(move id)
+            s.drag_start_y = abs_y
+            s.drag_row_step = if row_h > 10.0 { row_h + 6.0 } else { 56.0 }
+            s.drag_active = false
+            s.drag_target_index = .None
+            .None
+        }
+        .CardDragMove { id, abs_y } => {
+            if s.drag_card_id != .Some(id.clone()) {
+                return .None
+            }
+            let dy = (abs_y - s.drag_start_y).to_f64()
+            if !s.drag_active && std.f64.abs(dy) >= 6.0 {
+                s.drag_active = true
+            }
+            if s.drag_active && !s.cards.is_empty() {
+                let orig_opt: Option<u64> = .None
+                for i in 0..s.cards.len() {
+                    if s.cards[i].id == id { orig_opt = .Some(i); break }
+                }
+                if orig_opt is .Some(orig) {
+                    let step = if s.drag_row_step > 10.0 { s.drag_row_step.to_f64() } else { 56.0 }
+                    let shift = std.f64.round(dy / step).to_i64()
+                    let raw_target = orig.to_i64() + shift
+                    let max_idx = (s.cards.len() - 1).to_i64()
+                    let clamped = if raw_target < 0 { 0i64 } else if raw_target > max_idx { max_idx } else { raw_target }
+                    s.drag_target_index = .Some(clamped.to_u64())
+                }
+            }
+            .None
+        }
+        .CardDragCancel => {
+            s.drag_card_id = .None
+            s.drag_active = false
+            s.drag_target_index = .None
             .None
         }
         .RequestDeleteSelected => {
@@ -483,6 +705,10 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
             s.editor.open = false
             s.editor.search_gen += 1
             s.editor.artwork_gen += 1
+            s.editor.scan_gen += 1
+            s.editor.search_status = .None
+            s.editor.artwork_status = .None
+            s.editor.extract_status = .None
             .None
         }
         .EditorProgramChanged { change } => {
@@ -538,6 +764,11 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
             s.editor.artwork_status = .None
             .None
         }
+        .EditorCancelExtract => {
+            s.editor.scan_gen += 1
+            s.editor.extract_status = .None
+            .None
+        }
         .EditorSelectSlot { url } => {
             s.editor.model.choose(url)
             for pair in s.editor.slot_rgbas {
@@ -562,6 +793,10 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
         }
         .SettingsSelectTab { tab } => {
             s.settings.active_tab = tab
+            .None
+        }
+        .SystemAppearanceChanged { is_dark } => {
+            s.system_is_dark = is_dark
             .None
         }
         .SettingsGeminiKeyChanged { change } => {
@@ -618,11 +853,28 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
         }
         .WindowClosed { id } => {
             match id {
-                .Main => s.main_open = false
-                .Editor => s.editor.open = false
-                .CameraScan => s.camera.open = false
+                .Main => {
+                    s.main_open = false
+                    s.thumb_imgs = Map.new()
+                    s.detail_img = .None
+                    s.thumbs_dirty = true
+                    s.detail_dirty = true
+                }
+                .Editor => {
+                    s.editor.open = false
+                    s.editor.chosen_preview_img = .None
+                    s.editor.slot_imgs = Map.new()
+                }
+                .CameraScan => {
+                    s.camera.open = false
+                    s.camera.live_img = .None
+                    s.camera.review_img = .None
+                }
                 .Settings => s.settings.open = false
-                .PairDevice => s.pairing.open = false
+                .PairDevice => {
+                    s.pairing.open = false
+                    s.pairing.qr_img = .None
+                }
             }
             .None
         }
@@ -663,30 +915,15 @@ priv fn sync_window_textures(
     mut s: AppState,
     store: loyaltybase_server.SharedCardStore
 ) needs { ui.WindowHost, std.sys.Fs, loyaltybase_platform_macos.LbPlatformFfi } {
-    // 1. Main window thumbnails & detail preview
+    // 1. Main window detail preview & thumbnails
     if s.main_open && (s.thumbs_dirty || s.detail_dirty) {
         let cards_snap = s.cards.clone()
         let need_thumbs = s.thumbs_dirty
         let primary_opt = s.primary_selected_card()
         let need_detail = s.detail_dirty
         let tpl = s.selected_print_template()
-        let _ = runner.with_window(.Main) { mut w =>
-            if need_thumbs {
-                for c in cards_snap {
-                    if !s.thumb_imgs.contains(c.id) {
-                        let path = store.with { mut st => st.image_path(c.image_filename) }
-                        let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option.None }
-                        if raw_opt is .Some(raw) {
-                            if try_decode_rgba(raw) is .Some(rgba) {
-                                let thumb = rgba.resize_bilinear(104, 66, false)
-                                let id = w.upload_image(thumb.pixels, thumb.width, thumb.height)
-                                s.thumb_imgs.insert(c.id.clone(), id)
-                            }
-                        }
-                    }
-                }
-                s.thumbs_dirty = false
-            }
+        let uploaded = false
+        let ran = runner.with_window(.Main) { mut w =>
             if need_detail {
                 if primary_opt is .Some(card) {
                     let path = store.with { mut st => st.image_path(card.image_filename) }
@@ -705,20 +942,54 @@ priv fn sync_window_textures(
                                     .Some(old) => w.replace_image(old, rendered.pixels, rendered.width, rendered.height)
                                     .None => w.upload_image(rendered.pixels, rendered.width, rendered.height)
                                 }
-                                s.detail_img = .Some(next_id)
+                                if !next_id.is_none() {
+                                    s.detail_img = .Some(next_id)
+                                    uploaded = true
+                                }
+                            }
+                        }
+                    }
+                } else if s.detail_img is .Some(_) {
+                    s.detail_img = .None
+                    uploaded = true
+                }
+                s.detail_dirty = false
+            }
+            if need_thumbs {
+                for c in cards_snap {
+                    if !s.thumb_imgs.contains(c.id) {
+                        let path = store.with { mut st => st.image_path(c.image_filename) }
+                        let raw_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option.None }
+                        if raw_opt is .Some(raw) {
+                            if try_decode_rgba(raw) is .Some(rgba) {
+                                let thumb = rgba.resize_bilinear(104, 66, false)
+                                let id = w.upload_image(thumb.pixels, thumb.width, thumb.height)
+                                if !id.is_none() {
+                                    s.thumb_imgs.insert(c.id.clone(), id)
+                                    uploaded = true
+                                }
                             }
                         }
                     }
                 }
-                s.detail_dirty = false
+                s.thumbs_dirty = false
             }
+        }
+        if ran {
+            if uploaded {
+                runner.invalidate(.Main)
+                runner.wake_now()
+            }
+        } else {
+            runner.wake_now()
         }
     }
 
     // 2. Editor window preview & candidate slots
     if s.editor.open && (s.editor.chosen_preview_dirty || s.editor.slots_dirty) {
         let tpl = s.selected_print_template()
-        let _ = runner.with_window(.Editor) { mut w =>
+        let uploaded = false
+        let ran = runner.with_window(.Editor) { mut w =>
             if s.editor.chosen_preview_dirty {
                 if s.editor.chosen_rgba is .Some(art) {
                     let exp: Option<str> = if s.editor.model.draft.expiry_month is .Some(m) && s.editor.model.draft.expiry_year is .Some(y) {
@@ -736,7 +1007,10 @@ priv fn sync_window_textures(
                             .Some(old) => w.replace_image(old, rendered.pixels, rendered.width, rendered.height)
                             .None => w.upload_image(rendered.pixels, rendered.width, rendered.height)
                         }
-                        s.editor.chosen_preview_img = .Some(next_id)
+                        if !next_id.is_none() {
+                            s.editor.chosen_preview_img = .Some(next_id)
+                            uploaded = true
+                        }
                     }
                 }
                 s.editor.chosen_preview_dirty = false
@@ -746,17 +1020,29 @@ priv fn sync_window_textures(
                     if !s.editor.slot_imgs.contains(pair.0) {
                         let th = pair.1.resize_bilinear(188, 120, false)
                         let img_id = w.upload_image(th.pixels, th.width, th.height)
-                        s.editor.slot_imgs.insert(pair.0.clone(), img_id)
+                        if !img_id.is_none() {
+                            s.editor.slot_imgs.insert(pair.0.clone(), img_id)
+                            uploaded = true
+                        }
                     }
                 }
                 s.editor.slots_dirty = false
             }
         }
+        if ran {
+            if uploaded {
+                runner.invalidate(.Editor)
+                runner.wake_now()
+            }
+        } else {
+            runner.wake_now()
+        }
     }
 
     // 3. Camera live frame & review preview
     if s.camera.open && (s.camera.live_dirty || s.camera.review_dirty) {
-        let _ = runner.with_window(.CameraScan) { mut w =>
+        let uploaded = false
+        let ran = runner.with_window(.CameraScan) { mut w =>
             if s.camera.live_dirty {
                 if s.camera.live_rgba is .Some(frame) {
                     let preview = if frame.width > 960 { frame.resize_bilinear(960, (frame.height * 960) / frame.width, false) } else { frame.clone() }
@@ -764,7 +1050,10 @@ priv fn sync_window_textures(
                         .Some(old) => w.replace_image(old, preview.pixels, preview.width, preview.height)
                         .None => w.upload_image(preview.pixels, preview.width, preview.height)
                     }
-                    s.camera.live_img = .Some(next_id)
+                    if !next_id.is_none() {
+                        s.camera.live_img = .Some(next_id)
+                        uploaded = true
+                    }
                 }
                 s.camera.live_dirty = false
             }
@@ -783,25 +1072,48 @@ priv fn sync_window_textures(
                             .Some(old) => w.replace_image(old, rendered.pixels, rendered.width, rendered.height)
                             .None => w.upload_image(rendered.pixels, rendered.width, rendered.height)
                         }
-                        s.camera.review_img = .Some(next_id)
+                        if !next_id.is_none() {
+                            s.camera.review_img = .Some(next_id)
+                            uploaded = true
+                        }
                     }
                 }
                 s.camera.review_dirty = false
             }
         }
+        if ran {
+            if uploaded {
+                runner.invalidate(.CameraScan)
+                runner.wake_now()
+            }
+        } else {
+            runner.wake_now()
+        }
     }
 
     // 4. Pair iOS Device QR matrix
     if s.pairing.open && s.pairing.qr_dirty {
-        let _ = runner.with_window(.PairDevice) { mut w =>
+        let uploaded = false
+        let ran = runner.with_window(.PairDevice) { mut w =>
             if render_qr_matrix_rgba(s.pairing.uri_string, 240) is .Some(qr) {
                 let next_id = match s.pairing.qr_img {
                     .Some(old) => w.replace_image(old, qr.pixels, qr.width, qr.height)
                     .None => w.upload_image(qr.pixels, qr.width, qr.height)
                 }
-                s.pairing.qr_img = .Some(next_id)
+                if !next_id.is_none() {
+                    s.pairing.qr_img = .Some(next_id)
+                    uploaded = true
+                }
             }
             s.pairing.qr_dirty = false
+        }
+        if ran {
+            if uploaded {
+                runner.invalidate(.PairDevice)
+                runner.wake_now()
+            }
+        } else {
+            runner.wake_now()
         }
     }
 }
@@ -898,11 +1210,14 @@ pub fn main() -> u8 {
             .None => ""
         }
 
+        let init_system_dark = loyaltybase_platform_macos.system_is_dark_mode()
+
         let state = AppState {
             main_open: true
             remote_access_enabled_build: remote_build
             app_dir: app_dir.clone()
             prefs: prefs.clone()
+            system_is_dark: init_system_dark
             cards: move init_cards
             selected_ids: move init_sel
             has_gemini_key: has_key
@@ -936,11 +1251,17 @@ pub fn main() -> u8 {
 
             let runner = ui.app.Runner.open<WinId, Msg>()
             defer runner.close()
+            loyaltybase_platform_macos.start_observing_appearance(wake_write_raw)
+            defer loyaltybase_platform_macos.stop_observing_appearance()
+            state.system_is_dark = loyaltybase_platform_macos.system_is_dark_mode()
             if remote_build && state.prefs.remote_access_enabled {
                 runner.set_quit_policy(.Explicit)
             } else {
                 runner.set_quit_policy(.LastWindowClosed)
             }
+            // Wake immediately after Turn 1 opens the Main window so sync_window_textures uploads
+            // card artwork and invalidates the scene on startup without waiting for user input.
+            runner.wake_now()
 
             while runner.next(
                 mut state,
@@ -976,46 +1297,31 @@ pub fn main() -> u8 {
                                 open_edit_editor_state(mut s, card, prep_opt, rgba_opt)
                             }
                         }
-                        .MoveCardUp { id } => {
-                            let idx_opt: Option<u64> = .None
-                            for i in 0..s.cards.len() {
-                                if s.cards[i].id == id { idx_opt = .Some(i); break }
-                            }
-                            if idx_opt is .Some(idx) && idx > 0 {
-                                let ids: Vec<str> = []
-                                for c in s.cards { ids.push(c.id.clone()) }
-                                let prev = ids[idx - 1].clone()
-                                ids[idx - 1] = ids[idx].clone()
-                                ids[idx] = move prev
-                                let rev_res: Result<Option<i64>, loyaltybase_core.CardStoreError> = try {
-                                    Result.Ok(store.with { mut st => st.reorder_cards(ids)? }?)
-                                } catch { e => Result.Err(move e) }
-                                if rev_res is .Ok(.Some(rev)) {
-                                    broadcaster.broadcast(rev)
-                                    if try_all_cards(store) is .Some(cs) {
-                                        s.cards = move cs
+                        .CardDragEnd { id } => {
+                            let was_active = s.drag_active && s.drag_card_id == .Some(id.clone())
+                            let target_opt = s.drag_target_index
+                            s.drag_card_id = .None
+                            s.drag_active = false
+                            s.drag_target_index = .None
+                            if was_active {
+                                if target_opt is .Some(dst) {
+                                    let orig_opt: Option<u64> = .None
+                                    for i in 0..s.cards.len() {
+                                        if s.cards[i].id == id { orig_opt = .Some(i); break }
                                     }
-                                }
-                            }
-                        }
-                        .MoveCardDown { id } => {
-                            let idx_opt: Option<u64> = .None
-                            for i in 0..s.cards.len() {
-                                if s.cards[i].id == id { idx_opt = .Some(i); break }
-                            }
-                            if idx_opt is .Some(idx) && idx + 1 < s.cards.len() {
-                                let ids: Vec<str> = []
-                                for c in s.cards { ids.push(c.id.clone()) }
-                                let next = ids[idx + 1].clone()
-                                ids[idx + 1] = ids[idx].clone()
-                                ids[idx] = move next
-                                let rev_res: Result<Option<i64>, loyaltybase_core.CardStoreError> = try {
-                                    Result.Ok(store.with { mut st => st.reorder_cards(ids)? }?)
-                                } catch { e => Result.Err(move e) }
-                                if rev_res is .Ok(.Some(rev)) {
-                                    broadcaster.broadcast(rev)
-                                    if try_all_cards(store) is .Some(cs) {
-                                        s.cards = move cs
+                                    if orig_opt is .Some(orig) && orig != dst {
+                                        let cur_ids: Vec<str> = []
+                                        for c in s.cards { cur_ids.push(c.id.clone()) }
+                                        let next_ids = compute_reordered_ids(cur_ids, orig, dst)
+                                        let rev_res: Result<Option<i64>, loyaltybase_core.CardStoreError> = try {
+                                            Result.Ok(store.with { mut st => st.reorder_cards(next_ids)? }?)
+                                        } catch { e => Result.Err(move e) }
+                                        if rev_res is .Ok(.Some(rev)) {
+                                            broadcaster.broadcast(rev)
+                                            if try_all_cards(store) is .Some(cs) {
+                                                s.cards = move cs
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1094,6 +1400,7 @@ pub fn main() -> u8 {
                                                 s.editor.scan_status = .Some("Rectified physical card photo")
                                                 if resolve_effective_gemini_key() is .Some(kr) {
                                                     s.editor.scan_gen += 1
+                                                    s.editor.extract_status = .Some("Extracting card details with Gemini…")
                                                     let _ = job_sink.try_send(.ExtractFields {
                                                         generation: s.editor.scan_gen
                                                         images: [cap.rectified_card]
@@ -1223,6 +1530,7 @@ pub fn main() -> u8 {
                                     if try_all_cards(store) is .Some(cs) {
                                         s.cards = move cs
                                     }
+                                    let _ = s.thumb_imgs.remove(saved_id)
                                     s.selected_ids = [saved_id.clone()]
                                     s.detail_card_id = move saved_id
                                     s.thumbs_dirty = true
@@ -1298,6 +1606,7 @@ pub fn main() -> u8 {
                                 if resolve_effective_gemini_key() is .Some(kr) {
                                     if s.camera.review_rectified is .Some(rect_card) {
                                         s.editor.scan_gen += 1
+                                        s.editor.extract_status = .Some("Extracting card details with Gemini…")
                                         let _ = job_sink.try_send(.ExtractFields {
                                             generation: s.editor.scan_gen
                                             images: [rect_card.clone()]
@@ -1336,6 +1645,10 @@ pub fn main() -> u8 {
                             if try_paired_devices(store) is .Some(ds) {
                                 s.paired_devices = move ds
                             }
+                        }
+                        .SettingsSelectTheme { mode } => {
+                            s.prefs.theme_mode = mode
+                            save_preferences(s.app_dir, s.prefs)
                         }
                         .SettingsSaveGeminiKey => {
                             let err = keychain_save(GEMINI_KEY_ACCOUNT, s.settings.gemini_key_field.value)
@@ -1457,6 +1770,7 @@ pub fn main() -> u8 {
                         .ClosePairDevice => {
                             pairing.cancel_session()
                             s.pairing.open = false
+                            s.pairing.qr_img = .None
                         }
                         .PairTick => {
                             if s.pairing.open && s.pairing.expires_at_ns > 0 {
@@ -1467,6 +1781,11 @@ pub fn main() -> u8 {
                         }
                         .WakeInbox => {
                             drain_pipe(wake_read_raw)
+                            // 0. Sync macOS system appearance for System theme mode
+                            let next_dark = loyaltybase_platform_macos.system_is_dark_mode()
+                            if next_dark != s.system_is_dark {
+                                s.system_is_dark = next_dark
+                            }
                             // 1. Drain status bar menu clicks
                             while true {
                                 match loyaltybase_platform_macos.pop_status_bar_action() {
@@ -1556,6 +1875,7 @@ pub fn main() -> u8 {
                                         }
                                         .ExtractionFinished { generation, fields, error } => {
                                             if generation == s.editor.scan_gen {
+                                                s.editor.extract_status = .None
                                                 if fields is .Some(f) {
                                                     s.editor.model.apply_extracted_fields(f)
                                                     s.editor.program_field = make_field(s.editor.model.draft.program_name)
@@ -1596,6 +1916,21 @@ pub fn main() -> u8 {
                     }
                 }
             ) {
+                if state.main_open && state.scroll_to_selected_card {
+                    state.scroll_to_selected_card = false
+                    if runner.find_slot(.Main) is .Some(slot_ix) {
+                        if runner.take_slot(slot_ix) is .Some(lw) {
+                            let scrolled = scroll_selected_card_into_view(mut lw.session.scene, state.detail_card_id, runner.now_ns())
+                            if scrolled {
+                                lw.session.invalidate()
+                            }
+                            runner.restore_slot(slot_ix, move lw)
+                            if scrolled {
+                                runner.wake_now()
+                            }
+                        }
+                    }
+                }
                 sync_window_textures(mut runner, mut state, store)
                 if remote_build && state.prefs.remote_access_enabled {
                     runner.set_quit_policy(.Explicit)

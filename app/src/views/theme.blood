@@ -1,96 +1,344 @@
 namespace loyaltybase_app;
 
-pub const APP_THEME: ui.tokens.Theme = ui.tokens.Theme.Dark
+pub const MAC_TOOLBAR_HEIGHT: f32 = 52.0
+pub const MAC_TRAFFIC_LIGHTS_INSET: f32 = 88.0
 
-pub fn color_bg_canvas() -> ui.Color { ui.Color.srgb(24, 24, 28, 1.0) }
-pub fn color_bg_sidebar() -> ui.Color { ui.Color.srgb(30, 30, 36, 1.0) }
-pub fn color_bg_surface() -> ui.Color { ui.Color.srgb(40, 40, 48, 1.0) }
-pub fn color_bg_selected() -> ui.Color { ui.Color.srgb(42, 92, 178, 1.0) }
-pub fn color_bg_hover() -> ui.Color { ui.Color.srgb(52, 52, 62, 1.0) }
-pub fn color_border_subtle() -> ui.Color { ui.Color.srgb(68, 68, 80, 1.0) }
-pub fn color_text_primary() -> ui.Color { ui.Color.srgb(242, 242, 247, 1.0) }
-pub fn color_text_secondary() -> ui.Color { ui.Color.srgb(162, 162, 174, 1.0) }
-pub fn color_accent() -> ui.Color { ui.Color.srgb(64, 140, 255, 1.0) }
-pub fn color_warn() -> ui.Color { ui.Color.srgb(255, 178, 64, 1.0) }
-pub fn color_danger() -> ui.Color { ui.Color.srgb(255, 92, 92, 1.0) }
-pub fn color_ok() -> ui.Color { ui.Color.srgb(72, 208, 122, 1.0) }
+pub fn color_bg_canvas(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(24, 24, 28, 1.0)
+        .Light => ui.Color.srgb(248, 249, 251, 1.0)
+    }
+}
 
-pub fn style_title(mut v: ui.View<Msg>) -> ui.StyleId {
+pub fn color_bg_sidebar(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(30, 30, 36, 1.0)
+        .Light => ui.Color.srgb(239, 241, 245, 1.0)
+    }
+}
+
+pub fn color_bg_surface(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(40, 40, 48, 1.0)
+        .Light => ui.Color.srgb(255, 255, 255, 1.0)
+    }
+}
+
+pub fn color_bg_selected(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(42, 92, 178, 1.0)
+        .Light => ui.Color.srgb(214, 231, 255, 1.0)
+    }
+}
+
+pub fn color_bg_hover(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(52, 52, 62, 1.0)
+        .Light => ui.Color.srgb(232, 236, 242, 1.0)
+    }
+}
+
+pub fn color_bg_error_banner(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(86, 28, 32, 1.0)
+        .Light => ui.Color.srgb(254, 226, 226, 1.0)
+    }
+}
+
+pub fn color_bg_ai_pick(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(34, 68, 52, 1.0)
+        .Light => ui.Color.srgb(226, 247, 234, 1.0)
+    }
+}
+
+pub fn color_bg_camera_stage(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(12, 12, 14, 1.0)
+        .Light => ui.Color.srgb(236, 239, 244, 1.0)
+    }
+}
+
+pub fn color_bg_camera_bar(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(26, 26, 30, 1.0)
+        .Light => ui.Color.srgb(239, 241, 245, 1.0)
+    }
+}
+
+pub fn color_backdrop(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(0, 0, 0, 0.65)
+        .Light => ui.Color.srgb(15, 23, 42, 0.35)
+    }
+}
+
+pub fn color_preview_overlay(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(18, 18, 22, 0.65)
+        .Light => ui.Color.srgb(248, 249, 251, 0.78)
+    }
+}
+
+pub fn color_border_subtle(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(68, 68, 80, 1.0)
+        .Light => ui.Color.srgb(214, 218, 226, 1.0)
+    }
+}
+
+pub fn color_text_primary(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(242, 242, 247, 1.0)
+        .Light => ui.Color.srgb(24, 24, 27, 1.0)
+    }
+}
+
+pub fn color_text_secondary(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(162, 162, 174, 1.0)
+        .Light => ui.Color.srgb(92, 96, 108, 1.0)
+    }
+}
+
+pub fn color_drag_handle(theme: ui.tokens.Theme, selected: bool) -> ui.Color {
+    match theme {
+        .Dark => if selected { ui.Color.srgb(214, 228, 250, 0.85) } else { ui.Color.srgb(142, 142, 156, 0.72) }
+        .Light => if selected { ui.Color.srgb(42, 82, 148, 0.72) } else { ui.Color.srgb(112, 116, 128, 0.65) }
+    }
+}
+
+pub fn color_accent(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(64, 140, 255, 1.0)
+        .Light => ui.Color.srgb(26, 107, 224, 1.0)
+    }
+}
+
+pub fn color_warn(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(255, 178, 64, 1.0)
+        .Light => ui.Color.srgb(176, 98, 0, 1.0)
+    }
+}
+
+pub fn color_danger(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(255, 92, 92, 1.0)
+        .Light => ui.Color.srgb(198, 40, 40, 1.0)
+    }
+}
+
+pub fn color_ok(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(72, 208, 122, 1.0)
+        .Light => ui.Color.srgb(24, 134, 66, 1.0)
+    }
+}
+
+pub fn style_title(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> ui.StyleId {
     v.style(ui.Style {
         font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
-        color: .Some(color_text_primary())
+        color: .Some(color_text_primary(theme))
     })
 }
 
-pub fn style_heading(mut v: ui.View<Msg>) -> ui.StyleId {
+pub fn style_heading(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> ui.StyleId {
     v.style(ui.Style {
         font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
-        color: .Some(color_text_primary())
+        color: .Some(color_text_primary(theme))
     })
 }
 
-pub fn style_body(mut v: ui.View<Msg>) -> ui.StyleId {
+pub fn style_body(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> ui.StyleId {
     v.style(ui.Style {
         font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-        color: .Some(color_text_primary())
+        color: .Some(color_text_primary(theme))
     })
 }
 
-pub fn style_secondary(mut v: ui.View<Msg>) -> ui.StyleId {
+pub fn style_secondary(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> ui.StyleId {
     v.style(ui.Style {
         font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-        color: .Some(color_text_secondary())
+        color: .Some(color_text_secondary(theme))
     })
 }
 
-pub fn style_mono(mut v: ui.View<Msg>) -> ui.StyleId {
+pub fn style_mono(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> ui.StyleId {
     v.style(ui.Style {
         font: ui.Font.sized(12.0, ui.FACE_MONO)
-        color: .Some(color_text_primary())
+        color: .Some(color_text_primary(theme))
     })
 }
 
-pub fn style_warn(mut v: ui.View<Msg>) -> ui.StyleId {
+pub fn style_warn(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> ui.StyleId {
     v.style(ui.Style {
         font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-        color: .Some(color_warn())
+        color: .Some(color_warn(theme))
     })
 }
 
-pub fn style_danger(mut v: ui.View<Msg>) -> ui.StyleId {
+pub fn style_danger(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> ui.StyleId {
     v.style(ui.Style {
         font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-        color: .Some(color_danger())
+        color: .Some(color_danger(theme))
     })
 }
 
-pub fn style_ok(mut v: ui.View<Msg>) -> ui.StyleId {
+pub fn style_ok(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> ui.StyleId {
     v.style(ui.Style {
         font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
-        color: .Some(color_ok())
+        color: .Some(color_ok(theme))
     })
 }
 
-pub fn style_panel(mut v: ui.View<Msg>) -> ui.StyleId {
+pub fn style_panel(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(color_bg_surface())
-        border: .Some(color_border_subtle())
+        bg: .Some(color_bg_surface(theme))
+        border: .Some(color_border_subtle(theme))
         border_w: 1.0
         radius: 10.0
         pad: ui.Insets.all(12.0)
     })
 }
 
-pub fn draw_chip_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+pub fn style_header_bar(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(color_bg_sidebar(theme))
+        pad: ui.Insets { left: MAC_TRAFFIC_LIGHTS_INSET, top: 0.0, right: 16.0, bottom: 0.0 }
+    })
+}
+
+pub fn style_secondary_centered(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> ui.StyleId {
+    v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(color_text_secondary(theme))
+        text_align: .Some(.Center)
+    })
+}
+
+pub fn draw_h_divider(mut v: ui.View<Msg>, key: str, theme: ui.tokens.Theme) {
+    let st = v.style(ui.Style { bg: .Some(color_border_subtle(theme)) })
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st }) { mut v =>
+        v.decorative()
+    }
+}
+
+pub fn draw_v_divider(mut v: ui.View<Msg>, key: str, theme: ui.tokens.Theme) {
+    let st = v.style(ui.Style { bg: .Some(color_border_subtle(theme)) })
+    v.col(key, ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: st }) { mut v =>
+        v.decorative()
+    }
+}
+
+pub fn draw_wrapped_text(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId) {
+    v.text_box(key, text, .Fill, .Hug, style)
+}
+
+pub fn draw_chip_button(mut v: ui.View<Msg>, key: str, label: str, theme: ui.tokens.Theme, move msg: Msg) {
+    let (bg, hover_bg, fg, border) = match theme {
+        .Dark => (
+            ui.Color.srgb(48, 62, 86, 1.0),
+            ui.Color.srgb(60, 78, 108, 1.0),
+            ui.Color.srgb(160, 206, 255, 1.0),
+            ui.Color.srgb(72, 102, 148, 1.0),
+        )
+        .Light => (
+            ui.Color.srgb(232, 242, 255, 1.0),
+            ui.Color.srgb(214, 230, 254, 1.0),
+            ui.Color.srgb(22, 86, 184, 1.0),
+            ui.Color.srgb(166, 200, 245, 1.0),
+        )
+    }
     let st = v.style(ui.Style {
         font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
-        bg: .Some(ui.Color.srgb(48, 62, 86, 1.0))
-        hover_bg: .Some(ui.Color.srgb(60, 78, 108, 1.0))
-        color: .Some(ui.Color.srgb(160, 206, 255, 1.0))
-        border: .Some(ui.Color.srgb(72, 102, 148, 1.0))
+        bg: .Some(bg)
+        hover_bg: .Some(hover_bg)
+        color: .Some(fg)
+        border: .Some(border)
         border_w: 1.0
         radius: 12.0
         pad: ui.Insets.xy(10.0, 4.0)
     })
     v.button_box(key, label, .Hug, .Fixed { pt: 24.0 }, st, move msg)
+}
+
+/// Renders a themed button with a leading SF Symbol `"sparkles"` AI glyph matching `ui.kit.button` metrics.
+pub fn draw_ai_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    kind: ui.kit.ButtonKind,
+    disabled: bool,
+    theme: ui.tokens.Theme,
+    move msg: Msg
+) {
+    let t = match theme {
+        .Dark => ui.Theme.dark()
+        .Light => ui.Theme.light()
+    }
+    let (bg, fg, border, border_w) = match kind {
+        .Primary => (t.accent, ui.Color.from_rgb(0xffffffu32, 1.0), ui.Color.clear(), 0.0f32)
+        .Secondary => (t.surface, t.text, t.subtle.with_alpha(0.25), 1.0f32)
+        .Ghost => (ui.Color.clear(), t.text, ui.Color.clear(), 0.0f32)
+        .Danger => (ui.Color.over_srgb(t.surface, color_danger(theme), 0.14), color_danger(theme), color_danger(theme).with_alpha(0.35), 1.0f32)
+    }
+    let font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    let pad = ui.Insets.xy(12.0, 6.0)
+    let h: f32 = 32.0
+
+    if disabled {
+        let _ = move msg
+        let st = v.style(ui.Style {
+            bg: .Some(bg)
+            border_w
+            border: .Some(border)
+            radius: 6.0
+            pad
+            opacity: 0.45
+        })
+        v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, gap: 6.0, align: .Center, style: st }) { mut v =>
+            v.describe(ui.DISABLED, "")
+            v.system_symbol("ai_icon", "sparkles", 18.0, 15.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: fg })
+            let lbl_st = v.style(ui.Style { font, color: .Some(fg) })
+            v.text("label", label, lbl_st)
+        }
+        return
+    }
+
+    let (hover_bg, pressed_bg): (Option<ui.Color>, Option<ui.Color>) = if bg.a > 0.0 {
+        let pole = match kind {
+            .Primary => ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+            _ => match theme {
+                .Dark => ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+                .Light => ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+            }
+        }
+        (.Some(ui.Color.over_srgb(bg, pole, 0.07)), .Some(ui.Color.over_srgb(bg, pole, 0.14)))
+    } else {
+        (.None, .None)
+    }
+
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: h } }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(bg)
+            hover_bg
+            pressed_bg
+            border_w
+            border: .Some(border)
+            radius: 6.0
+            pad: ui.Insets.zero()
+            focus_for: action_id
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        let content_st = v.style(ui.Style { pad })
+        v.row("content", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, style: content_st }) { mut v =>
+            v.decorative()
+            v.system_symbol("ai_icon", "sparkles", 18.0, 15.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: fg })
+            let lbl_st = v.style(ui.Style { font, color: .Some(fg) })
+            v.text("label", label, lbl_st)
+        }
+    }
 }

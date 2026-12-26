@@ -13,8 +13,17 @@ pub enum Msg {
     // Library
     SelectCard { id: str }
     ToggleSelectCard { id: str }
-    MoveCardUp { id: str }
-    MoveCardDown { id: str }
+    SelectCardRange { id: str }
+    SelectPrevCard
+    SelectNextCard
+    ExtendSelectPrevCard
+    ExtendSelectNextCard
+    SelectFirstCard
+    SelectLastCard
+    CardPointerDown { id: str, abs_y: f32, row_h: f32 }
+    CardDragMove { id: str, abs_y: f32 }
+    CardDragEnd { id: str }
+    CardDragCancel
     OpenNewCard
     OpenEditCard { id: str }
     RequestDeleteSelected
@@ -43,6 +52,7 @@ pub enum Msg {
     EditorStartGenerate
     EditorStartRestore
     EditorCancelArtwork
+    EditorCancelExtract
     EditorRotate180
     EditorSave
 
@@ -60,6 +70,7 @@ pub enum Msg {
     OpenSettings
     CloseSettings
     SettingsSelectTab { tab: u64 }
+    SettingsSelectTheme { mode: ThemeMode }
     SettingsGeminiKeyChanged { change: ui.FieldChange }
     SettingsToggleRevealGeminiKey
     SettingsSaveGeminiKey
@@ -92,6 +103,7 @@ pub enum Msg {
     PairTick
 
     // System / Inbox
+    SystemAppearanceChanged { is_dark: bool }
     WakeInbox
     WindowClosed { id: WinId }
     RequestQuit
@@ -172,6 +184,7 @@ pub struct EditorWindowState {
     pub scan_gen: u64 = 0
     pub search_status: Option<str> = .None
     pub artwork_status: Option<str> = .None
+    pub extract_status: Option<str> = .None
     pub scan_status: Option<str> = .None
     pub save_message: Option<str> = .None
     pub ai_notice: Option<str> = .None
@@ -247,6 +260,7 @@ pub struct AppState {
     pub remote_access_enabled_build: bool = false
     pub app_dir: str = ""
     pub prefs: AppPreferences
+    pub system_is_dark: bool = true
     pub cards: Vec<loyaltybase_core.StoredCard> = []
     pub selected_ids: Vec<str> = []
     pub store_failed: bool = false
@@ -262,12 +276,20 @@ pub struct AppState {
     pub detail_img: Option<ui.ImageId> = .None
     pub detail_dirty: bool = true
     pub thumbs_dirty: bool = true
+    pub scroll_to_selected_card: bool = false
 
     // Remote Access live status
     pub edge_status: loyaltybase_server.EdgeStatus = .Stopped
     pub edge_error: Option<str> = .None
     pub paired_devices: Vec<loyaltybase_core.PairedDeviceSummaryDto> = []
     pub owner_login: Option<str> = .None
+
+    // Sidebar drag-and-drop reorder state
+    pub drag_card_id: Option<str> = .None
+    pub drag_start_y: f32 = 0.0
+    pub drag_row_step: f32 = 56.0
+    pub drag_active: bool = false
+    pub drag_target_index: Option<u64> = .None
 
     // Secondary windows
     pub editor: EditorWindowState
@@ -300,6 +322,10 @@ pub fn AppState.primary_selected_card(s: AppState) -> Option<loyaltybase_core.St
 
 pub fn AppState.selected_print_template(s: AppState) -> loyaltybase_core.PrintTemplate {
     loyaltybase_core.PrintTemplate.resolve(.Some(s.prefs.selected_print_template_id.clone()), loyaltybase_core.PrintTemplate.built_in())
+}
+
+pub fn AppState.effective_theme(s: AppState) -> ui.tokens.Theme {
+    s.prefs.theme_mode.resolve(s.system_is_dark)
 }
 
 /// Renders a crisp pure-Blood QR matrix into an RGBA image for the Pair iOS Device window.

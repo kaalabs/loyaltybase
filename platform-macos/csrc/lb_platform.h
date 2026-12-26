@@ -54,11 +54,14 @@ void lb_camera_stop(void);
 int32_t lb_camera_poll_state(uint64_t *out_meta, size_t meta_len);
 int32_t lb_camera_copy_latest_frame(uint64_t last_seq, uint64_t *out_meta, size_t meta_len);
 
-// --- Shell / MenuBar / UserDefaults ---
+// --- Shell / MenuBar / UserDefaults / System Appearance ---
 int32_t lb_read_legacy_user_defaults(uint64_t *out_meta, size_t meta_len);
 int32_t lb_statusbar_set(int32_t visible, const uint8_t *state_json, size_t len, int32_t wake_fd);
 int32_t lb_statusbar_pop_action(void);
 void lb_app_activate(void);
+int32_t lb_system_is_dark_mode(void);
+void lb_appearance_start_observing(int32_t wake_fd);
+void lb_appearance_stop_observing(void);
 
 #ifdef __cplusplus
 }

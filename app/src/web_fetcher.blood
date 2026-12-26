@@ -11,34 +11,83 @@ pub struct DownloadedCandidate {
     pub detail: Option<str>
 }
 
+pub fn gemini_client_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    let total = if timeout_ms < 30_000 { 30_000u64 } else { timeout_ms }
+    let connect = if total < 15_000 { total } else { 15_000u64 }
+    let idle = if total < 60_000 { total } else { 60_000u64 }
+    http.ClientTimeout {
+        connect_ms: connect
+        headers_ms: total
+        total_ms: total
+        idle_ms: idle
+    }
+}
+
+pub fn describe_gemini_client_error(err: http.ClientError) -> str {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Timeout { phase: .Connect } => "timed out connecting to Gemini"
+            .Timeout { phase: .Header } => "timed out waiting for Gemini response"
+            .Timeout { phase: .Idle } => "timed out while reading Gemini response"
+            .Timeout { phase: .Total } => "Gemini request exceeded timeout"
+            .Dns { detail, .. } => if detail.is_empty() { "DNS lookup for Gemini failed" } else { "DNS lookup failed: $detail" }
+            .Connect { detail } => if detail.is_empty() { "could not connect to Gemini" } else { "connection failed: $detail" }
+            .Tls { detail, .. } => if detail.is_empty() { "TLS handshake with Gemini failed" } else { "TLS error: $detail" }
+            .Transport { detail } => if detail.is_empty() { "connection to Gemini was interrupted" } else { "connection interrupted: $detail" }
+            .BodyRead { detail } => if detail.is_empty() { "connection ended before Gemini reply completed" } else { "incomplete response: $detail" }
+            .Cancelled => "request cancelled"
+            _ => "network request to Gemini failed"
+        }
+        .Response { kind: .BodyTooLarge { .. }, .. } => "Gemini response exceeded size limit"
+        .Response { status, .. } => "HTTP $status from Gemini"
+    }
+}
+
+priv fn is_transient_gemini_transport_error(err: http.ClientError) -> bool {
+    match err {
+        .Request { kind: .Connect { .. } | .Transport { .. } | .BodyRead { .. }, .. } => true
+        _ => false
+    }
+}
+
 priv fn execute_gemini_http(spec: loyaltybase_core.GeminiHttpRequest) -> Result<(u16, Vec<u8>), loyaltybase_core.GeminiError> needs { http.Client } {
-    let req = http.ClientRequest.post(spec.url)
-        .with_bytes_body(spec.body.clone())
-        .with_max_response_bytes(MAX_IMAGE_DOWNLOAD_BYTES)
-    let req2 = try {
-        let r = req
-        for h in spec.headers {
-            r = r.with_header(h.0, h.1)?
+    let timeout = gemini_client_timeout(spec.timeout_ms)
+    for attempt in 0u64..2u64 {
+        let req = http.ClientRequest.post(spec.url)
+            .with_bytes_body(spec.body.clone())
+            .with_timeout(timeout)
+            .with_max_response_bytes(MAX_IMAGE_DOWNLOAD_BYTES)
+        let req2 = try {
+            let r = req
+            for h in spec.headers {
+                r = r.with_header(h.0, h.1)?
+            }
+            r
+        } catch {
+            _ => return Result.Err(.InvalidResponse)
         }
-        r
-    } catch {
-        _ => return Result.Err(.InvalidResponse)
-    }
-    let resp_res: Result<http.ClientResponse, http.ClientError> = try {
-        Result.Ok(http.Client.execute(req2)?)
-    } catch {
-        e => Result.Err(move e)
-    }
-    match move resp_res {
-        .Ok(resp) => {
-            let status = resp.status
-            let raw = resp.bytes()
-            let copy = Vec.with_capacity<u8>(raw.len)
-            for b in raw { copy.push(b) }
-            Result.Ok((status, move copy))
+        let resp_res: Result<http.ClientResponse, http.ClientError> = try {
+            Result.Ok(http.Client.execute(req2)?)
+        } catch {
+            e => Result.Err(move e)
         }
-        .Err(_) => Result.Err(.NetworkError { detail: "Network request to Gemini failed." })
+        match move resp_res {
+            .Ok(resp) => {
+                let status = resp.status
+                let raw = resp.bytes()
+                let copy = Vec.with_capacity<u8>(raw.len)
+                for b in raw { copy.push(b) }
+                return Result.Ok((status, move copy))
+            }
+            .Err(err) => {
+                if attempt == 0 && is_transient_gemini_transport_error(err) {
+                    continue
+                }
+                return Result.Err(.NetworkError { detail: describe_gemini_client_error(err) })
+            }
+        }
     }
+    Result.Err(.NetworkError { detail: "network request to Gemini failed" })
 }
 
 pub fn gemini_search_web_images(
@@ -228,10 +277,16 @@ pub fn download_web_candidates(
 ) -> Vec<DownloadedCandidate> needs { http.Client, loyaltybase_platform_macos.LbPlatformFfi } {
     let reqs: Vec<http.ClientRequest> = []
     let url_list: Vec<str> = []
+    let dl_timeout = http.ClientTimeout {
+        connect_ms: 8_000
+        headers_ms: 15_000
+        total_ms: 25_000
+        idle_ms: 15_000
+    }
     for u in urls {
         if url_list.len() >= max_results * 2 { break }
         if !u.starts_with("https://") && !u.starts_with("http://") { continue }
-        reqs.push(http.ClientRequest.get(u).with_max_response_bytes(MAX_IMAGE_DOWNLOAD_BYTES))
+        reqs.push(http.ClientRequest.get(u).with_timeout(dl_timeout).with_max_response_bytes(MAX_IMAGE_DOWNLOAD_BYTES))
         url_list.push(u.clone())
     }
     if reqs.is_empty() { return [] }

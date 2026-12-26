@@ -37,6 +37,9 @@ pub shareable extern service LbPlatformFfi {
     fn statusbar_set(visible: i32, state_json: [u8], wake_fd: i32) -> i32 = "lb_statusbar_set"
     fn statusbar_pop_action() -> i32 = "lb_statusbar_pop_action"
     fn app_activate() = "lb_app_activate"
+    fn system_is_dark_mode() -> i32 = "lb_system_is_dark_mode"
+    fn appearance_start_observing(wake_fd: i32) = "lb_appearance_start_observing"
+    fn appearance_stop_observing() = "lb_appearance_stop_observing"
 }
 
 pub fn take_c_bytes(addr: u64, len: u64) -> Vec<u8> needs { LbPlatformFfi } {

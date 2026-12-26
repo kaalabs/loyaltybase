@@ -6,6 +6,8 @@ test "preferences JSON roundtrip and atomic persistence" {
         defer std.r#test.TempDir.close_quiet(move tmp)
 
         let p = AppPreferences.default()
+        assert p.theme_mode == .System
+        p.theme_mode = .Light
         p.selected_print_template_id = "standard-id1"
         p.gemini_use_decision_ranking = false
         p.remote_access_enabled = true
@@ -18,7 +20,59 @@ test "preferences JSON roundtrip and atomic persistence" {
         let raw = std.sys.Fs.read_text(preferences_path(tmp.path()))?
         let decoded = decode_preferences_json(raw)
         assert decoded == p
+
+        // Legacy JSON without themeMode defaults safely to .System
+        let legacy = decode_preferences_json("{\"selectedPrintTemplateID\":\"compact\"}")
+        assert legacy.theme_mode == .System
     }
+}
+
+test "theme mode resolution, serialization, and system appearance updates" {
+    assert ThemeMode.from_pref_str("system") == .System
+    assert ThemeMode.from_pref_str("LIGHT") == .Light
+    assert ThemeMode.from_pref_str("  dark ") == .Dark
+    assert ThemeMode.from_pref_str("unknown") == .System
+    assert ThemeMode.System.to_pref_str() == "system"
+    assert ThemeMode.Light.to_pref_str() == "light"
+    assert ThemeMode.Dark.to_pref_str() == "dark"
+
+    assert ThemeMode.from_segment_index(ThemeMode.System.segment_index()) == .System
+    assert ThemeMode.from_segment_index(ThemeMode.Light.segment_index()) == .Light
+    assert ThemeMode.from_segment_index(ThemeMode.Dark.segment_index()) == .Dark
+
+    assert ui.app.theme_eq(ThemeMode.System.resolve(true), ui.tokens.Theme.Dark)
+    assert ui.app.theme_eq(ThemeMode.System.resolve(false), ui.tokens.Theme.Light)
+    assert ui.app.theme_eq(ThemeMode.Light.resolve(true), ui.tokens.Theme.Light)
+    assert ui.app.theme_eq(ThemeMode.Light.resolve(false), ui.tokens.Theme.Light)
+    assert ui.app.theme_eq(ThemeMode.Dark.resolve(true), ui.tokens.Theme.Dark)
+    assert ui.app.theme_eq(ThemeMode.Dark.resolve(false), ui.tokens.Theme.Dark)
+
+    assert color_bg_canvas(.Light) != color_bg_canvas(.Dark)
+    assert color_bg_sidebar(.Light) != color_bg_sidebar(.Dark)
+    assert color_bg_surface(.Light) != color_bg_surface(.Dark)
+    assert color_text_primary(.Light) != color_text_primary(.Dark)
+    assert color_text_secondary(.Light) != color_text_secondary(.Dark)
+
+    let state = AppState {
+        prefs: AppPreferences.default()
+        system_is_dark: true
+        editor: EditorWindowState.new_empty()
+        camera: CameraWindowState {}
+        settings: SettingsWindowState {}
+        pairing: PairWindowState {}
+    }
+    assert ui.app.theme_eq(state.effective_theme(), ui.tokens.Theme.Dark)
+    assert apply_pure_ui_msg(mut state, .SystemAppearanceChanged { is_dark: false }) is .None
+    assert ui.app.theme_eq(state.effective_theme(), ui.tokens.Theme.Light)
+
+    // Explicit Dark/Light overrides ignore system appearance changes
+    state.prefs.theme_mode = .Dark
+    assert ui.app.theme_eq(state.effective_theme(), ui.tokens.Theme.Dark)
+    assert apply_pure_ui_msg(mut state, .SystemAppearanceChanged { is_dark: true }) is .None
+    state.prefs.theme_mode = .Light
+    assert ui.app.theme_eq(state.effective_theme(), ui.tokens.Theme.Light)
+    assert apply_pure_ui_msg(mut state, .SystemAppearanceChanged { is_dark: false }) is .None
+    assert ui.app.theme_eq(state.effective_theme(), ui.tokens.Theme.Light)
 }
 
 test "keychain adapter save, read, and delete with Memory credential host" {
@@ -115,41 +169,372 @@ test "headless UI layout and render pass across all 5 macOS windows" {
     state.editor.open = true
     state.editor.grounding_links = [("Google Search", "https://google.com")]
 
-    // 1. Main Library window
-    let lib_scene = ui.Scene.new<Msg>(1020.0, 680.0)
+    // 1. Main Library window (verify title clears macOS traffic lights & multi-print only shows for 2+ cards)
+    let lib_scene = ui.Scene.new<Msg>(820.0, 500.0)
     let lib_shell = ui.FakeShell {}
     let _ = lib_scene.step_outline_with(state, mut lib_shell, ui.OutlineText {}, draw_library_window)
     assert lib_scene.node_count() > 10
     assert lib_shell.quads > 0
     assert lib_shell.runs > 0
+    if lib_scene.rect_of(ui.key("lib_stack").child("lib_root").child("toolbar").child("app_title")) is .Some(r) {
+        assert r.x >= MAC_TRAFFIC_LIGHTS_INSET
+        assert r.y > 0.0 && r.y + r.h <= MAC_TOOLBAR_HEIGHT
+    } else {
+        assert false
+    }
+    // Single selection: no top-bar Print button and no top-bar Pair iOS button; Settings is a square gear icon button with hover/press states and click dispatch
+    assert lib_scene.rect_of(ui.key("lib_stack").child("lib_root").child("toolbar").child("btn_print_multi")) is .None
+    assert lib_scene.rect_of(ui.key("lib_stack").child("lib_root").child("toolbar").child("btn_pair")) is .None
+    let settings_btn_key = ui.key("lib_stack").child("lib_root").child("toolbar").child("btn_settings")
+    if lib_scene.rect_of(settings_btn_key) is .Some(sr) {
+        assert sr.w == sr.h && sr.w == 32.0
+        state.settings.open = false
+        let sx = sr.x + sr.w * 0.5
+        let sy = sr.y + sr.h * 0.5
+        lib_scene.input_with(mut state, ui.Input.Down { x: sx, y: sy }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        lib_scene.input_with(mut state, ui.Input.Up { x: sx, y: sy }, draw_library_window, { mut s, move msg, move cmds =>
+            if msg is .OpenSettings { s.settings.open = true }
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        assert state.settings.open
+    } else {
+        assert false
+    }
 
-    // 2. Card Editor window
-    let ed_scene = ui.Scene.new<Msg>(820.0, 660.0)
+    // Multi-selection: top-bar Print button appears
+    let card2 = loyaltybase_core.StoredCard {
+        id: "card-2"
+        program_name: "Jumbo"
+        member_name: "John Doe"
+        card_number: "2629876543210"
+        expiry_month: .None
+        expiry_year: .None
+        note: ""
+        template: .Barcode
+        image_filename: "card-2.png"
+        created_at_ns: 1_700_000_000_000_000_000
+        updated_at_ns: 1_700_000_000_000_000_000
+        sort_order: .Some(1)
+    }
+    state.cards.push(card2)
+    lib_scene.invalidate()
+    let _ = lib_scene.step_outline_with(state, mut lib_shell, ui.OutlineText {}, draw_library_window)
+    // Verify drag-handle glyph renders on multi-card rows and old up/down buttons are absent
+    let row2_key = ui.key("lib_stack").child("lib_root").child("split").child("sidebar").child("card_list").child("card_row_card-2")
+    assert lib_scene.rect_of(row2_key.child("drag_grip_card-2").child("drag_icon_card-2")) is .Some(_)
+    assert lib_scene.rect_of(row2_key.child("ord_card-2")) is .None
+    // Verify real pointer click on second sidebar row selects card-2
+    if lib_scene.rect_of(row2_key) is .Some(r2) {
+        let cx = r2.x + 20.0
+        let cy = r2.y + r2.h * 0.5
+        lib_scene.input_with(mut state, ui.Input.Down { x: cx, y: cy }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        lib_scene.input_with(mut state, ui.Input.Up { x: cx, y: cy }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+    } else {
+        assert false
+    }
+    assert state.selected_ids == ["card-2"]
+    assert state.detail_card_id == "card-2"
+
+    // Verify drag-and-drop reorder math and pointer drag gesture (drag card-1 down onto card-2)
+    assert compute_reordered_ids(["a", "b", "c"], 0, 2) == ["b", "c", "a"]
+    assert compute_reordered_ids(["a", "b", "c"], 2, 0) == ["c", "a", "b"]
+    assert compute_reordered_ids(["a", "b", "c"], 1, 1) == ["a", "b", "c"]
+
+    let row1_key = ui.key("lib_stack").child("lib_root").child("split").child("sidebar").child("card_list").child("card_row_card-1")
+    if lib_scene.rect_of(row1_key) is .Some(r1) {
+        let cx = r1.x + 20.0
+        let cy1 = r1.y + r1.h * 0.5
+        let cy2 = cy1 + r1.h + 10.0
+        lib_scene.input_with(mut state, ui.Input.Down { x: cx, y: cy1 }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        lib_scene.input_with(mut state, ui.Input.Move { x: cx, y: cy2 }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        assert state.drag_active
+        assert state.drag_card_id == .Some("card-1")
+        assert state.drag_target_index == .Some(1)
+        lib_scene.input_with(mut state, ui.Input.Up { x: cx, y: cy2 }, draw_library_window, { mut s, move msg, move cmds =>
+            let rem = apply_pure_ui_msg(mut s, move msg)
+            assert rem is .Some(Msg.CardDragEnd { .. })
+            let _ = apply_pure_ui_msg(mut s, .CardDragCancel)
+            move cmds
+        })
+        assert !state.drag_active
+    } else {
+        assert false
+    }
+
+    assert apply_pure_ui_msg(mut state, .ToggleSelectCard { id: "card-2" }) is .None
+    assert state.selected_ids.len() == 2
+    lib_scene.invalidate()
+    let _ = lib_scene.step_outline_with(state, mut lib_shell, ui.OutlineText {}, draw_library_window)
+    assert lib_scene.rect_of(ui.key("lib_stack").child("lib_root").child("toolbar").child("btn_print_multi")) is .Some(_)
+
+    // 2. Card Editor window (at minimum width 720pt)
+    state.editor.model.draft.program_name = "Albert Heijn"
+    state.editor.chosen_rgba = .Some(loyaltybase_core.RgbaImage.solid(16, 16, 40, 120, 200, 255))
+    let ed_scene = ui.Scene.new<Msg>(720.0, 580.0)
     let ed_shell = ui.FakeShell {}
     let _ = ed_scene.step_outline_with(state, mut ed_shell, ui.OutlineText {}, draw_editor_window)
     assert ed_scene.node_count() > 10
     assert ed_shell.quads > 0
+    if ed_scene.rect_of(ui.key("ed_root").child("ed_top").child("ed_title")) is .Some(r) {
+        assert r.x >= MAC_TRAFFIC_LIGHTS_INSET
+    } else {
+        assert false
+    }
+    // Verify AI action buttons carry the leading sparkles glyph and full-width clickable action hit target
+    let ai_box_key = ui.key("ed_root").child("ed_scroll").child("ed_col").child("ai_box")
+    let search_btn_key = ai_box_key.child("prog_row").child("btn_search")
+    let gen_btn_key = ai_box_key.child("art_row").child("btn_gen")
+    let restore_btn_key = ai_box_key.child("art_row").child("btn_restore")
+    assert ed_scene.rect_of(search_btn_key.child("content").child("ai_icon")) is .Some(_)
+    assert ed_scene.rect_of(gen_btn_key.child("content").child("ai_icon")) is .Some(_)
+    assert ed_scene.rect_of(restore_btn_key.child("content").child("ai_icon")) is .Some(_)
+    if ed_scene.rect_of(search_btn_key.child("action")) is .Some(ar) && ed_scene.rect_of(search_btn_key.child("content")) is .Some(cr) {
+        assert ar.w >= cr.w && ar.h == 32.0
+    } else {
+        assert false
+    }
 
-    // 3. Camera Scanner window
-    let cam_scene = ui.Scene.new<Msg>(760.0, 560.0)
+    // Verify animated GPU spinners appear while AI search, artwork, and extraction jobs run
+    state.editor.search_status = .Some("Searching web for Albert Heijn card graphics…")
+    state.editor.artwork_status = .Some("Generating custom card artwork with Gemini…")
+    state.editor.extract_status = .Some("Extracting card details with Gemini…")
+    ed_scene.invalidate()
+    let _ = ed_scene.step_outline_with(state, mut ed_shell, ui.OutlineText {}, draw_editor_window)
+    assert ed_scene.wants_frame()
+    // When disabled while running, AI buttons keep their leading sparkles glyph
+    assert ed_scene.rect_of(search_btn_key.child("ai_icon")) is .Some(_)
+    assert ed_scene.rect_of(gen_btn_key.child("ai_icon")) is .Some(_)
+    assert ed_scene.rect_of(restore_btn_key.child("ai_icon")) is .Some(_)
+    if ed_scene.rect_of(ai_box_key.child("search_prog").child("search_spin")) is .Some(r) {
+        assert r.w == 16.0 && r.h == 16.0
+    } else {
+        assert false
+    }
+    if ed_scene.rect_of(ai_box_key.child("art_prog").child("art_spin")) is .Some(r) {
+        assert r.w == 16.0 && r.h == 16.0
+    } else {
+        assert false
+    }
+    if ed_scene.rect_of(ai_box_key.child("extract_prog").child("extract_spin")) is .Some(r) {
+        assert r.w == 16.0 && r.h == 16.0
+    } else {
+        assert false
+    }
+    let prev_spin_key = ui.key("ed_root").child("ed_scroll").child("ed_col").child("ed_main_row").child("ed_left").child("ed_prev_stack").child("art_prev_overlay").child("art_prev_spin")
+    if ed_scene.rect_of(prev_spin_key) is .Some(r) {
+        assert r.w == 28.0 && r.h == 28.0
+    } else {
+        assert false
+    }
+    assert apply_pure_ui_msg(mut state, .EditorCancelSearch) is .None
+    assert apply_pure_ui_msg(mut state, .EditorCancelArtwork) is .None
+    assert apply_pure_ui_msg(mut state, .EditorCancelExtract) is .None
+    assert state.editor.search_status is .None
+    assert state.editor.artwork_status is .None
+    assert state.editor.extract_status is .None
+    ed_scene.invalidate()
+    let _ = ed_scene.step_outline_with(state, mut ed_shell, ui.OutlineText {}, draw_editor_window)
+    assert !ed_scene.wants_frame()
+
+    // 3. Camera Scanner window (at minimum width/height 680x540)
+    let cam_scene = ui.Scene.new<Msg>(680.0, 540.0)
     let cam_shell = ui.FakeShell {}
     let _ = cam_scene.step_outline_with(state, mut cam_shell, ui.OutlineText {}, draw_camera_window)
     assert cam_scene.node_count() > 5
     assert cam_shell.quads > 0
+    if cam_scene.rect_of(ui.key("cam_root").child("cam_hdr").child("cam_title")) is .Some(r) {
+        assert r.x >= MAC_TRAFFIC_LIGHTS_INSET
+    } else {
+        assert false
+    }
 
-    // 4. Settings window (both Remote Access and Google AI tabs)
-    let set_scene = ui.Scene.new<Msg>(580.0, 640.0)
+    // 4. Settings window (General/Appearance, Remote Access, and Google AI tabs at minimum width 580pt)
+    let set_scene = ui.Scene.new<Msg>(580.0, 480.0)
     let set_shell = ui.FakeShell {}
     let _ = set_scene.step_outline_with(state, mut set_shell, ui.OutlineText {}, draw_settings_window)
     assert set_scene.node_count() > 10
+    if set_scene.rect_of(ui.key("set_stack").child("set_root").child("set_hdr").child("set_title")) is .Some(r) {
+        assert r.x >= MAC_TRAFFIC_LIGHTS_INSET
+    } else {
+        assert false
+    }
+    assert set_scene.rect_of(ui.key("set_stack").child("set_root").child("set_scroll").child("set_col").child("app_sec").child("theme_seg")) is .Some(_)
     state.settings.active_tab = 1
     let _ = set_scene.step_outline_with(state, mut set_shell, ui.OutlineText {}, draw_settings_window)
     assert set_scene.node_count() > 10
+    state.settings.active_tab = 2
+    let _ = set_scene.step_outline_with(state, mut set_shell, ui.OutlineText {}, draw_settings_window)
+    assert set_scene.node_count() > 10
 
-    // 5. Pair iOS Device window
-    let pair_scene = ui.Scene.new<Msg>(460.0, 500.0)
+    // 5. Pair iOS Device window (at minimum width/height 400x500)
+    let pair_scene = ui.Scene.new<Msg>(400.0, 500.0)
     let pair_shell = ui.FakeShell {}
     let _ = pair_scene.step_outline_with(state, mut pair_shell, ui.OutlineText {}, draw_pair_device_window)
     assert pair_scene.node_count() > 5
     assert pair_shell.runs > 0
+    if pair_scene.rect_of(ui.key("pair_root").child("pair_hdr").child("pair_title")) is .Some(r) {
+        assert r.x >= MAC_TRAFFIC_LIGHTS_INSET
+    } else {
+        assert false
+    }
+
+    // 6. Verify all 5 windows render cleanly in Light mode as well
+    state.prefs.theme_mode = .Light
+    state.settings.active_tab = 0
+    lib_scene.invalidate()
+    let _ = lib_scene.step_outline_with(state, mut lib_shell, ui.OutlineText {}, draw_library_window)
+    ed_scene.invalidate()
+    let _ = ed_scene.step_outline_with(state, mut ed_shell, ui.OutlineText {}, draw_editor_window)
+    cam_scene.invalidate()
+    let _ = cam_scene.step_outline_with(state, mut cam_shell, ui.OutlineText {}, draw_camera_window)
+    set_scene.invalidate()
+    let _ = set_scene.step_outline_with(state, mut set_shell, ui.OutlineText {}, draw_settings_window)
+    pair_scene.invalidate()
+    let _ = pair_scene.step_outline_with(state, mut pair_shell, ui.OutlineText {}, draw_pair_device_window)
+    assert lib_scene.node_count() > 10
+    assert set_scene.node_count() > 10
+}
+
+test "sidebar card list responds to keyboard arrow navigation and scrolls selection into view" {
+    let cards: Vec<loyaltybase_core.StoredCard> = []
+    for i in 0..16 {
+        cards.push(loyaltybase_core.StoredCard {
+            id: "c-$i"
+            program_name: "Card $i"
+            member_name: "Member $i"
+            card_number: "262000000000$i"
+            expiry_month: .None
+            expiry_year: .None
+            note: ""
+            template: .Barcode
+            image_filename: "c-$i.png"
+            created_at_ns: 1_700_000_000_000_000_000
+            updated_at_ns: 1_700_000_000_000_000_000
+            sort_order: .Some(i.to_i64())
+        })
+    }
+    let state = AppState {
+        prefs: AppPreferences.default()
+        cards: move cards
+        selected_ids: ["c-0"]
+        detail_card_id: "c-0"
+        editor: EditorWindowState.new_empty()
+        camera: CameraWindowState {}
+        settings: SettingsWindowState {}
+        pairing: PairWindowState {}
+    }
+
+    let scene = ui.Scene.new<Msg>(820.0, 320.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    let sidebar_id = ui.key("lib_stack").child("lib_root").child("split").child("sidebar")
+
+    // Down arrow steps c-0 -> c-1 -> c-2 and flags detail_dirty + scroll_to_selected_card
+    state.detail_dirty = false
+    scene.input_with(mut state, ui.Input.Key { key: .Down, mods: ui.Mods {} }, draw_library_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert state.selected_ids == ["c-1"]
+    assert state.detail_card_id == "c-1"
+    assert state.detail_dirty
+    assert state.scroll_to_selected_card
+
+    // Up arrow steps back c-1 -> c-0 and clamps at top
+    scene.input_with(mut state, ui.Input.Key { key: .Up, mods: ui.Mods {} }, draw_library_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert state.selected_ids == ["c-0"]
+    scene.input_with(mut state, ui.Input.Key { key: .Up, mods: ui.Mods {} }, draw_library_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert state.selected_ids == ["c-0"]
+
+    // Shift+Down extends selection
+    scene.input_with(mut state, ui.Input.Key { key: .Down, mods: ui.Mods { shift: true } }, draw_library_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert state.selected_ids == ["c-0", "c-1"]
+    assert state.detail_card_id == "c-1"
+
+    // End jumps to last card (offscreen) and scroll_selected_card_into_view scrolls the sidebar down
+    scene.input_with(mut state, ui.Input.Key { key: .End, mods: ui.Mods {} }, draw_library_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert state.selected_ids == ["c-15"]
+    assert state.detail_card_id == "c-15"
+    let scrolled_down = scroll_selected_card_into_view(mut scene, state.detail_card_id, 0u64)
+    assert scrolled_down
+    assert scene.scroll_of(sidebar_id) > 0.0
+
+    // Re-step after scrolling down, then Home jumps back to c-0 and scrolls back to top
+    let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    scene.input_with(mut state, ui.Input.Key { key: .Home, mods: ui.Mods {} }, draw_library_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert state.selected_ids == ["c-0"]
+    let scrolled_up = scroll_selected_card_into_view(mut scene, state.detail_card_id, 0u64)
+    assert scrolled_up
+    assert scene.scroll_of(sidebar_id) == 0.0
+
+    // Delete confirmation modal blocks arrow navigation
+    state.confirm_delete = true
+    scene.invalidate()
+    let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    scene.input_with(mut state, ui.Input.Key { key: .Down, mods: ui.Mods {} }, draw_library_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert state.selected_ids == ["c-0"]
+}
+
+test "Gemini HTTP client applies full artwork timeout budget and surfaces transport error details" {
+    let art_t = gemini_client_timeout(120_000)
+    assert art_t.connect_ms == 15_000
+    assert art_t.headers_ms == 120_000
+    assert art_t.total_ms == 120_000
+    assert art_t.idle_ms == 60_000
+
+    let search_t = gemini_client_timeout(60_000)
+    assert search_t.headers_ms == 60_000
+    assert search_t.total_ms == 60_000
+
+    let floor_t = gemini_client_timeout(5_000)
+    assert floor_t.headers_ms == 30_000
+    assert floor_t.total_ms == 30_000
+
+    let hdr_to = http.ClientError.Request {
+        method: .Post
+        url: loyaltybase_core.GEMINI_INTERACTIONS_URL
+        kind: .Timeout { phase: .Header }
+    }
+    assert describe_gemini_client_error(hdr_to).contains("timed out waiting for Gemini response")
+
+    let eof_err = http.ClientError.Request {
+        method: .Post
+        url: loyaltybase_core.GEMINI_INTERACTIONS_URL
+        kind: .BodyRead { detail: "connection ended before reply completed" }
+    }
+    assert describe_gemini_client_error(eof_err).contains("connection ended")
 }

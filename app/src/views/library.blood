@@ -15,21 +15,15 @@ priv fn print_candidates_for(cards: [loyaltybase_core.StoredCard]) -> Vec<loyalt
 }
 
 pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
-    let root_st = v.style(ui.Style { bg: .Some(color_bg_canvas()) })
-    let toolbar_st = v.style(ui.Style {
-        bg: .Some(color_bg_sidebar())
-        border: .Some(color_border_subtle())
-        border_w: 1.0
-        pad: ui.Insets.xy(14.0, 10.0)
-    })
+    let theme = s.effective_theme()
+    let root_st = v.style(ui.Style { bg: .Some(color_bg_canvas(theme)) })
+    let toolbar_st = style_header_bar(mut v, theme)
     let sidebar_st = v.style(ui.Style {
-        bg: .Some(color_bg_sidebar())
-        border: .Some(color_border_subtle())
-        border_w: 1.0
+        bg: .Some(color_bg_sidebar(theme))
         pad: ui.Insets.all(10.0)
     })
     let detail_st = v.style(ui.Style {
-        bg: .Some(color_bg_canvas())
+        bg: .Some(color_bg_canvas(theme))
         pad: ui.Insets.all(20.0)
     })
 
@@ -39,9 +33,17 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
 
     v.stack("lib_stack", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.col("lib_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            // Top Toolbar
-            v.row("toolbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: toolbar_st }) { mut v =>
-                let title_st = style_heading(mut v)
+            if !s.store_failed && !s.cards.is_empty() {
+                v.key(ui.KeyIn.Up, ui.Mods {}, Msg.SelectPrevCard)
+                v.key(ui.KeyIn.Down, ui.Mods {}, Msg.SelectNextCard)
+                v.key(ui.KeyIn.Up, ui.Mods { shift: true }, Msg.ExtendSelectPrevCard)
+                v.key(ui.KeyIn.Down, ui.Mods { shift: true }, Msg.ExtendSelectNextCard)
+                v.key(ui.KeyIn.Home, ui.Mods {}, Msg.SelectFirstCard)
+                v.key(ui.KeyIn.End, ui.Mods {}, Msg.SelectLastCard)
+            }
+            // Top Unified Toolbar (leading 88pt inset clears native macOS traffic lights)
+            v.row("toolbar", ui.Box { w: .Fill, h: .Fixed { pt: MAC_TOOLBAR_HEIGHT }, gap: 8.0, align: .Center, style: toolbar_st }) { mut v =>
+                let title_st = style_heading(mut v, theme)
                 v.text("app_title", "LoyaltyBase", title_st)
                 if s.remote_access_enabled_build {
                     let (badge_lbl, tone) = match s.edge_status {
@@ -52,98 +54,190 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                         .Failed { .. } | .HelperMissing { .. } => ("Error", ui.kit.BadgeTone.Danger)
                         .Stopped => ("Local", ui.kit.BadgeTone.Neutral)
                     }
-                    ui.kit.badge(mut v, "srv_badge", badge_lbl, tone, APP_THEME)
+                    ui.kit.badge(mut v, "srv_badge", badge_lbl, tone, theme)
                 }
                 v.spacer("tb_sp", .Fill, .Fixed { pt: 1.0 })
 
-                ui.kit.button(mut v, "btn_new", "+ New Card", ui.kit.ButtonStyle { kind: .Primary, disabled: s.store_failed }, APP_THEME, Msg.OpenNewCard)
-                if selected.len() == 1 {
-                    ui.kit.button(mut v, "btn_edit", "Edit", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.OpenEditCard { id: selected[0].id.clone() })
+                if selected.len() > 1 {
+                    ui.kit.button(mut v, "btn_print_multi", "Print ${selected.len()} Cards…", ui.kit.ButtonStyle { kind: .Secondary, disabled: !can_print }, theme, Msg.PrintSelected)
                 }
-                ui.kit.button(mut v, "btn_print", "Print…", ui.kit.ButtonStyle { kind: .Secondary, disabled: !can_print }, APP_THEME, Msg.PrintSelected)
-                if !selected.is_empty() {
-                    ui.kit.button(mut v, "btn_delete", "Delete", ui.kit.ButtonStyle { kind: .Danger }, APP_THEME, Msg.RequestDeleteSelected)
-                }
-                if s.remote_access_enabled_build && s.edge_status.is_running() {
-                    ui.kit.button(mut v, "btn_pair", "Pair iOS…", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.OpenPairDevice)
-                }
-                ui.kit.button(mut v, "btn_settings", "Settings…", ui.kit.ButtonStyle { kind: .Ghost }, APP_THEME, Msg.OpenSettings)
+                ui.kit.button(mut v, "btn_new", "+ New Card", ui.kit.ButtonStyle { kind: .Primary, disabled: s.store_failed }, theme, Msg.OpenNewCard)
+                ui.kit.icon_button(mut v, "btn_settings", "Settings", "gearshape", .Md, .Secondary, theme, Msg.OpenSettings)
             }
+            draw_h_divider(mut v, "tb_div", theme)
 
             if s.error_message is .Some(err) {
                 let err_bar_st = v.style(ui.Style {
-                    bg: .Some(ui.Color.srgb(86, 28, 32, 1.0))
+                    bg: .Some(color_bg_error_banner(theme))
                     pad: ui.Insets.xy(14.0, 8.0)
                 })
                 v.row("err_bar", ui.Box { w: .Fill, h: .Hug, style: err_bar_st }) { mut v =>
-                    let ds = style_danger(mut v)
+                    let ds = style_danger(mut v, theme)
                     v.text("err_txt", err, ds)
                 }
             }
 
             if s.store_failed {
                 v.col("store_err", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
-                    let ts = style_danger(mut v)
+                    let ts = style_danger(mut v, theme)
                     v.text("store_err_msg", s.store_failure_message ?? loyaltybase_core.COPY_STORE_LOAD_FAILED, ts)
                 }
             } else if s.cards.is_empty() {
                 v.col("empty_lib", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
-                    let sec = style_secondary(mut v)
+                    let sec = style_secondary(mut v, theme)
                     v.text("empty_txt", loyaltybase_core.COPY_EMPTY_LIBRARY, sec)
-                    ui.kit.button(mut v, "empty_new", "New Card", ui.kit.ButtonStyle { kind: .Primary }, APP_THEME, Msg.OpenNewCard)
+                    ui.kit.button(mut v, "empty_new", "New Card", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.OpenNewCard)
                 }
             } else {
                 v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     // Left Sidebar
-                    v.scroll("sidebar", ui.Box { w: .Fixed { pt: 290.0 }, h: .Fill, style: sidebar_st }) { mut v =>
-                        v.col("card_list", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    v.scroll("sidebar", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, style: sidebar_st }) { mut v =>
+                        let drag_orig_idx: Option<u64> = .None
+                        if s.drag_active {
+                            if s.drag_card_id is .Some(did) {
+                                for k in 0..s.cards.len() {
+                                    if s.cards[k].id == did { drag_orig_idx = .Some(k); break }
+                                }
+                            }
+                        }
+                        v.col("card_list", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                             let n = s.cards.len()
                             for i in 0..n {
                                 let card = s.cards[i]
                                 let is_sel = s.selected_ids.contains(card.id)
-                                let row_st = v.style(ui.Style {
-                                    bg: .Some(if is_sel { color_bg_selected() } else { color_bg_surface() })
-                                    hover_bg: .Some(if is_sel { color_bg_selected() } else { color_bg_hover() })
-                                    radius: 8.0
-                                    pad: ui.Insets.xy(8.0, 7.0)
+                                let is_dragged = s.drag_active && s.drag_card_id == .Some(card.id.clone())
+                                let show_top_line = s.drag_active && (match (drag_orig_idx, s.drag_target_index) {
+                                    (.Some(orig), .Some(dst)) => (orig > dst && dst == i) || (orig < dst && dst + 1 == i)
+                                    _ => false
                                 })
-                                v.row("card_row_${card.id}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_st }) { mut v =>
-                                    v.on_click(Msg.SelectCard { id: card.id.clone() })
+                                let top_ind_st = v.style(ui.Style {
+                                    bg: .Some(if show_top_line { color_accent(theme) } else { ui.Color.clear() })
+                                    radius: 1.0
+                                })
+                                v.col("dtop_${card.id}", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: top_ind_st }) { mut v =>
+                                    v.decorative()
+                                }
+                                let row_st = v.style(ui.Style {
+                                    bg: .Some(if is_sel { color_bg_selected(theme) } else { color_bg_surface(theme) })
+                                    hover_bg: .Some(if is_sel { color_bg_selected(theme) } else { color_bg_hover(theme) })
+                                    border: if is_dragged { .Some(color_accent(theme)) } else { .None }
+                                    border_w: if is_dragged { 1.5 } else { 0.0 }
+                                    opacity: if is_dragged { 0.55 } else { 1.0 }
+                                    radius: 8.0
+                                    pad: ui.Insets.xy(10.0, 8.0)
+                                })
+                                v.row("card_row_${card.id}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
                                     if s.thumb_imgs.lookup(card.id) is .Some(img_id) {
                                         let th_st = v.style(ui.Style { radius: 4.0, clip_children: true })
                                         v.image_styled("th_${card.id}", ui.Size { w: 52.0, h: 33.0 }, img_id, th_st)
                                     } else {
-                                        let ph_st = v.style(ui.Style { bg: .Some(color_border_subtle()), radius: 4.0 })
-                                        v.spacer_styled("th_ph_${card.id}", .Fixed { pt: 52.0 }, .Fixed { pt: 33.0 }, ph_st)
+                                        let ph_st = v.style(ui.Style { bg: .Some(color_border_subtle(theme)), radius: 4.0 })
+                                        v.col("th_ph_${card.id}", ui.Box { w: .Fixed { pt: 52.0 }, h: .Fixed { pt: 33.0 }, style: ph_st }) { mut v =>
+                                            v.decorative()
+                                        }
                                     }
-                                    v.col("meta_${card.id}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                                        let bs = style_body(mut v)
-                                        let ss = style_secondary(mut v)
+                                    let meta_st = v.style(ui.Style { clip_children: true })
+                                    v.col("meta_${card.id}", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: meta_st }) { mut v =>
+                                        let bs = style_body(mut v, theme)
+                                        let ss = style_secondary(mut v, theme)
                                         v.text("pn_${card.id}", card.program_name, bs)
                                         v.text("mn_${card.id}", card.member_name, ss)
                                     }
-                                    v.col("ord_${card.id}", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
-                                        if i > 0 {
-                                            ui.kit.button(mut v, "up_${card.id}", "↑", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, APP_THEME, Msg.MoveCardUp { id: card.id.clone() })
-                                        }
-                                        if i + 1 < n {
-                                            ui.kit.button(mut v, "dn_${card.id}", "↓", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, APP_THEME, Msg.MoveCardDown { id: card.id.clone() })
+                                    if n > 1 {
+                                        v.col("drag_grip_${card.id}", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
+                                            v.decorative()
+                                            v.system_symbol("drag_icon_${card.id}", "line.3.horizontal", 15.0, 12.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: color_drag_handle(theme, is_sel) })
                                         }
                                     }
                                 }
+                                let row_id = card.id.clone()
+                                let is_dragging_this = s.drag_card_id == .Some(card.id.clone())
+                                v.on_input { move ev =>
+                                    match ev.kind {
+                                        .Down { button: .Left, .. } => {
+                                            if ev.mods.cmd {
+                                                ui.Reply.Send(Msg.ToggleSelectCard { id: row_id.clone() })
+                                            } else if ev.mods.shift {
+                                                ui.Reply.Send(Msg.SelectCardRange { id: row_id.clone() })
+                                            } else {
+                                                ui.Reply.Send(Msg.CardPointerDown { id: row_id.clone(), abs_y: ev.rect.y + ev.y, row_h: ev.rect.h })
+                                            }
+                                        }
+                                        .Move => {
+                                            if is_dragging_this {
+                                                ui.Reply.Send(Msg.CardDragMove { id: row_id.clone(), abs_y: ev.rect.y + ev.y })
+                                            } else {
+                                                ui.Reply.Pass
+                                            }
+                                        }
+                                        .Up { button: .Left } => {
+                                            if is_dragging_this {
+                                                ui.Reply.Send(Msg.CardDragEnd { id: row_id.clone() })
+                                            } else {
+                                                ui.Reply.Pass
+                                            }
+                                        }
+                                        .Cancel => {
+                                            if is_dragging_this {
+                                                ui.Reply.Send(Msg.CardDragCancel)
+                                            } else {
+                                                ui.Reply.Pass
+                                            }
+                                        }
+                                        _ => ui.Reply.Pass
+                                    }
+                                }
+                            }
+                            let show_end_line = s.drag_active && n > 0 && (match (drag_orig_idx, s.drag_target_index) {
+                                (.Some(orig), .Some(dst)) => orig < dst && dst + 1 == n
+                                _ => false
+                            })
+                            let end_ind_st = v.style(ui.Style {
+                                bg: .Some(if show_end_line { color_accent(theme) } else { ui.Color.clear() })
+                                radius: 1.0
+                            })
+                            v.col("dbot_end", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: end_ind_st }) { mut v =>
+                                v.decorative()
                             }
                         }
                     }
 
+                    draw_v_divider(mut v, "split_div", theme)
+
                     // Right Detail Pane
                     v.scroll("detail", ui.Box { w: .Fill, h: .Fill, style: detail_st }) { mut v =>
-                        if s.primary_selected_card() is .Some(card) {
+                        if selected.len() > 1 {
+                            v.col("multi_col", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center }) { mut v =>
+                                let pnl = style_panel(mut v, theme)
+                                v.col("multi_info", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 10.0, style: pnl }) { mut v =>
+                                    let ts = style_title(mut v, theme)
+                                    let bs = style_body(mut v, theme)
+                                    let ss = style_secondary(mut v, theme)
+                                    v.text("m_hdr", "${selected.len()} Cards Selected", ts)
+                                    draw_wrapped_text(mut v, "m_sub", "Use Print ${selected.len()} Cards… in the top toolbar to print all selected cards together.", ss)
+                                    for c in selected {
+                                        v.text("m_item_${c.id}", "• ${c.program_name} — ${c.member_name}", bs)
+                                    }
+
+                                    let tpl = s.selected_print_template()
+                                    let blocks = loyaltybase_core.print_blocks(candidates, tpl)
+                                    if !blocks.is_empty() {
+                                        let ws = style_warn(mut v, theme)
+                                        draw_wrapped_text(mut v, "m_warn", "Barcode density warning for ${tpl.name}: consider a larger template in Print dialog.", ws)
+                                    }
+
+                                    v.row("m_actions", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                                        ui.kit.button(mut v, "m_del", "Delete ${selected.len()} Cards", ui.kit.ButtonStyle { kind: .Danger }, theme, Msg.RequestDeleteSelected)
+                                    }
+                                }
+                            }
+                        } else if s.primary_selected_card() is .Some(card) {
                             v.col("detail_col", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Center }) { mut v =>
                                 // Rendered Card Preview (exact CoreGraphics + pure-Blood barcode/QR)
                                 if s.detail_img is .Some(img_id) {
                                     let card_frame = v.style(ui.Style {
                                         radius: 12.0
-                                        border: .Some(color_border_subtle())
+                                        border: .Some(color_border_subtle(theme))
                                         border_w: 1.0
                                         clip_children: true
                                     })
@@ -151,46 +245,46 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                                 }
 
                                 // Metadata Panel
-                                let pnl = style_panel(mut v)
+                                let pnl = style_panel(mut v, theme)
                                 v.col("detail_info", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 8.0, style: pnl }) { mut v =>
                                     v.row("hdr_row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                        let ts = style_title(mut v)
+                                        let ts = style_title(mut v, theme)
                                         v.text("d_prog", card.program_name, ts)
                                         v.spacer("d_sp", .Fill, .Fixed { pt: 1.0 })
                                         let tpl_lbl = if card.template == .QrCode { "QR Code" } else { "Barcode" }
-                                        ui.kit.badge(mut v, "d_tpl", tpl_lbl, .Accent, APP_THEME)
+                                        ui.kit.badge(mut v, "d_tpl", tpl_lbl, .Accent, theme)
                                     }
-                                    let bs = style_body(mut v)
-                                    let ms = style_mono(mut v)
-                                    let ss = style_secondary(mut v)
+                                    let bs = style_body(mut v, theme)
+                                    let ms = style_mono(mut v, theme)
+                                    let ss = style_secondary(mut v, theme)
                                     v.text("d_member", "Member: ${card.member_name}", bs)
                                     v.text("d_num", "Number: ${card.display_number()}", ms)
                                     if card.expiry_display() is .Some(exp) {
                                         v.text("d_exp", "Expires: $exp", ss)
                                     }
                                     if !card.note.trim().is_empty() {
-                                        v.text("d_note", "Note: ${card.note}", ss)
+                                        draw_wrapped_text(mut v, "d_note", "Note: ${card.note}", ss)
                                     }
 
                                     // Print eligibility warning for current template
                                     let tpl = s.selected_print_template()
                                     let blocks = loyaltybase_core.print_blocks(candidates, tpl)
                                     if !blocks.is_empty() {
-                                        let ws = style_warn(mut v)
-                                        v.text("d_warn", "Barcode density warning for ${tpl.name}: consider a larger template in Print dialog.", ws)
+                                        let ws = style_warn(mut v, theme)
+                                        draw_wrapped_text(mut v, "d_warn", "Barcode density warning for ${tpl.name}: consider a larger template in Print dialog.", ws)
                                     }
 
                                     v.row("d_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                                        ui.kit.button(mut v, "d_edit", "Edit Card", ui.kit.ButtonStyle { kind: .Primary }, APP_THEME, Msg.OpenEditCard { id: card.id.clone() })
-                                        ui.kit.button(mut v, "d_print", "Print…", ui.kit.ButtonStyle { kind: .Secondary, disabled: !can_print }, APP_THEME, Msg.PrintSelected)
+                                        ui.kit.button(mut v, "d_edit", "Edit Card", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.OpenEditCard { id: card.id.clone() })
+                                        ui.kit.button(mut v, "d_print", "Print…", ui.kit.ButtonStyle { kind: .Secondary, disabled: !can_print }, theme, Msg.PrintSelected)
                                         v.spacer("da_sp", .Fill, .Fixed { pt: 1.0 })
-                                        ui.kit.button(mut v, "d_del", "Delete", ui.kit.ButtonStyle { kind: .Danger }, APP_THEME, Msg.RequestDeleteSelected)
+                                        ui.kit.button(mut v, "d_del", "Delete", ui.kit.ButtonStyle { kind: .Danger }, theme, Msg.RequestDeleteSelected)
                                     }
                                 }
                             }
                         } else {
                             v.col("no_sel", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                                let ss = style_secondary(mut v)
+                                let ss = style_secondary(mut v, theme)
                                 v.text("no_sel_txt", "Select a card from the sidebar or click + New Card.", ss)
                             }
                         }
@@ -202,14 +296,14 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
         // Delete Confirmation Modal Overlay
         if s.confirm_delete {
             let backdrop = v.style(ui.Style {
-                bg: .Some(ui.Color.srgb(0, 0, 0, 0.65))
+                bg: .Some(color_backdrop(theme))
                 overlay: true
                 blocks_input: true
             })
             v.col("del_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
                 let modal_st = v.style(ui.Style {
-                    bg: .Some(color_bg_surface())
-                    border: .Some(color_border_subtle())
+                    bg: .Some(color_bg_surface(theme))
+                    border: .Some(color_border_subtle(theme))
                     border_w: 1.0
                     radius: 12.0
                     pad: ui.Insets.all(20.0)
@@ -218,13 +312,13 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                 for c in selected { names.push(c.program_name.clone()) }
                 let msg = loyaltybase_core.delete_confirmation(names)
                 v.col("del_modal", ui.Box { w: .Fixed { pt: 380.0 }, h: .Hug, gap: 14.0, style: modal_st }) { mut v =>
-                    let hs = style_heading(mut v)
-                    let ss = style_secondary(mut v)
-                    v.text("del_title", msg, hs)
-                    v.text("del_sub", "This action removes the selected card(s) and records a sync tombstone.", ss)
+                    let hs = style_heading(mut v, theme)
+                    let ss = style_secondary(mut v, theme)
+                    draw_wrapped_text(mut v, "del_title", msg, hs)
+                    draw_wrapped_text(mut v, "del_sub", "This action removes the selected card(s) and records a sync tombstone.", ss)
                     v.row("del_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
-                        ui.kit.button(mut v, "del_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.CancelDelete)
-                        ui.kit.button(mut v, "del_ok", "Delete", ui.kit.ButtonStyle { kind: .Danger }, APP_THEME, Msg.ConfirmDelete)
+                        ui.kit.button(mut v, "del_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.CancelDelete)
+                        ui.kit.button(mut v, "del_ok", "Delete", ui.kit.ButtonStyle { kind: .Danger }, theme, Msg.ConfirmDelete)
                     }
                 }
             }

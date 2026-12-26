@@ -1,10 +1,14 @@
 namespace loyaltybase_app;
 
 pub fn draw_editor_window(s: AppState, mut v: ui.View<Msg>) {
+    let theme = s.effective_theme()
     let ed = s.editor
-    let root_st = v.style(ui.Style {
-        bg: .Some(color_bg_canvas())
-        pad: ui.Insets.all(18.0)
+    let root_st = v.style(ui.Style { bg: .Some(color_bg_canvas(theme)) })
+    let header_st = style_header_bar(mut v, theme)
+    let body_st = v.style(ui.Style { pad: ui.Insets.all(18.0) })
+    let footer_st = v.style(ui.Style {
+        bg: .Some(color_bg_sidebar(theme))
+        pad: ui.Insets.xy(18.0, 12.0)
     })
 
     let is_prog_empty = ed.model.draft.program_name.trim().is_empty()
@@ -12,177 +16,218 @@ pub fn draw_editor_window(s: AppState, mut v: ui.View<Msg>) {
     let art_busy = ed.artwork_status is .Some(_)
     let can_save = ed.model.can_save()
 
-    v.scroll("ed_scroll", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-        v.col("ed_col", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
-            // Header & Scan/Import Bar
-            v.row("ed_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                let title = if ed.replacing_id is .Some(_) { "Edit Loyalty Card" } else { "New Loyalty Card" }
-                let ts = style_title(mut v)
-                v.text("ed_title", title, ts)
-                v.spacer("ed_sp", .Fill, .Fixed { pt: 1.0 })
-                ui.kit.button(mut v, "ed_cam", "Scan Camera…", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.EditorOpenCamera)
-                ui.kit.button(mut v, "ed_import", "Choose Image…", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.EditorPickFile)
-                ui.kit.button(mut v, "ed_paste", "Paste", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.EditorPasteImage)
-                if ed.chosen_rgba is .Some(_) {
-                    ui.kit.button(mut v, "ed_rot", "Rotate 180°", ui.kit.ButtonStyle { kind: .Ghost }, APP_THEME, Msg.EditorRotate180)
-                }
+    v.col("ed_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // Unified Top Header Bar (clears native macOS traffic lights)
+        v.row("ed_top", ui.Box { w: .Fill, h: .Fixed { pt: MAC_TOOLBAR_HEIGHT }, gap: 8.0, align: .Center, style: header_st }) { mut v =>
+            let title = if ed.replacing_id is .Some(_) { "Edit Card" } else { "New Card" }
+            let hs = style_heading(mut v, theme)
+            v.text("ed_title", title, hs)
+            v.spacer("ed_sp", .Fill, .Fixed { pt: 1.0 })
+            ui.kit.button(mut v, "ed_cam", "Scan Camera…", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.EditorOpenCamera)
+            ui.kit.button(mut v, "ed_import", "Choose Image…", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.EditorPickFile)
+            ui.kit.button(mut v, "ed_paste", "Paste", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.EditorPasteImage)
+            if ed.chosen_rgba is .Some(_) {
+                ui.kit.button(mut v, "ed_rot", "Rotate 180°", ui.kit.ButtonStyle { kind: .Ghost }, theme, Msg.EditorRotate180)
             }
+        }
+        draw_h_divider(mut v, "ed_hdr_div", theme)
 
-            // Program Name + AI Search & Artwork Studio Bar
-            let pnl = style_panel(mut v)
-            v.col("ai_box", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: pnl }) { mut v =>
-                v.row("prog_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    ui.kit.field(mut v, "f_program", "Program name (e.g. Albert Heijn, IKEA)", ed.program_field, APP_THEME) { move ch => Msg.EditorProgramChanged { change: move ch } }
-                    ui.kit.button(mut v, "btn_search", "Search Web", ui.kit.ButtonStyle { kind: .Primary, disabled: is_prog_empty || searching }, APP_THEME, Msg.EditorStartSearch)
-                    ui.kit.button(mut v, "btn_gen", "Generate Art", ui.kit.ButtonStyle { kind: .Secondary, disabled: is_prog_empty || !s.has_gemini_key || art_busy }, APP_THEME, Msg.EditorStartGenerate)
-                    if ed.chosen_rgba is .Some(_) && s.has_gemini_key {
-                        ui.kit.button(mut v, "btn_restore", "Restore Art", ui.kit.ButtonStyle { kind: .Secondary, disabled: art_busy }, APP_THEME, Msg.EditorStartRestore)
+        // Scrollable Editor Body
+        v.scroll("ed_scroll", ui.Box { w: .Fill, h: .Fill, style: body_st }) { mut v =>
+            v.col("ed_col", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                // Program Name + AI Search & Artwork Studio Bar
+                let pnl = style_panel(mut v, theme)
+                v.col("ai_box", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: pnl }) { mut v =>
+                    v.row("prog_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        ui.kit.field(mut v, "f_program", "Program name (e.g. Albert Heijn, IKEA)", ed.program_field, theme) { move ch => Msg.EditorProgramChanged { change: move ch } }
+                        draw_ai_button(mut v, "btn_search", "Search Web", .Primary, is_prog_empty || searching, theme, Msg.EditorStartSearch)
                     }
-                }
-                if s.has_gemini_key {
-                    ui.kit.field(mut v, "f_style", "Artwork style prompt (optional, e.g. minimalist matte, bold emblem)", ed.style_field, APP_THEME) { move ch => Msg.EditorStyleChanged { change: move ch } }
-                } else {
-                    let ss = style_secondary(mut v)
-                    v.text("no_key_hint", loyaltybase_core.COPY_AI_KEY_MISSING_HELP, ss)
-                }
+                    if s.has_gemini_key {
+                        v.row("art_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            ui.kit.field(mut v, "f_style", "Artwork style prompt (optional, e.g. minimalist matte)", ed.style_field, theme) { move ch => Msg.EditorStyleChanged { change: move ch } }
+                            draw_ai_button(mut v, "btn_gen", "Generate Art", .Secondary, is_prog_empty || art_busy, theme, Msg.EditorStartGenerate)
+                            if ed.chosen_rgba is .Some(_) {
+                                draw_ai_button(mut v, "btn_restore", "Restore Art", .Secondary, art_busy, theme, Msg.EditorStartRestore)
+                            }
+                        }
+                    } else {
+                        let ss = style_secondary(mut v, theme)
+                        draw_wrapped_text(mut v, "no_key_hint", loyaltybase_core.COPY_AI_KEY_MISSING_HELP, ss)
+                    }
 
-                if ed.search_status is .Some(st_msg) {
-                    v.row("search_prog", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        let ss = style_secondary(mut v)
-                        v.text("st_txt", st_msg, ss)
-                        v.spacer("st_sp", .Fill, .Fixed { pt: 1.0 })
-                        ui.kit.button(mut v, "st_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, APP_THEME, Msg.EditorCancelSearch)
+                    if ed.search_status is .Some(st_msg) {
+                        v.row("search_prog", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            ui.kit.spinner(mut v, "search_spin", 16.0, color_accent(theme))
+                            let ss = style_secondary(mut v, theme)
+                            draw_wrapped_text(mut v, "st_txt", st_msg, ss)
+                            ui.kit.button(mut v, "st_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, Msg.EditorCancelSearch)
+                        }
                     }
-                }
-                if ed.artwork_status is .Some(st_msg) {
-                    v.row("art_prog", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                        let ss = style_secondary(mut v)
-                        v.text("art_txt", st_msg, ss)
-                        v.spacer("art_sp", .Fill, .Fixed { pt: 1.0 })
-                        ui.kit.button(mut v, "art_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, APP_THEME, Msg.EditorCancelArtwork)
+                    if ed.artwork_status is .Some(st_msg) {
+                        v.row("art_prog", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            ui.kit.spinner(mut v, "art_spin", 16.0, color_accent(theme))
+                            let ss = style_secondary(mut v, theme)
+                            draw_wrapped_text(mut v, "art_txt", st_msg, ss)
+                            ui.kit.button(mut v, "art_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, Msg.EditorCancelArtwork)
+                        }
                     }
-                }
-                if ed.scan_status is .Some(st_msg) {
-                    let ss = style_ok(mut v)
-                    v.text("scan_txt", st_msg, ss)
-                }
-                if ed.ai_notice is .Some(notice) {
-                    let ws = style_warn(mut v)
-                    v.text("ai_notice", notice, ws)
-                }
+                    if ed.extract_status is .Some(st_msg) {
+                        v.row("extract_prog", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            ui.kit.spinner(mut v, "extract_spin", 16.0, color_accent(theme))
+                            let ss = style_secondary(mut v, theme)
+                            draw_wrapped_text(mut v, "extract_txt", st_msg, ss)
+                            ui.kit.button(mut v, "extract_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, Msg.EditorCancelExtract)
+                        }
+                    }
+                    if ed.scan_status is .Some(st_msg) {
+                        let ss = style_ok(mut v, theme)
+                        draw_wrapped_text(mut v, "scan_txt", st_msg, ss)
+                    }
+                    if ed.ai_notice is .Some(notice) {
+                        let ws = style_warn(mut v, theme)
+                        draw_wrapped_text(mut v, "ai_notice", notice, ws)
+                    }
 
-                // Native Clickable Google Search Grounding Chips (opening via ui.desktop.open_url)
-                if !ed.grounding_links.is_empty() {
-                    v.row("grounding_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                        let ss = style_secondary(mut v)
-                        v.text("g_lbl", "Google Search:", ss)
-                        let cap = if ed.grounding_links.len() < 4 { ed.grounding_links.len() } else { 4u64 }
-                        for i in 0..cap {
-                            let link = ed.grounding_links[i]
-                            draw_chip_button(mut v, "gchip_$i", link.0, Msg.EditorOpenUrl { url: link.1.clone() })
+                    // Native Clickable Google Search Grounding Chips (opening via ui.desktop.open_url)
+                    if !ed.grounding_links.is_empty() {
+                        v.row("grounding_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            let ss = style_secondary(mut v, theme)
+                            v.text("g_lbl", "Google Search:", ss)
+                            let cap = if ed.grounding_links.len() < 4 { ed.grounding_links.len() } else { 4u64 }
+                            for i in 0..cap {
+                                let link = ed.grounding_links[i]
+                                draw_chip_button(mut v, "gchip_$i", link.0, theme, Msg.EditorOpenUrl { url: link.1.clone() })
+                            }
                         }
                     }
                 }
-            }
 
-            // Candidate Results Strip (if web search returned images)
-            if !ed.model.slots.is_empty() {
-                let c_pnl = style_panel(mut v)
-                v.col("cand_box", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: c_pnl }) { mut v =>
-                    let hs = style_heading(mut v)
-                    v.text("cand_hdr", "Web Artwork Candidates (${ed.model.slots.len()})", hs)
-                    v.row("cand_row_1", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                        let cap = if ed.model.slots.len() < 6 { ed.model.slots.len() } else { 6u64 }
-                        for i in 0..cap {
-                            let slot = ed.model.slots[i]
-                            let slot_st = v.style(ui.Style {
-                                bg: .Some(if slot.is_ai_pick { ui.Color.srgb(34, 68, 52, 1.0) } else { color_bg_sidebar() })
-                                border: .Some(if slot.is_ai_pick { color_ok() } else { color_border_subtle() })
-                                border_w: 1.0
-                                radius: 8.0
-                                pad: ui.Insets.all(6.0)
-                            })
-                            v.col("slot_$i", ui.Box { w: .Fixed { pt: 108.0 }, h: .Hug, gap: 4.0, align: .Center, style: slot_st }) { mut v =>
-                                v.on_click(Msg.EditorSelectSlot { url: slot.result.image_url.clone() })
-                                if ed.slot_imgs.lookup(slot.result.image_url) is .Some(img_id) {
-                                    let ist = v.style(ui.Style { radius: 4.0, clip_children: true })
-                                    v.image_styled("simg_$i", ui.Size { w: 94.0, h: 60.0 }, img_id, ist)
-                                } else {
-                                    let ph = v.style(ui.Style { bg: .Some(color_border_subtle()), radius: 4.0 })
-                                    v.spacer_styled("sph_$i", .Fixed { pt: 94.0 }, .Fixed { pt: 60.0 }, ph)
-                                }
-                                if slot.is_ai_pick {
-                                    ui.kit.badge(mut v, "spick_$i", "AI Pick", .Ok, APP_THEME)
-                                } else if slot.ai_score is .Some(sc) {
-                                    let ss = style_secondary(mut v)
-                                    v.text("ssc_$i", "Score $sc", ss)
+                // Candidate Results Grid (up to 5 per row so slots never overflow min window width)
+                if !ed.model.slots.is_empty() {
+                    let c_pnl = style_panel(mut v, theme)
+                    v.col("cand_box", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: c_pnl }) { mut v =>
+                        let hs = style_heading(mut v, theme)
+                        v.text("cand_hdr", "Web Artwork Candidates (${ed.model.slots.len()})", hs)
+                        let total = if ed.model.slots.len() < 10 { ed.model.slots.len() } else { 10u64 }
+                        let row1_end = if total < 5 { total } else { 5u64 }
+                        v.row("cand_row_1", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                            for i in 0..row1_end {
+                                draw_editor_candidate_slot(ed, i, theme, mut v)
+                            }
+                        }
+                        if total > 5 {
+                            v.row("cand_row_2", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                                for i in 5..total {
+                                    draw_editor_candidate_slot(ed, i, theme, mut v)
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            // Live Rendered Card Preview + Form Fields Side-by-Side
-            v.row("ed_main_row", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start }) { mut v =>
-                // Left: Live Card Preview & Template Picker
-                v.col("ed_left", ui.Box { w: .Fixed { pt: 340.0 }, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                    if ed.chosen_preview_img is .Some(img_id) {
-                        let pst = v.style(ui.Style {
-                            radius: 10.0
-                            border: .Some(color_border_subtle())
-                            border_w: 1.0
-                            clip_children: true
-                        })
-                        v.image_styled("ed_preview", ui.Size { w: 330.0, h: 208.0 }, img_id, pst)
-                    } else {
-                        let empty_st = v.style(ui.Style {
-                            bg: .Some(color_bg_surface())
-                            border: .Some(color_border_subtle())
-                            border_w: 1.0
-                            radius: 10.0
-                        })
-                        v.col("ed_no_img", ui.Box { w: .Fixed { pt: 330.0 }, h: .Fixed { pt: 208.0 }, align: .Center, justify: .Center, style: empty_st }) { mut v =>
-                            let ss = style_secondary(mut v)
-                            v.text("ed_no_img_txt", "No card artwork yet", ss)
+                // Live Rendered Card Preview + Form Fields Side-by-Side
+                v.row("ed_main_row", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: .Start }) { mut v =>
+                    // Left: Live Card Preview & Template Picker
+                    v.col("ed_left", ui.Box { w: .Fixed { pt: 330.0 }, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                        v.stack("ed_prev_stack", ui.Box { w: .Fixed { pt: 330.0 }, h: .Fixed { pt: 208.0 } }) { mut v =>
+                            if ed.chosen_preview_img is .Some(img_id) {
+                                let pst = v.style(ui.Style {
+                                    radius: 10.0
+                                    border: .Some(color_border_subtle(theme))
+                                    border_w: 1.0
+                                    clip_children: true
+                                })
+                                v.image_styled("ed_preview", ui.Size { w: 330.0, h: 208.0 }, img_id, pst)
+                            } else {
+                                let empty_st = v.style(ui.Style {
+                                    bg: .Some(color_bg_surface(theme))
+                                    border: .Some(color_border_subtle(theme))
+                                    border_w: 1.0
+                                    radius: 10.0
+                                })
+                                v.col("ed_no_img", ui.Box { w: .Fixed { pt: 330.0 }, h: .Fixed { pt: 208.0 }, align: .Center, justify: .Center, style: empty_st }) { mut v =>
+                                    let ss = style_secondary(mut v, theme)
+                                    v.text("ed_no_img_txt", "No card artwork yet", ss)
+                                }
+                            }
+                            if art_busy {
+                                let ov_st = v.style(ui.Style {
+                                    bg: .Some(color_preview_overlay(theme))
+                                    radius: 10.0
+                                })
+                                v.col("art_prev_overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: ov_st }) { mut v =>
+                                    v.decorative()
+                                    ui.kit.spinner(mut v, "art_prev_spin", 28.0, color_accent(theme))
+                                }
+                            }
+                        }
+
+                        let tpl_choice: u64 = if ed.model.draft.template == .QrCode { 1 } else { 0 }
+                        ui.kit.segments(mut v, "tpl_seg", ["1D Barcode", "QR Code"], tpl_choice, 240.0, theme) { idx =>
+                            Msg.EditorSetTemplate { template: if idx == 1 { .QrCode } else { .Barcode } }
                         }
                     }
 
-                    let tpl_choice: u64 = if ed.model.draft.template == .QrCode { 1 } else { 0 }
-                    ui.kit.segments(mut v, "tpl_seg", ["1D Barcode", "QR Code"], tpl_choice, 240.0, APP_THEME) { idx =>
-                        Msg.EditorSetTemplate { template: if idx == 1 { .QrCode } else { .Barcode } }
+                    // Right: Card Metadata Form Fields
+                    let fpnl = style_panel(mut v, theme)
+                    v.col("ed_fields", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: fpnl }) { mut v =>
+                        ui.kit.field(mut v, "f_member", "Member name", ed.member_field, theme) { move ch => Msg.EditorMemberChanged { change: move ch } }
+                        ui.kit.field(mut v, "f_number", "Card number / QR payload", ed.number_field, theme) { move ch => Msg.EditorNumberChanged { change: move ch } }
+                        v.row("exp_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                            ui.kit.field(mut v, "f_month", "Expiry MM", ed.month_field, theme) { move ch => Msg.EditorMonthChanged { change: move ch } }
+                            ui.kit.field(mut v, "f_year", "Expiry YYYY", ed.year_field, theme) { move ch => Msg.EditorYearChanged { change: move ch } }
+                        }
+                        ui.kit.field(mut v, "f_note", "Private note (never printed on card)", ed.note_field, theme) { move ch => Msg.EditorNoteChanged { change: move ch } }
                     }
-                }
-
-                // Right: Card Metadata Form Fields
-                let fpnl = style_panel(mut v)
-                v.col("ed_fields", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: fpnl }) { mut v =>
-                    ui.kit.field(mut v, "f_member", "Member name", ed.member_field, APP_THEME) { move ch => Msg.EditorMemberChanged { change: move ch } }
-                    ui.kit.field(mut v, "f_number", "Card number / QR payload", ed.number_field, APP_THEME) { move ch => Msg.EditorNumberChanged { change: move ch } }
-                    v.row("exp_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                        ui.kit.field(mut v, "f_month", "Expiry MM (optional)", ed.month_field, APP_THEME) { move ch => Msg.EditorMonthChanged { change: move ch } }
-                        ui.kit.field(mut v, "f_year", "Expiry YYYY (optional)", ed.year_field, APP_THEME) { move ch => Msg.EditorYearChanged { change: move ch } }
-                    }
-                    ui.kit.field(mut v, "f_note", "Private note (never printed on card)", ed.note_field, APP_THEME) { move ch => Msg.EditorNoteChanged { change: move ch } }
                 }
             }
+        }
 
-            // Validation & Save Bar
-            v.row("ed_footer", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                if ed.save_message is .Some(sm) {
-                    let ds = style_danger(mut v)
-                    v.text("save_err", sm, ds)
-                } else if ed.model.validation_message() is .Some(vm) {
-                    let ws = style_warn(mut v)
-                    v.text("val_msg", vm, ws)
-                } else {
-                    let ok = style_ok(mut v)
-                    v.text("val_ok", "Ready to save", ok)
-                }
+        // Pinned Validation & Save Footer Bar
+        draw_h_divider(mut v, "ed_ft_div", theme)
+        v.row("ed_footer", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: footer_st }) { mut v =>
+            if ed.save_message is .Some(sm) {
+                let ds = style_danger(mut v, theme)
+                draw_wrapped_text(mut v, "save_err", sm, ds)
+            } else if ed.model.validation_message() is .Some(vm) {
+                let ws = style_warn(mut v, theme)
+                draw_wrapped_text(mut v, "val_msg", vm, ws)
+            } else {
+                let ok = style_ok(mut v, theme)
+                v.text("val_ok", "Ready to save", ok)
                 v.spacer("ft_sp", .Fill, .Fixed { pt: 1.0 })
-                ui.kit.button(mut v, "ed_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.CloseEditor)
-                ui.kit.button(mut v, "ed_save", "Save Card", ui.kit.ButtonStyle { kind: .Primary, disabled: !can_save }, APP_THEME, Msg.EditorSave)
             }
+            ui.kit.button(mut v, "ed_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.CloseEditor)
+            ui.kit.button(mut v, "ed_save", "Save Card", ui.kit.ButtonStyle { kind: .Primary, disabled: !can_save }, theme, Msg.EditorSave)
+        }
+    }
+}
+
+priv fn draw_editor_candidate_slot(ed: EditorWindowState, i: u64, theme: ui.tokens.Theme, mut v: ui.View<Msg>) {
+    let slot = ed.model.slots[i]
+    let slot_st = v.style(ui.Style {
+        bg: .Some(if slot.is_ai_pick { color_bg_ai_pick(theme) } else { color_bg_sidebar(theme) })
+        border: .Some(if slot.is_ai_pick { color_ok(theme) } else { color_border_subtle(theme) })
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(6.0)
+    })
+    v.col("slot_$i", ui.Box { w: .Fixed { pt: 104.0 }, h: .Hug, gap: 4.0, align: .Center, style: slot_st }) { mut v =>
+        v.on_click(Msg.EditorSelectSlot { url: slot.result.image_url.clone() })
+        if ed.slot_imgs.lookup(slot.result.image_url) is .Some(img_id) {
+            let ist = v.style(ui.Style { radius: 4.0, clip_children: true })
+            v.image_styled("simg_$i", ui.Size { w: 90.0, h: 57.0 }, img_id, ist)
+        } else {
+            let ph = v.style(ui.Style { bg: .Some(color_border_subtle(theme)), radius: 4.0 })
+            v.col("sph_$i", ui.Box { w: .Fixed { pt: 90.0 }, h: .Fixed { pt: 57.0 }, style: ph }) { mut v =>
+                v.decorative()
+            }
+        }
+        if slot.is_ai_pick {
+            ui.kit.badge(mut v, "spick_$i", "AI Pick", .Ok, theme)
+        } else if slot.ai_score is .Some(sc) {
+            let ss = style_secondary(mut v, theme)
+            v.text("ssc_$i", "Score $sc", ss)
         }
     }
 }

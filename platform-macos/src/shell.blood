@@ -99,3 +99,15 @@ pub fn pop_status_bar_action() -> StatusBarAction needs { LbPlatformFfi } {
 pub fn activate_app() needs { LbPlatformFfi } {
     LbPlatformFfi.app_activate()
 }
+
+pub fn system_is_dark_mode() -> bool needs { LbPlatformFfi } {
+    LbPlatformFfi.system_is_dark_mode() != 0
+}
+
+pub fn start_observing_appearance(wake_fd: i32) needs { LbPlatformFfi } {
+    LbPlatformFfi.appearance_start_observing(wake_fd)
+}
+
+pub fn stop_observing_appearance() needs { LbPlatformFfi } {
+    LbPlatformFfi.appearance_stop_observing()
+}

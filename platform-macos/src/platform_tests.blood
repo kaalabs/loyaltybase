@@ -102,3 +102,13 @@ test "imageio PNG encode and decode roundtrip preserves dimensions" {
         assert r == 200 && g == 100 && b == 50 && a == 255
     }
 }
+
+test "system appearance query and observer lifecycle are safe" {
+    provide { LbPlatformFfi } {
+        let first = system_is_dark_mode()
+        start_observing_appearance(-1)
+        let second = system_is_dark_mode()
+        stop_observing_appearance()
+        assert first == second
+    }
+}

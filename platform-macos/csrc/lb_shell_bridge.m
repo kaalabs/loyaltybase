@@ -224,3 +224,169 @@ void lb_app_activate(void) {
         }
     }
 }
+
+static void *kLBAppearanceKVOContext = &kLBAppearanceKVOContext;
+
+@interface LBAppearanceObserver : NSObject
+@property (nonatomic, assign) int32_t wakeFd;
+@property (nonatomic, assign) BOOL observingDistributed;
+@property (nonatomic, assign) BOOL observingAppKVO;
+@end
+
+@implementation LBAppearanceObserver
+
++ (instancetype)shared {
+    static LBAppearanceObserver *inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        inst = [[LBAppearanceObserver alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _wakeFd = -1;
+        _observingDistributed = NO;
+        _observingAppKVO = NO;
+    }
+    return self;
+}
+
+- (void)notifyWake {
+    int32_t fd = -1;
+    @synchronized(self) {
+        fd = self.wakeFd;
+    }
+    if (fd >= 0) {
+        uint8_t b = 1;
+        ssize_t _ = write(fd, &b, 1);
+        (void)_;
+    }
+}
+
+- (void)attachAppKVOIfReady {
+    if (![NSThread isMainThread]) return;
+    @synchronized(self) {
+        if (self.wakeFd < 0 || self.observingAppKVO || NSApp == nil) return;
+        self.observingAppKVO = YES;
+    }
+    [NSApp addObserver:self
+            forKeyPath:@"effectiveAppearance"
+               options:0
+               context:kLBAppearanceKVOContext];
+}
+
+- (void)handleDistributedThemeChange:(NSNotification *)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self attachAppKVOIfReady];
+        [self notifyWake];
+    });
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    if (context == kLBAppearanceKVOContext) {
+        [self notifyWake];
+        return;
+    }
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+}
+
+- (void)startWithWakeFd:(int32_t)wakeFd {
+    BOOL needDist = NO;
+    @synchronized(self) {
+        self.wakeFd = wakeFd;
+        if (!self.observingDistributed) {
+            self.observingDistributed = YES;
+            needDist = YES;
+        }
+    }
+    if (needDist) {
+        [[NSDistributedNotificationCenter defaultCenter]
+            addObserver:self
+               selector:@selector(handleDistributedThemeChange:)
+                   name:@"AppleInterfaceThemeChangedNotification"
+                 object:nil];
+    }
+    if ([NSThread isMainThread]) {
+        [self attachAppKVOIfReady];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self attachAppKVOIfReady];
+        });
+    }
+}
+
+- (void)stop {
+    BOOL removeDist = NO;
+    BOOL removeKVO = NO;
+    @synchronized(self) {
+        self.wakeFd = -1;
+        if (self.observingDistributed) {
+            self.observingDistributed = NO;
+            removeDist = YES;
+        }
+        if (self.observingAppKVO) {
+            self.observingAppKVO = NO;
+            removeKVO = YES;
+        }
+    }
+    if (removeDist) {
+        [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
+    }
+    if (removeKVO && NSApp != nil) {
+        if ([NSThread isMainThread]) {
+            [NSApp removeObserver:self forKeyPath:@"effectiveAppearance" context:kLBAppearanceKVOContext];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (NSApp != nil) {
+                    [NSApp removeObserver:self forKeyPath:@"effectiveAppearance" context:kLBAppearanceKVOContext];
+                }
+            });
+        }
+    }
+}
+
+@end
+
+int32_t lb_system_is_dark_mode(void) {
+    @autoreleasepool {
+        if (NSApp != nil && [NSThread isMainThread]) {
+            [[LBAppearanceObserver shared] attachAppKVOIfReady];
+            if (NSApp.appearance == nil) {
+                NSAppearanceName match = [NSApp.effectiveAppearance
+                    bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+                return [match isEqualToString:NSAppearanceNameDarkAqua] ? 1 : 0;
+            }
+        }
+        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+        CFPropertyListRef val = CFPreferencesCopyAppValue(CFSTR("AppleInterfaceStyle"), kCFPreferencesAnyApplication);
+        if (val != NULL) {
+            BOOL isDark = NO;
+            if (CFGetTypeID(val) == CFStringGetTypeID()) {
+                NSString *s = (__bridge NSString *)val;
+                isDark = ([s caseInsensitiveCompare:@"Dark"] == NSOrderedSame);
+            }
+            CFRelease(val);
+            return isDark ? 1 : 0;
+        }
+        return 0;
+    }
+}
+
+void lb_appearance_start_observing(int32_t wake_fd) {
+    @autoreleasepool {
+        [[LBAppearanceObserver shared] startWithWakeFd:wake_fd];
+    }
+}
+
+void lb_appearance_stop_observing(void) {
+    @autoreleasepool {
+        [[LBAppearanceObserver shared] stop];
+    }
+}

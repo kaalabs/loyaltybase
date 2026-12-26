@@ -1,43 +1,57 @@
 namespace loyaltybase_app;
 
 pub fn draw_settings_window(s: AppState, mut v: ui.View<Msg>) {
+    let theme = s.effective_theme()
     let st = s.settings
-    let root_st = v.style(ui.Style {
-        bg: .Some(color_bg_canvas())
-        pad: ui.Insets.all(18.0)
-    })
+    let root_st = v.style(ui.Style { bg: .Some(color_bg_canvas(theme)) })
+    let header_st = style_header_bar(mut v, theme)
+    let body_st = v.style(ui.Style { pad: ui.Insets.all(18.0) })
 
     v.stack("set_stack", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-        v.scroll("set_scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.col("set_col", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+        v.col("set_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // Unified Top Header Bar (clears native macOS traffic lights)
+            v.row("set_hdr", ui.Box { w: .Fill, h: .Fixed { pt: MAC_TOOLBAR_HEIGHT }, gap: 12.0, align: .Center, style: header_st }) { mut v =>
+                let hs = style_heading(mut v, theme)
+                v.text("set_title", "Settings", hs)
+                v.spacer("set_hdr_sp", .Fill, .Fixed { pt: 1.0 })
                 if s.remote_access_enabled_build {
-                    ui.kit.tabs(mut v, "set_tabs", ["Remote Access", "Google AI"], st.active_tab, .Pill, APP_THEME) { idx =>
+                    ui.kit.tabs(mut v, "set_tabs", ["General", "Remote Access", "Google AI"], st.active_tab, .Pill, theme) { idx =>
+                        Msg.SettingsSelectTab { tab: idx }
+                    }
+                } else {
+                    ui.kit.tabs(mut v, "set_tabs", ["General", "Google AI"], st.active_tab, .Pill, theme) { idx =>
                         Msg.SettingsSelectTab { tab: idx }
                     }
                 }
+            }
+            draw_h_divider(mut v, "set_hdr_div", theme)
 
-                let show_remote = s.remote_access_enabled_build && st.active_tab == 0
-                if show_remote {
-                    draw_remote_access_settings(s, mut v)
-                } else {
-                    draw_google_ai_settings(s, mut v)
+            v.scroll("set_scroll", ui.Box { w: .Fill, h: .Fill, style: body_st }) { mut v =>
+                v.col("set_col", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                    if st.active_tab == 0 {
+                        draw_general_settings(s, theme, mut v)
+                    } else if s.remote_access_enabled_build && st.active_tab == 1 {
+                        draw_remote_access_settings(s, theme, mut v)
+                    } else {
+                        draw_google_ai_settings(s, theme, mut v)
+                    }
                 }
             }
         }
 
         // Sign Out Confirmation Overlay
         if st.confirm_sign_out {
-            let bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.65)), overlay: true, blocks_input: true })
+            let bg = v.style(ui.Style { bg: .Some(color_backdrop(theme)), overlay: true, blocks_input: true })
             v.col("so_back", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: bg }) { mut v =>
-                let m = style_panel(mut v)
-                v.col("so_modal", ui.Box { w: .Fixed { pt: 360.0 }, h: .Hug, gap: 12.0, style: m }) { mut v =>
-                    let hs = style_heading(mut v)
-                    let ss = style_secondary(mut v)
-                    v.text("so_t", "Sign out LoyaltyBase from Tailscale?", hs)
-                    v.text("so_d", "This disconnects the built-in Tailscale node and clears the locked owner login.", ss)
+                let m = style_panel(mut v, theme)
+                v.col("so_modal", ui.Box { w: .Fixed { pt: 380.0 }, h: .Hug, gap: 12.0, style: m }) { mut v =>
+                    let hs = style_heading(mut v, theme)
+                    let ss = style_secondary(mut v, theme)
+                    draw_wrapped_text(mut v, "so_t", "Sign out LoyaltyBase from Tailscale?", hs)
+                    draw_wrapped_text(mut v, "so_d", "This disconnects the built-in Tailscale node and clears the locked owner login.", ss)
                     v.row("so_b", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
-                        ui.kit.button(mut v, "so_no", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.SettingsCancelSignOut)
-                        ui.kit.button(mut v, "so_yes", "Sign Out", ui.kit.ButtonStyle { kind: .Danger }, APP_THEME, Msg.SettingsConfirmSignOut)
+                        ui.kit.button(mut v, "so_no", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsCancelSignOut)
+                        ui.kit.button(mut v, "so_yes", "Sign Out", ui.kit.ButtonStyle { kind: .Danger }, theme, Msg.SettingsConfirmSignOut)
                     }
                 }
             }
@@ -45,17 +59,17 @@ pub fn draw_settings_window(s: AppState, mut v: ui.View<Msg>) {
 
         // Revoke Device Confirmation Overlay
         if st.pending_revoke_id is .Some(_) {
-            let bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 0.65)), overlay: true, blocks_input: true })
+            let bg = v.style(ui.Style { bg: .Some(color_backdrop(theme)), overlay: true, blocks_input: true })
             v.col("rv_back", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: bg }) { mut v =>
-                let m = style_panel(mut v)
-                v.col("rv_modal", ui.Box { w: .Fixed { pt: 360.0 }, h: .Hug, gap: 12.0, style: m }) { mut v =>
-                    let hs = style_heading(mut v)
-                    let ss = style_secondary(mut v)
-                    v.text("rv_t", "Revoke access for ${st.pending_revoke_name}?", hs)
-                    v.text("rv_d", "The device will immediately lose sync access and its SSE connection will be closed.", ss)
+                let m = style_panel(mut v, theme)
+                v.col("rv_modal", ui.Box { w: .Fixed { pt: 380.0 }, h: .Hug, gap: 12.0, style: m }) { mut v =>
+                    let hs = style_heading(mut v, theme)
+                    let ss = style_secondary(mut v, theme)
+                    draw_wrapped_text(mut v, "rv_t", "Revoke access for ${st.pending_revoke_name}?", hs)
+                    draw_wrapped_text(mut v, "rv_d", "The device will immediately lose sync access and its SSE connection will be closed.", ss)
                     v.row("rv_b", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
-                        ui.kit.button(mut v, "rv_no", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.SettingsCancelRevoke)
-                        ui.kit.button(mut v, "rv_yes", "Revoke", ui.kit.ButtonStyle { kind: .Danger }, APP_THEME, Msg.SettingsConfirmRevoke)
+                        ui.kit.button(mut v, "rv_no", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsCancelRevoke)
+                        ui.kit.button(mut v, "rv_yes", "Revoke", ui.kit.ButtonStyle { kind: .Danger }, theme, Msg.SettingsConfirmRevoke)
                     }
                 }
             }
@@ -63,17 +77,40 @@ pub fn draw_settings_window(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_google_ai_settings(s: AppState, mut v: ui.View<Msg>) {
+priv fn draw_general_settings(s: AppState, theme: ui.tokens.Theme, mut v: ui.View<Msg>) {
+    let pnl = style_panel(mut v, theme)
+    v.col("app_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: pnl }) { mut v =>
+        let hs = style_heading(mut v, theme)
+        let ss = style_secondary(mut v, theme)
+        v.text("app_hdr", "Appearance", hs)
+
+        ui.kit.segments(mut v, "theme_seg", ["System", "Light", "Dark"], s.prefs.theme_mode.segment_index(), 300.0, theme) { idx =>
+            Msg.SettingsSelectTheme { mode: ThemeMode.from_segment_index(idx) }
+        }
+
+        let desc = match s.prefs.theme_mode {
+            .System => {
+                let active = if s.system_is_dark { "Dark" } else { "Light" }
+                "Automatically follows your macOS system appearance (currently $active)."
+            }
+            .Light => "Always uses Light mode across all LoyaltyBase windows."
+            .Dark => "Always uses Dark mode across all LoyaltyBase windows."
+        }
+        draw_wrapped_text(mut v, "theme_desc", desc, ss)
+    }
+}
+
+priv fn draw_google_ai_settings(s: AppState, theme: ui.tokens.Theme, mut v: ui.View<Msg>) {
     let st = s.settings
-    let pnl = style_panel(mut v)
+    let pnl = style_panel(mut v, theme)
     v.col("ai_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: pnl }) { mut v =>
-        let hs = style_heading(mut v)
-        let ss = style_secondary(mut v)
+        let hs = style_heading(mut v, theme)
+        let ss = style_secondary(mut v, theme)
         v.text("ai_hdr", "Google Gemini (Search, Scanning & Artwork Studio)", hs)
 
         v.row("key_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            ui.kit.field(mut v, "f_gem_key", "Gemini API key", st.gemini_key_field, APP_THEME) { move ch => Msg.SettingsGeminiKeyChanged { change: move ch } }
-            ui.kit.button(mut v, "b_save_key", "Save", ui.kit.ButtonStyle { kind: .Primary }, APP_THEME, Msg.SettingsSaveGeminiKey)
+            ui.kit.field(mut v, "f_gem_key", "Gemini API key", st.gemini_key_field, theme) { move ch => Msg.SettingsGeminiKeyChanged { change: move ch } }
+            ui.kit.button(mut v, "b_save_key", "Save", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.SettingsSaveGeminiKey)
         }
         if st.gemini_status is .Some(msg) {
             v.text("gem_st", msg, ss)
@@ -88,7 +125,7 @@ priv fn draw_google_ai_settings(s: AppState, mut v: ui.View<Msg>) {
             v_labels.push(v_models[i].name.clone())
             if v_models[i].id == s.prefs.gemini_vision_model_id { v_idx = i }
         }
-        ui.kit.segments(mut v, "vm_seg", v_labels, v_idx, 500.0, APP_THEME) { idx => Msg.SettingsPickVisionModel { idx } }
+        ui.kit.segments(mut v, "vm_seg", v_labels, v_idx, 460.0, theme) { idx => Msg.SettingsPickVisionModel { idx } }
 
         // Artwork Studio model picker
         v.text("im_lbl", "Artwork studio model", hs)
@@ -99,51 +136,51 @@ priv fn draw_google_ai_settings(s: AppState, mut v: ui.View<Msg>) {
             i_labels.push(i_models[i].name.clone())
             if i_models[i].id == s.prefs.gemini_image_model_id { i_idx = i }
         }
-        ui.kit.segments(mut v, "im_seg", i_labels, i_idx, 500.0, APP_THEME) { idx => Msg.SettingsPickImageModel { idx } }
+        ui.kit.segments(mut v, "im_seg", i_labels, i_idx, 460.0, theme) { idx => Msg.SettingsPickImageModel { idx } }
 
-        ui.kit.switch(mut v, "sw_dec", "Use Gemini Decision 2 for visual ranking", s.prefs.gemini_use_decision_ranking, Msg.SettingsToggleDecisionRanking, APP_THEME)
-        v.text("dec_desc", "Evaluates card search candidates in one calibrated 0-output-token pass (falls back to the vision model if unavailable).", ss)
+        ui.kit.switch(mut v, "sw_dec", "Use Gemini Decision 2 for visual ranking", s.prefs.gemini_use_decision_ranking, Msg.SettingsToggleDecisionRanking, theme)
+        draw_wrapped_text(mut v, "dec_desc", "Evaluates card search candidates in one calibrated 0-output-token pass (falls back to the vision model if unavailable).", ss)
     }
 }
 
-priv fn draw_remote_access_settings(s: AppState, mut v: ui.View<Msg>) {
+priv fn draw_remote_access_settings(s: AppState, theme: ui.tokens.Theme, mut v: ui.View<Msg>) {
     let st = s.settings
-    let pnl = style_panel(mut v)
+    let pnl = style_panel(mut v, theme)
     v.col("ts_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: pnl }) { mut v =>
-        let hs = style_heading(mut v)
-        let ss = style_secondary(mut v)
-        let ms = style_mono(mut v)
+        let hs = style_heading(mut v, theme)
+        let ss = style_secondary(mut v, theme)
+        let ms = style_mono(mut v, theme)
         v.text("ts_hdr", "Tailscale Server", hs)
-        ui.kit.switch(mut v, "sw_serve", "Serve cards over Tailscale", s.prefs.remote_access_enabled, Msg.SettingsToggleRemoteAccess, APP_THEME)
-        v.text("ts_desc", "Runs a private built-in Tailscale node inside LoyaltyBase. Keeps serving even when you close the main window.", ss)
+        ui.kit.switch(mut v, "sw_serve", "Serve cards over Tailscale", s.prefs.remote_access_enabled, Msg.SettingsToggleRemoteAccess, theme)
+        draw_wrapped_text(mut v, "ts_desc", "Runs a private built-in Tailscale node inside LoyaltyBase. Keeps serving even when you close the main window.", ss)
 
         match s.edge_status {
             .Stopped => v.text("es_stop", "Status: Stopped", ss)
             .Starting => v.text("es_start", "Status: Starting built-in Tailscale node…", ss)
             .NeedsLogin { auth_url } => {
                 v.row("es_login", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    let ws = style_warn(mut v)
+                    let ws = style_warn(mut v, theme)
                     v.text("es_ltxt", "Tailscale sign-in required", ws)
-                    ui.kit.button(mut v, "es_open_login", "Open Tailscale Sign-In…", ui.kit.ButtonStyle { kind: .Primary }, APP_THEME, Msg.SettingsOpenUrl { url: auth_url.clone() })
+                    ui.kit.button(mut v, "es_open_login", "Open Tailscale Sign-In…", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.SettingsOpenUrl { url: auth_url.clone() })
                 }
             }
             .HttpsDisabled { message, .. } => {
                 v.col("es_https", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    let ws = style_warn(mut v)
-                    v.text("es_htxt", message, ws)
+                    let ws = style_warn(mut v, theme)
+                    draw_wrapped_text(mut v, "es_htxt", message, ws)
                     v.row("es_hbtns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "es_dns", "Open Tailscale DNS Settings…", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.SettingsOpenUrl { url: "https://login.tailscale.com/admin/dns" })
-                        ui.kit.button(mut v, "es_hretry", "Retry", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.SettingsRestartServer)
+                        ui.kit.button(mut v, "es_dns", "Open Tailscale DNS Settings…", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsOpenUrl { url: "https://login.tailscale.com/admin/dns" })
+                        ui.kit.button(mut v, "es_hretry", "Retry", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsRestartServer)
                     }
                 }
             }
             .Running { info } => {
                 v.col("es_run", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
                     v.row("es_rrow", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                        let ok = style_ok(mut v)
+                        let ok = style_ok(mut v, theme)
                         v.text("es_ok", "Online", ok)
                         v.spacer("es_sp", .Fill, .Fixed { pt: 1.0 })
-                        ui.kit.button(mut v, "es_pair", "Pair iOS Device…", ui.kit.ButtonStyle { kind: .Primary }, APP_THEME, Msg.OpenPairDevice)
+                        ui.kit.button(mut v, "es_pair", "Pair iOS Device…", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.OpenPairDevice)
                     }
                     if info.base_url() is .Some(u) {
                         v.text("es_url", u, ms)
@@ -154,35 +191,35 @@ priv fn draw_remote_access_settings(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
             .HelperMissing { message } => {
-                let ds = style_danger(mut v)
-                v.text("es_miss", message, ds)
+                let ds = style_danger(mut v, theme)
+                draw_wrapped_text(mut v, "es_miss", message, ds)
             }
             .Failed { message } => {
                 v.col("es_fail", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    let ds = style_danger(mut v)
-                    v.text("es_fmsg", message, ds)
-                    ui.kit.button(mut v, "es_retry", "Retry", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.SettingsRestartServer)
+                    let ds = style_danger(mut v, theme)
+                    draw_wrapped_text(mut v, "es_fmsg", message, ds)
+                    ui.kit.button(mut v, "es_retry", "Retry", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsRestartServer)
                 }
             }
         }
 
-        ui.kit.switch(mut v, "sw_menubar", "Show server status in menu bar", s.prefs.show_menu_bar_extra, Msg.SettingsToggleMenuBar, APP_THEME)
+        ui.kit.switch(mut v, "sw_menubar", "Show server status in menu bar", s.prefs.show_menu_bar_extra, Msg.SettingsToggleMenuBar, theme)
 
         v.row("host_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            ui.kit.field(mut v, "f_host", "Tailnet hostname", st.hostname_field, APP_THEME) { move ch => Msg.SettingsHostnameChanged { change: move ch } }
-            ui.kit.button(mut v, "b_apply_host", "Apply", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.SettingsApplyRemoteConnection)
+            ui.kit.field(mut v, "f_host", "Tailnet hostname", st.hostname_field, theme) { move ch => Msg.SettingsHostnameChanged { change: move ch } }
+            ui.kit.button(mut v, "b_apply_host", "Apply", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsApplyRemoteConnection)
         }
     }
 
     // Paired iOS Devices Section
-    let dpnl = style_panel(mut v)
+    let dpnl = style_panel(mut v, theme)
     v.col("dev_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: dpnl }) { mut v =>
-        let hs = style_heading(mut v)
-        let ss = style_secondary(mut v)
-        let bs = style_body(mut v)
+        let hs = style_heading(mut v, theme)
+        let ss = style_secondary(mut v, theme)
+        let bs = style_body(mut v, theme)
         v.text("dev_hdr", "Paired iOS Devices", hs)
         if s.paired_devices.is_empty() {
-            v.text("dev_empty", "No iOS devices paired yet. Enable Tailscale serving and click Pair iOS Device.", ss)
+            draw_wrapped_text(mut v, "dev_empty", "No iOS devices paired yet. Enable Tailscale serving and click Pair iOS Device.", ss)
         } else {
             for i in 0..s.paired_devices.len() {
                 let dev = s.paired_devices[i]
@@ -192,9 +229,9 @@ priv fn draw_remote_access_settings(s: AppState, mut v: ui.View<Msg>) {
                         v.text("pd_l_$i", dev.tailscale_login, ss)
                     }
                     if dev.is_revoked() {
-                        ui.kit.badge(mut v, "pd_rev_$i", "Revoked", .Neutral, APP_THEME)
+                        ui.kit.badge(mut v, "pd_rev_$i", "Revoked", .Neutral, theme)
                     } else {
-                        ui.kit.button(mut v, "pd_btn_$i", "Revoke", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, APP_THEME, Msg.SettingsRequestRevoke { id: dev.id.clone(), name: dev.name.clone() })
+                        ui.kit.button(mut v, "pd_btn_$i", "Revoke", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, theme, Msg.SettingsRequestRevoke { id: dev.id.clone(), name: dev.name.clone() })
                     }
                 }
             }
@@ -202,23 +239,23 @@ priv fn draw_remote_access_settings(s: AppState, mut v: ui.View<Msg>) {
     }
 
     // Advanced (Headscale & Auth Key)
-    let apnl = style_panel(mut v)
+    let apnl = style_panel(mut v, theme)
     v.col("adv_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: apnl }) { mut v =>
-        ui.kit.button(mut v, "b_adv", if st.show_advanced { "▼ Advanced (Headscale & Auth Key)" } else { "▶ Advanced (Headscale & Auth Key)" }, ui.kit.ButtonStyle { kind: .Ghost }, APP_THEME, Msg.SettingsToggleAdvanced)
+        ui.kit.button(mut v, "b_adv", if st.show_advanced { "▼ Advanced (Headscale & Auth Key)" } else { "▶ Advanced (Headscale & Auth Key)" }, ui.kit.ButtonStyle { kind: .Ghost }, theme, Msg.SettingsToggleAdvanced)
         if st.show_advanced {
-            ui.kit.field(mut v, "f_ctrl", "Custom Control URL (optional, e.g. https://headscale.example.com)", st.control_url_field, APP_THEME) { move ch => Msg.SettingsControlUrlChanged { change: move ch } }
+            ui.kit.field(mut v, "f_ctrl", "Custom Control URL (optional, e.g. https://headscale.example.com)", st.control_url_field, theme) { move ch => Msg.SettingsControlUrlChanged { change: move ch } }
             v.row("ak_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.field(mut v, "f_ak", "Tailscale Auth Key (optional)", st.auth_key_field, APP_THEME) { move ch => Msg.SettingsAuthKeyChanged { change: move ch } }
-                ui.kit.button(mut v, "b_save_ak", "Save Key", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.SettingsSaveAuthKey)
+                ui.kit.field(mut v, "f_ak", "Tailscale Auth Key (optional)", st.auth_key_field, theme) { move ch => Msg.SettingsAuthKeyChanged { change: move ch } }
+                ui.kit.button(mut v, "b_save_ak", "Save Key", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsSaveAuthKey)
             }
             if st.auth_key_status is .Some(am) {
-                let ss = style_secondary(mut v)
+                let ss = style_secondary(mut v, theme)
                 v.text("ak_st", am, ss)
             }
             v.row("adv_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                ui.kit.button(mut v, "b_adv_apply", "Apply & Restart Server", ui.kit.ButtonStyle { kind: .Secondary }, APP_THEME, Msg.SettingsApplyRemoteConnection)
+                ui.kit.button(mut v, "b_adv_apply", "Apply & Restart Server", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsApplyRemoteConnection)
                 v.spacer("adv_sp", .Fill, .Fixed { pt: 1.0 })
-                ui.kit.button(mut v, "b_signout", "Sign Out of Tailscale…", ui.kit.ButtonStyle { kind: .Danger }, APP_THEME, Msg.SettingsRequestSignOut)
+                ui.kit.button(mut v, "b_signout", "Sign Out of Tailscale…", ui.kit.ButtonStyle { kind: .Danger }, theme, Msg.SettingsRequestSignOut)
             }
         }
     }
