@@ -267,7 +267,124 @@ pub fn draw_chip_button(mut v: ui.View<Msg>, key: str, label: str, theme: ui.tok
     v.button_box(key, label, .Hug, .Fixed { pt: 24.0 }, st, move msg)
 }
 
-/// Renders a themed button with a leading SF Symbol `"sparkles"` AI glyph matching `ui.kit.button` metrics.
+priv fn paint_sparkle_star(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, color: ui.Color) {
+    let center = ui.canvas.Pt.new(cx, cy)
+    // Four quadrants of the canonical concave 4-point sparkle curve:
+    // B(t) = (sx * r * t^2, sy * r * (1-t)^2) with 4 subdivisions per quadrant (16 triangles total).
+    let signs: [(f32, f32); 4] = [(1.0, -1.0), (1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0)]
+    for q in 0u64..4u64 {
+        let (sx, sy) = signs[q]
+        for s in 0u64..4u64 {
+            let t0 = s.to_f32() * 0.25
+            let t1 = (s + 1).to_f32() * 0.25
+            let u0 = 1.0 - t0
+            let u1 = 1.0 - t1
+            let p0 = ui.canvas.Pt.new(cx + sx * r * t0 * t0, cy + sy * r * u0 * u0)
+            let p1 = ui.canvas.Pt.new(cx + sx * r * t1 * t1, cy + sy * r * u1 * u1)
+            c.tri_solid(center, p0, p1, color, 0u32)
+        }
+    }
+    // Analytical SDF anti-aliased perimeter curves matching the exact star boundary
+    let edge_st = ui.canvas.StrokeStyle { width: 0.75, ink: color, caps: 1u32 }
+    let top = ui.canvas.Pt.new(cx, cy - r)
+    let right = ui.canvas.Pt.new(cx + r, cy)
+    let bot = ui.canvas.Pt.new(cx, cy + r)
+    let left = ui.canvas.Pt.new(cx - r, cy)
+    c.quad_bezier(top, center, right, edge_st)
+    c.quad_bezier(right, center, bot, edge_st)
+    c.quad_bezier(bot, center, left, edge_st)
+    c.quad_bezier(left, center, top, edge_st)
+}
+
+/// Renders the AI `"sparkles"` icon: native SF Symbol on macOS, crisp GPU vector cluster on Linux.
+pub fn draw_sparkles_icon(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    if std.os.macos() {
+        v.system_symbol(key, "sparkles", 18.0, 15.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color })
+        return
+    }
+    v.canvas_static(key, ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+        paint_sparkle_star(mut c, 7.2, 10.2, 6.2, color)
+        paint_sparkle_star(mut c, 13.8, 4.3, 3.2, color)
+        paint_sparkle_star(mut c, 14.2, 13.6, 2.0, color)
+    }
+}
+
+/// Renders the `"line.3.horizontal"` drag-handle icon: native SF Symbol on macOS, crisp GPU vector bars on Linux.
+pub fn draw_drag_handle_icon(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    if std.os.macos() {
+        v.system_symbol(key, "line.3.horizontal", 15.0, 12.0, ui.FACE_MEDIUM, ui.IconTint.Color { color })
+        return
+    }
+    v.canvas_static(key, ui.Size { w: 15.0, h: 12.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.45, ink: color, caps: 1u32 }
+        c.line(ui.canvas.Pt.new(2.0, 2.5), ui.canvas.Pt.new(13.0, 2.5), st)
+        c.line(ui.canvas.Pt.new(2.0, 6.0), ui.canvas.Pt.new(13.0, 6.0), st)
+        c.line(ui.canvas.Pt.new(2.0, 9.5), ui.canvas.Pt.new(13.0, 9.5), st)
+    }
+}
+
+/// Renders the `"gearshape"` Settings icon button: native `ui.kit.icon_button` on macOS, crisp GPU vector gear on Linux.
+pub fn draw_settings_icon_button(mut v: ui.View<Msg>, key: str, label: str, theme: ui.tokens.Theme, move msg: Msg) {
+    if std.os.macos() {
+        ui.kit.icon_button(mut v, key, label, "gearshape", .Md, .Secondary, theme, move msg)
+        return
+    }
+    let t = match theme {
+        .Dark => ui.Theme.dark()
+        .Light => ui.Theme.light()
+    }
+    let bg = t.surface
+    let fg = t.text
+    let border = t.subtle.with_alpha(0.25)
+    let pole = match theme {
+        .Dark => ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+        .Light => ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    }
+    let hover_bg = Option.Some(ui.Color.over_srgb(bg, pole, 0.07))
+    let pressed_bg = Option.Some(ui.Color.over_srgb(bg, pole, 0.14))
+
+    v.stack(key, ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 } }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(bg)
+            hover_bg
+            pressed_bg
+            border_w: 1.0
+            border: .Some(border)
+            radius: 6.0
+            pad: ui.Insets.zero()
+            focus_for: action_id
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        let overlay_st = v.style(ui.Style { pad: ui.Insets.all(7.0) })
+        v.col("overlay", ui.Box { style: overlay_st, h: .Fill }) { mut v =>
+            v.decorative()
+            v.canvas_static("icon", ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+                let center = ui.canvas.Pt.new(9.0, 9.0)
+                let tau: f32 = 6.2831853
+                let ring_st = ui.canvas.StrokeStyle { width: 1.55, ink: fg, caps: 1u32 }
+                let hub_st = ui.canvas.StrokeStyle { width: 1.45, ink: fg, caps: 1u32 }
+                let tooth_st = ui.canvas.StrokeStyle { width: 2.3, ink: fg, caps: 1u32 }
+                c.arc(center, 5.2, 0.0, tau, ring_st)
+                c.arc(center, 2.45, 0.0, tau, hub_st)
+                // 8 evenly spaced gear teeth at 0°, 45°, ..., 315°
+                let dirs: [(f32, f32); 8] = [
+                    (1.0, 0.0), (0.70710678, 0.70710678), (0.0, 1.0), (-0.70710678, 0.70710678),
+                    (-1.0, 0.0), (-0.70710678, -0.70710678), (0.0, -1.0), (0.70710678, -0.70710678),
+                ]
+                for i in 0u64..8u64 {
+                    let (dx, dy) = dirs[i]
+                    let a = ui.canvas.Pt.new(9.0 + dx * 5.3, 9.0 + dy * 5.3)
+                    let b = ui.canvas.Pt.new(9.0 + dx * 7.25, 9.0 + dy * 7.25)
+                    c.line(a, b, tooth_st)
+                }
+            }
+        }
+    }
+}
+
+/// Renders a themed button with a leading sparkles AI glyph matching `ui.kit.button` metrics.
 pub fn draw_ai_button(
     mut v: ui.View<Msg>,
     key: str,
@@ -303,7 +420,7 @@ pub fn draw_ai_button(
         })
         v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h }, gap: 6.0, align: .Center, style: st }) { mut v =>
             v.describe(ui.DISABLED, "")
-            v.system_symbol("ai_icon", "sparkles", 18.0, 15.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: fg })
+            draw_sparkles_icon(mut v, "ai_icon", fg)
             let lbl_st = v.style(ui.Style { font, color: .Some(fg) })
             v.text("label", label, lbl_st)
         }
@@ -340,7 +457,7 @@ pub fn draw_ai_button(
         let content_st = v.style(ui.Style { pad })
         v.row("content", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, style: content_st }) { mut v =>
             v.decorative()
-            v.system_symbol("ai_icon", "sparkles", 18.0, 15.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: fg })
+            draw_sparkles_icon(mut v, "ai_icon", fg)
             let lbl_st = v.style(ui.Style { font, color: .Some(fg) })
             v.text("label", label, lbl_st)
         }

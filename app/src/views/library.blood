@@ -62,7 +62,7 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                     ui.kit.button(mut v, "btn_print_multi", "Print ${selected.len()} Cards…", ui.kit.ButtonStyle { kind: .Secondary, disabled: !can_print }, theme, Msg.PrintSelected)
                 }
                 ui.kit.button(mut v, "btn_new", "+ New Card", ui.kit.ButtonStyle { kind: .Primary, disabled: s.store_failed }, theme, Msg.OpenNewCard)
-                ui.kit.icon_button(mut v, "btn_settings", "Settings", "gearshape", .Md, .Secondary, theme, Msg.OpenSettings)
+                draw_settings_icon_button(mut v, "btn_settings", "Settings", theme, Msg.OpenSettings)
             }
             draw_h_divider(mut v, "tb_div", theme)
 
@@ -146,7 +146,7 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                                     if n > 1 {
                                         v.col("drag_grip_${card.id}", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
                                             v.decorative()
-                                            v.system_symbol("drag_icon_${card.id}", "line.3.horizontal", 15.0, 12.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: color_drag_handle(theme, is_sel) })
+                                            draw_drag_handle_icon(mut v, "drag_icon_${card.id}", color_drag_handle(theme, is_sel))
                                         }
                                     }
                                 }
