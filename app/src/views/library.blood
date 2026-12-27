@@ -33,7 +33,7 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
 
     v.stack("lib_stack", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.col("lib_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            let modal_open = s.confirm_delete || s.print_dialog.open || (!std.os.macos() && s.settings.open)
+            let modal_open = s.confirm_delete || s.print_dialog.open || (!std.os.macos() && s.settings.open) || (editor_uses_in_window_modal() && s.editor.open)
             if !s.store_failed && !s.cards.is_empty() && !modal_open {
                 v.key(ui.KeyIn.Up, ui.Mods {}, Msg.SelectPrevCard)
                 v.key(ui.KeyIn.Down, ui.Mods {}, Msg.SelectNextCard)
@@ -451,6 +451,11 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
         // Linux / Omarchy In-Window Settings Modal Overlay (avoids separate tiled Hyprland window)
         if !std.os.macos() && s.settings.open {
             draw_settings_modal(s, mut v)
+        }
+
+        // Linux / Omarchy In-Window Card Editor Modal Overlay (New Card / Edit Card)
+        if editor_uses_in_window_modal() && s.editor.open {
+            draw_editor_modal(s, mut v)
         }
     }
 }

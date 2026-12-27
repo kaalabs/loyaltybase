@@ -1,5 +1,35 @@
 namespace loyaltybase_app;
 
+pub fn editor_uses_in_window_modal() -> bool {
+    !std.os.macos()
+}
+
+pub fn editor_host_window() -> WinId {
+    if editor_uses_in_window_modal() { WinId.Main } else { WinId.Editor }
+}
+
+priv fn retire_editor_slot_images(mut s: AppState) {
+    if editor_uses_in_window_modal() {
+        let keys = s.editor.slot_imgs.keys_view()
+        for k in keys {
+            if s.editor.slot_imgs.lookup(k) is .Some(id) {
+                s.retired_main_imgs.push(id)
+            }
+        }
+    }
+    s.editor.slot_imgs = Map.new()
+}
+
+priv fn retire_editor_modal_images(mut s: AppState) {
+    if editor_uses_in_window_modal() {
+        if s.editor.chosen_preview_img is .Some(id) {
+            s.retired_main_imgs.push(id)
+        }
+    }
+    s.editor.chosen_preview_img = .None
+    retire_editor_slot_images(mut s)
+}
+
 pub fn draw_window(wid: WinId, s: AppState, mut v: ui.View<Msg>) {
     match wid {
         .Main => draw_library_window(s, mut v)
@@ -25,7 +55,7 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
         sh.window_with(.Main, "LoyaltyBase", spec)
         sh.on_close(Msg.WindowClosed { id: .Main })
     }
-    if s.editor.open {
+    if s.editor.open && !editor_uses_in_window_modal() {
         let title = if s.editor.replacing_id is .Some(_) { "Edit Card" } else { "New Card" }
         let spec = ui.app.WindowSpec {
             kind: .Standard {
@@ -433,12 +463,20 @@ priv fn release_job_slot(move slot: std.sync.Shared<std.sync.Mutex<Option<JobWor
 // --- Pure State Update Helpers (Testable Headlessly!) ---
 
 pub fn open_new_editor_state(mut s: AppState) {
+    retire_editor_modal_images(mut s)
+    if editor_uses_in_window_modal() {
+        s.main_open = true
+    }
     let ed = EditorWindowState.new_empty()
     ed.open = true
     s.editor = move ed
 }
 
 pub fn open_edit_editor_state(mut s: AppState, card: loyaltybase_core.StoredCard, prep: Option<loyaltybase_core.PreparedImage>, rgba: Option<loyaltybase_core.RgbaImage>) {
+    retire_editor_modal_images(mut s)
+    if editor_uses_in_window_modal() {
+        s.main_open = true
+    }
     let ed = EditorWindowState.new_empty()
     ed.open = true
     ed.replacing_id = .Some(card.id.clone())
@@ -742,6 +780,7 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
             .None
         }
         .CloseEditor => {
+            retire_editor_modal_images(mut s)
             s.editor.open = false
             s.editor.search_gen += 1
             s.editor.artwork_gen += 1
@@ -897,8 +936,20 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
                     s.main_open = false
                     s.thumb_imgs = Map.new()
                     s.detail_img = .None
+                    s.retired_main_imgs.clear()
                     s.thumbs_dirty = true
                     s.detail_dirty = true
+                    if editor_uses_in_window_modal() {
+                        s.editor.open = false
+                        s.editor.search_gen += 1
+                        s.editor.artwork_gen += 1
+                        s.editor.scan_gen += 1
+                        s.editor.search_status = .None
+                        s.editor.artwork_status = .None
+                        s.editor.extract_status = .None
+                        s.editor.chosen_preview_img = .None
+                        s.editor.slot_imgs = Map.new()
+                    }
                 }
                 .Editor => {
                     s.editor.open = false
@@ -955,8 +1006,8 @@ priv fn sync_window_textures(
     mut s: AppState,
     store: loyaltybase_server.SharedCardStore
 ) needs { ui.WindowHost, std.sys.Fs, loyaltybase_platform.LbPlatformFfi } {
-    // 1. Main window detail preview & thumbnails
-    if s.main_open && (s.thumbs_dirty || s.detail_dirty) {
+    // 1. Main window detail preview, thumbnails & retired modal textures
+    if s.main_open && (s.thumbs_dirty || s.detail_dirty || !s.retired_main_imgs.is_empty()) {
         let cards_snap = s.cards.clone()
         let need_thumbs = s.thumbs_dirty
         let primary_opt = s.primary_selected_card()
@@ -964,6 +1015,12 @@ priv fn sync_window_textures(
         let tpl = s.selected_print_template()
         let uploaded = false
         let ran = runner.with_window(.Main) { mut w =>
+            if !s.retired_main_imgs.is_empty() {
+                for id in s.retired_main_imgs {
+                    w.release_image(id)
+                }
+                s.retired_main_imgs.clear()
+            }
             if need_detail {
                 if primary_opt is .Some(card) {
                     let path = store.with { mut st => st.image_path(card.image_filename) }
@@ -1025,11 +1082,13 @@ priv fn sync_window_textures(
         }
     }
 
-    // 2. Editor window preview & candidate slots
-    if s.editor.open && (s.editor.chosen_preview_dirty || s.editor.slots_dirty) {
+    // 2. Editor preview & candidate slots (uploaded to .Main on Linux/Omarchy modal, .Editor on macOS)
+    let ed_win = editor_host_window()
+    let ed_host_open = if ed_win == .Main { s.main_open } else { true }
+    if s.editor.open && ed_host_open && (s.editor.chosen_preview_dirty || s.editor.slots_dirty) {
         let tpl = s.selected_print_template()
         let uploaded = false
-        let ran = runner.with_window(.Editor) { mut w =>
+        let ran = runner.with_window(ed_win) { mut w =>
             if s.editor.chosen_preview_dirty {
                 if s.editor.chosen_rgba is .Some(art) {
                     let exp: Option<str> = if s.editor.model.draft.expiry_month is .Some(m) && s.editor.model.draft.expiry_year is .Some(y) {
@@ -1071,7 +1130,7 @@ priv fn sync_window_textures(
         }
         if ran {
             if uploaded {
-                runner.invalidate(.Editor)
+                runner.invalidate(ed_win)
                 runner.wake_now()
             }
         } else {
@@ -1660,6 +1719,7 @@ pub fn main() -> u8 {
                             match move save_res {
                                 .Ok((saved_id, rev)) => {
                                     broadcaster.broadcast(rev)
+                                    retire_editor_modal_images(mut s)
                                     s.editor.open = false
                                     if try_all_cards(store) is .Some(cs) {
                                         s.cards = move cs
@@ -1988,6 +2048,7 @@ pub fn main() -> u8 {
                                                     for c in candidates {
                                                         s.editor.model.note_download(c.url, .Some(c.prepared.clone()))
                                                     }
+                                                    retire_editor_slot_images(mut s)
                                                     s.editor.slot_rgbas = move rgbas
                                                     let dl_indices: Vec<u64> = []
                                                     for i in 0..s.editor.model.slots.len() { dl_indices.push(i) }

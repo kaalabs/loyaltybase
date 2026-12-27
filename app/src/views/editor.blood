@@ -1,10 +1,17 @@
 namespace loyaltybase_app;
 
-pub fn draw_editor_window(s: AppState, mut v: ui.View<Msg>) {
+priv fn draw_editor_contents(s: AppState, as_modal: bool, mut v: ui.View<Msg>) {
     let theme = s.effective_theme()
     let ed = s.editor
     let root_st = v.style(ui.Style { bg: .Some(color_bg_canvas(theme)) })
-    let header_st = style_header_bar(mut v, theme)
+    let header_st = if as_modal {
+        v.style(ui.Style {
+            bg: .Some(color_bg_sidebar(theme))
+            pad: ui.Insets.xy(18.0, 0.0)
+        })
+    } else {
+        style_header_bar(mut v, theme)
+    }
     let body_st = v.style(ui.Style { pad: ui.Insets.all(18.0) })
     let footer_st = v.style(ui.Style {
         bg: .Some(color_bg_sidebar(theme))
@@ -17,7 +24,10 @@ pub fn draw_editor_window(s: AppState, mut v: ui.View<Msg>) {
     let can_save = ed.model.can_save()
 
     v.col("ed_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
-        // Unified Top Header Bar (clears native macOS traffic lights)
+        if as_modal {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseEditor)
+        }
+        // Header bar (clears native macOS traffic lights when standalone)
         v.row("ed_top", ui.Box { w: .Fill, h: .Fixed { pt: MAC_TOOLBAR_HEIGHT }, gap: 8.0, align: .Center, style: header_st }) { mut v =>
             let title = if ed.replacing_id is .Some(_) { "Edit Card" } else { "New Card" }
             let hs = style_heading(mut v, theme)
@@ -199,6 +209,34 @@ pub fn draw_editor_window(s: AppState, mut v: ui.View<Msg>) {
             }
             ui.kit.button(mut v, "ed_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.CloseEditor)
             ui.kit.button(mut v, "ed_save", "Save Card", ui.kit.ButtonStyle { kind: .Primary, disabled: !can_save }, theme, Msg.EditorSave)
+        }
+    }
+}
+
+pub fn draw_editor_window(s: AppState, mut v: ui.View<Msg>) {
+    draw_editor_contents(s, false, mut v)
+}
+
+/// Renders the Card Editor (New Card / Edit Card) as an in-window centered modal overlay
+/// (used on Linux/Omarchy so tiling WMs like Hyprland don't spawn a separate tiled window).
+pub fn draw_editor_modal(s: AppState, mut v: ui.View<Msg>) {
+    let theme = s.effective_theme()
+    let backdrop = v.style(ui.Style {
+        bg: .Some(color_backdrop(theme))
+        pad: ui.Insets.xy(32.0, 24.0)
+        overlay: true
+        blocks_input: true
+    })
+    let frame_st = v.style(ui.Style {
+        bg: .Some(color_bg_canvas(theme))
+        border: .Some(color_border_subtle(theme))
+        border_w: 1.0
+        radius: 12.0
+        clip_children: true
+    })
+    v.col("ed_modal_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.col("ed_modal_frame", ui.Box { w: .Fill, max_w: 840.0, h: .Fill, max_h: 720.0, style: frame_st }) { mut v =>
+            draw_editor_contents(s, true, mut v)
         }
     }
 }

@@ -166,11 +166,11 @@ test "headless UI layout and render pass across all 5 macOS windows" {
             remaining_secs: 280
         }
     }
-    state.editor.open = true
     state.editor.grounding_links = [("Google Search", "https://google.com")]
 
     // 1. Main Library window (verify title clears toolbar leading inset & multi-print only shows for 2+ cards)
     state.settings.open = false
+    state.editor.open = false
     let lib_scene = ui.Scene.new<Msg>(820.0, 500.0)
     let lib_shell = ui.FakeShell {}
     let _ = lib_scene.step_outline_with(state, mut lib_shell, ui.OutlineText {}, draw_library_window)
@@ -299,6 +299,7 @@ test "headless UI layout and render pass across all 5 macOS windows" {
     assert lib_scene.rect_of(ui.key("lib_stack").child("lib_root").child("toolbar").child("btn_print_multi")) is .Some(_)
 
     // 2. Card Editor window (at minimum width 720pt)
+    state.editor.open = true
     state.editor.model.draft.program_name = "Albert Heijn"
     state.editor.chosen_rgba = .Some(loyaltybase_core.RgbaImage.solid(16, 16, 40, 120, 200, 255))
     let ed_scene = ui.Scene.new<Msg>(720.0, 580.0)
@@ -600,4 +601,162 @@ test "Linux print dialog shows barcode density warning for narrow template and c
     scene.invalidate()
     let _ = scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
     assert scene.rect_of(modal.child("prt_bc_warn")) is .None
+}
+
+priv fn draw_library_with_editor_modal(s: AppState, mut v: ui.View<Msg>) {
+    v.stack("host_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw_library_window(s, mut v)
+        if s.editor.open {
+            draw_editor_modal(s, mut v)
+        }
+    }
+}
+
+test "card editor in-window modal renders New Card and Edit Card, blocks background input, and dismisses cleanly" {
+    let card1 = loyaltybase_core.StoredCard {
+        id: "card-1"
+        program_name: "Albert Heijn"
+        member_name: "Jane Doe"
+        card_number: "2621234567893"
+        expiry_month: .Some(12)
+        expiry_year: .Some(2028)
+        note: "Family card"
+        template: .Barcode
+        image_filename: "card-1.png"
+        created_at_ns: 1_700_000_000_000_000_000
+        updated_at_ns: 1_700_000_000_000_000_000
+        sort_order: .Some(0)
+    }
+    let card2 = loyaltybase_core.StoredCard {
+        id: "card-2"
+        program_name: "Jumbo"
+        member_name: "John Doe"
+        card_number: "2629876543210"
+        expiry_month: .None
+        expiry_year: .None
+        note: ""
+        template: .Barcode
+        image_filename: "card-2.png"
+        created_at_ns: 1_700_000_000_000_000_000
+        updated_at_ns: 1_700_000_000_000_000_000
+        sort_order: .Some(1)
+    }
+    let state = AppState {
+        prefs: AppPreferences.default()
+        cards: [card1.clone(), card2]
+        selected_ids: ["card-1"]
+        detail_card_id: "card-1"
+        has_gemini_key: true
+        editor: EditorWindowState.new_empty()
+        camera: CameraWindowState {}
+        settings: SettingsWindowState {}
+        pairing: PairWindowState {}
+    }
+
+    // 1. Open New Card editor state
+    open_new_editor_state(mut state)
+    assert state.editor.open
+    assert state.editor.replacing_id is .None
+
+    // Verify declare_shell only opens a standalone Editor OS window when not using the in-window modal
+    let sh = ui.app.Shell.new<WinId, Msg>()
+    declare_shell(state, mut sh)
+    if editor_uses_in_window_modal() {
+        assert sh.len() == 1
+        assert editor_host_window() == .Main
+    } else {
+        assert sh.len() == 2
+        assert editor_host_window() == .Editor
+    }
+
+    // 2. Render modal at minimum Main window size (820x500) and verify responsive fit
+    let small_scene = ui.Scene.new<Msg>(820.0, 500.0)
+    let fake_shell = ui.FakeShell {}
+    let _ = small_scene.step_outline_with(state, mut fake_shell, ui.OutlineText {}, draw_library_with_editor_modal)
+    let modal_frame_key = ui.key("host_stack").child("ed_modal_backdrop").child("ed_modal_frame")
+    if small_scene.rect_of(modal_frame_key) is .Some(fr) {
+        assert fr.x == 32.0 && fr.y == 24.0
+        assert fr.w == 756.0 && fr.h == 452.0
+    } else {
+        assert false
+    }
+    let title_key = modal_frame_key.child("ed_root").child("ed_top").child("ed_title")
+    assert small_scene.rect_of(title_key) is .Some(_)
+
+    // Clicking on the backdrop over the underlying Settings button is blocked by the modal barrier
+    let settings_btn_key = ui.key("host_stack").child("lib_stack").child("lib_root").child("toolbar").child("btn_settings")
+    if small_scene.rect_of(settings_btn_key) is .Some(sr) {
+        let sx = sr.x + sr.w * 0.5
+        let sy = sr.y + sr.h * 0.5
+        small_scene.input_with(mut state, ui.Input.Down { x: sx, y: sy }, draw_library_with_editor_modal, { mut s, move msg, move cmds =>
+            if msg is .OpenSettings { s.settings.open = true }
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        small_scene.input_with(mut state, ui.Input.Up { x: sx, y: sy }, draw_library_with_editor_modal, { mut s, move msg, move cmds =>
+            if msg is .OpenSettings { s.settings.open = true }
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        assert !state.settings.open
+    }
+
+    // Pressing Down arrow does not leak to the Library card list behind the modal
+    small_scene.input_with(mut state, ui.Input.Key { key: .Down, mods: ui.Mods {} }, draw_library_with_editor_modal, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert state.selected_ids == ["card-1"]
+
+    // Pressing Escape dismisses the modal cleanly
+    small_scene.input_with(mut state, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw_library_with_editor_modal, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert !state.editor.open
+
+    // 3. Open Edit Card modal at large Hyprland tiled size (1280x900) and verify max_w/max_h centering
+    open_edit_editor_state(mut state, card1, .None, .None)
+    assert state.editor.open
+    assert state.editor.replacing_id == .Some("card-1")
+    let big_scene = ui.Scene.new<Msg>(1280.0, 900.0)
+    let _ = big_scene.step_outline_with(state, mut fake_shell, ui.OutlineText {}, draw_library_with_editor_modal)
+    if big_scene.rect_of(modal_frame_key) is .Some(fr) {
+        assert fr.w == 840.0 && fr.h == 720.0
+        assert fr.x == 220.0 && fr.y == 90.0
+    } else {
+        assert false
+    }
+
+    // Clicking Cancel in the modal footer closes the Edit Card modal
+    let cancel_key = modal_frame_key.child("ed_root").child("ed_footer").child("ed_cancel")
+    if big_scene.rect_of(cancel_key) is .Some(cr) {
+        let cx = cr.x + cr.w * 0.5
+        let cy = cr.y + cr.h * 0.5
+        big_scene.input_with(mut state, ui.Input.Down { x: cx, y: cy }, draw_library_with_editor_modal, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        big_scene.input_with(mut state, ui.Input.Up { x: cx, y: cy }, draw_library_with_editor_modal, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        assert !state.editor.open
+    } else {
+        assert false
+    }
+
+    // 4. Verify Linux in-window modal integration directly inside draw_library_window when running on Linux
+    if editor_uses_in_window_modal() {
+        open_new_editor_state(mut state)
+        let lin_scene = ui.Scene.new<Msg>(980.0, 640.0)
+        let _ = lin_scene.step_outline_with(state, mut fake_shell, ui.OutlineText {}, draw_library_window)
+        let lin_cancel = ui.key("lib_stack").child("ed_modal_backdrop").child("ed_modal_frame").child("ed_root").child("ed_footer").child("ed_cancel")
+        assert lin_scene.rect_of(lin_cancel) is .Some(_)
+        lin_scene.input_with(mut state, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        assert !state.editor.open
+    }
 }

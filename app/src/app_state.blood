@@ -293,6 +293,7 @@ pub struct AppState {
     pub detail_dirty: bool = true
     pub thumbs_dirty: bool = true
     pub scroll_to_selected_card: bool = false
+    pub retired_main_imgs: Vec<ui.ImageId> = []
 
     // Remote Access live status
     pub edge_status: loyaltybase_server.EdgeStatus = .Stopped
