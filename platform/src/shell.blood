@@ -19,6 +19,7 @@ pub struct StatusBarState {
     pub https_disabled: bool
     pub is_enabled: bool
     pub can_serve: bool
+    pub update_label: str = "Check for Updates…"
 }
 
 @derive(Copy, Eq)
@@ -31,6 +32,7 @@ pub enum StatusBarAction {
     OpenLoginUrl
     OpenDnsUrl
     Quit
+    UpdateAction
 }
 
 priv fn ud_opt_str(cur: std.json.Cursor, k: str) -> Option<str> {
@@ -79,6 +81,7 @@ pub fn set_status_bar(visible: bool, state: StatusBarState, wake_fd: i32) needs 
     out.push_str(",\"httpsDisabled\":"); out.push_str(if state.https_disabled { "true" } else { "false" })
     out.push_str(",\"isEnabled\":"); out.push_str(if state.is_enabled { "true" } else { "false" })
     out.push_str(",\"canServe\":"); out.push_str(if state.can_serve { "true" } else { "false" })
+    out.push_str(",\"updateLabel\":"); push_json_str(mut out, state.update_label)
     out.push_str("}")
     let _ = LbPlatformFfi.statusbar_set(if visible { 1 } else { 0 }, out.view_of(), wake_fd)
 }
@@ -92,6 +95,7 @@ pub fn pop_status_bar_action() -> StatusBarAction needs { LbPlatformFfi } {
         5 => .OpenLoginUrl
         6 => .OpenDnsUrl
         7 => .Quit
+        8 => .UpdateAction
         _ => .None
     }
 }

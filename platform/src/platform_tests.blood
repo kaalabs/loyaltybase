@@ -113,6 +113,16 @@ test "system appearance query and observer lifecycle are safe" {
     }
 }
 
+test "check_update_target reports valid target inspection without crashing" {
+    provide { LbPlatformFfi } {
+        let st = check_update_target()
+        // In test harness binary (outside .app / /usr/bin/loyaltybase), self-update is safely disabled with a reason
+        if !st.can_self_update {
+            assert !st.reason.is_empty()
+        }
+    }
+}
+
 test "build_print_job_payload emits per-template placements, barcode warnings, and exact core layout" {
     let art = solid_rgba(16, 10, 40, 80, 120)
     let ean_face = CardFace {

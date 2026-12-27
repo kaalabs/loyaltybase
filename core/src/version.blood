@@ -1,0 +1,8 @@
+namespace loyaltybase_core;
+
+pub const APP_VERSION: str = "2.4.0"
+pub const APP_BUILD: u64 = 4
+
+pub fn app_version_display() -> str {
+    "${APP_VERSION} (Build ${APP_BUILD})"
+}

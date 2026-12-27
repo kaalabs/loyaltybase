@@ -34,7 +34,15 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
     v.stack("lib_stack", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.col("lib_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             let modal_open = s.confirm_delete || s.print_dialog.open || (!std.os.macos() && s.settings.open) || (editor_uses_in_window_modal() && s.editor.open)
-            if !s.store_failed && !s.cards.is_empty() && !modal_open {
+            if !modal_open && s.updater.ui_state.can_trigger_install() {
+                let upd_mods = if std.os.macos() {
+                    ui.Mods { shift: true, cmd: true }
+                } else {
+                    ui.Mods { shift: true, ctrl: true }
+                }
+                v.key(ui.KeyIn.Char { ch: 'u' }, upd_mods, Msg.UpdateStartInstall)
+            }
+            if !s.store_failed && !s.cards.is_empty() && !modal_open && !s.updater.popover_open {
                 v.key(ui.KeyIn.Up, ui.Mods {}, Msg.SelectPrevCard)
                 v.key(ui.KeyIn.Down, ui.Mods {}, Msg.SelectNextCard)
                 v.key(ui.KeyIn.Up, ui.Mods { shift: true }, Msg.ExtendSelectPrevCard)
@@ -58,6 +66,8 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                     ui.kit.badge(mut v, "srv_badge", badge_lbl, tone, theme)
                 }
                 v.spacer("tb_sp", .Fill, .Fixed { pt: 1.0 })
+
+                draw_toolbar_update_pill(s, mut v)
 
                 if selected.len() > 1 {
                     ui.kit.button(mut v, "btn_print_multi", "Print ${selected.len()} Cards…", ui.kit.ButtonStyle { kind: .Secondary, disabled: !can_print }, theme, Msg.PrintSelected)
@@ -293,6 +303,9 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
         }
+
+        // Rex-style Anchored Update Popover Overlay
+        draw_update_popover_overlay(s, mut v)
 
         // Delete Confirmation Modal Overlay
         if s.confirm_delete {

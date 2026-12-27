@@ -108,6 +108,21 @@ pub enum Msg {
     PairCopyLink
     PairTick
 
+    // Self-Updater (Rex pill, popover, Settings -> General -> App Version, background timers)
+    UpdateTogglePopover
+    UpdateClosePopover
+    UpdateCheckNow
+    UpdateStartInstall
+    UpdateCancelActive
+    UpdateDismissNotice
+    UpdateSkipVersion
+    UpdateRetry
+    UpdateOpenReleaseNotes
+    UpdateSelectAutomation { mode: UpdateAutomation }
+    UpdateSelectChannel { channel: loyaltybase_core.UpdateChannel }
+    UpdateBackgroundTick
+    UpdateNotFoundTimeoutTick
+
     // System / Inbox
     SystemAppearanceChanged { is_dark: bool }
     WakeInbox
@@ -171,6 +186,131 @@ pub enum AppEvent {
         prepared: Option<loyaltybase_core.PreparedImage>
         caption: Option<str>
         error: Option<str>
+    }
+    UpdateCheckFinished {
+        generation: u64
+        manual: bool
+        checked_at_secs: i64
+        update: Option<loyaltybase_core.AvailableUpdate>
+        error: Option<str>
+    }
+    UpdateDownloadProgress {
+        generation: u64
+        downloaded_bytes: u64
+        total_bytes: u64
+    }
+    UpdateDownloadFinished {
+        generation: u64
+        update: loyaltybase_core.AvailableUpdate
+        auto_install: bool
+        cached_path: Option<str>
+        cancelled: bool
+        error: Option<str>
+    }
+    UpdateStageStatus {
+        generation: u64
+        installing: bool
+        detail: str
+    }
+    UpdateInstallFinished {
+        generation: u64
+        update: loyaltybase_core.AvailableUpdate
+        cached_path: str
+        relaunch_scheduled: bool
+        cancelled: bool
+        error: Option<str>
+    }
+}
+
+pub enum UpdateJobRequest {
+    Check {
+        generation: u64
+        channel: loyaltybase_core.UpdateChannel
+        manual: bool
+        current_version: str
+    }
+    Download {
+        generation: u64
+        update: loyaltybase_core.AvailableUpdate
+        auto_install: bool
+    }
+    PrepareAndInstall {
+        generation: u64
+        update: loyaltybase_core.AvailableUpdate
+        cached_path: str
+        target_path: str
+    }
+    Shutdown
+}
+
+@derive(Eq)
+pub enum UpdateUiState {
+    Idle
+    Checking { manual: bool }
+    UpdateAvailable { update: loyaltybase_core.AvailableUpdate }
+    Downloading {
+        update: loyaltybase_core.AvailableUpdate
+        downloaded_bytes: u64
+        total_bytes: u64
+        auto_install: bool
+    }
+    Preparing {
+        update: loyaltybase_core.AvailableUpdate
+        detail: str
+    }
+    ReadyToInstall {
+        update: loyaltybase_core.AvailableUpdate
+        cached_path: str
+    }
+    Installing {
+        update: loyaltybase_core.AvailableUpdate
+        detail: str
+    }
+    NotFound { checked_at_ns: i64 }
+    Error {
+        message: str
+        retry_update: Option<loyaltybase_core.AvailableUpdate>
+        retry_cached_path: Option<str>
+    }
+}
+
+pub fn UpdateUiState.active_update(st: UpdateUiState) -> Option<loyaltybase_core.AvailableUpdate> {
+    match st {
+        .UpdateAvailable { update } => .Some(update.clone())
+        .Downloading { update, .. } => .Some(update.clone())
+        .Preparing { update, .. } => .Some(update.clone())
+        .ReadyToInstall { update, .. } => .Some(update.clone())
+        .Installing { update, .. } => .Some(update.clone())
+        .Error { retry_update, .. } => retry_update.clone()
+        _ => .None
+    }
+}
+
+pub fn UpdateUiState.can_trigger_install(st: UpdateUiState) -> bool {
+    st is .UpdateAvailable { .. } || st is .ReadyToInstall { .. }
+}
+
+pub struct UpdaterState {
+    pub ui_state: UpdateUiState = .Idle
+    pub popover_open: bool = false
+    pub dismissed_for_session: bool = false
+    pub initial_check_done: bool = false
+    pub generation: u64 = 0
+    pub target_status: loyaltybase_platform.UpdateTargetStatus = loyaltybase_platform.UpdateTargetStatus {}
+    pub last_check_display: str = ""
+}
+
+pub fn UpdaterState.is_pill_visible(u: UpdaterState) -> bool {
+    if u.popover_open {
+        return !(u.ui_state is .Idle)
+    }
+    if u.dismissed_for_session {
+        return false
+    }
+    match u.ui_state {
+        .Idle => false
+        .Checking { manual } => manual
+        _ => true
     }
 }
 
@@ -314,6 +454,7 @@ pub struct AppState {
     pub settings: SettingsWindowState
     pub pairing: PairWindowState
     pub print_dialog: PrintDialogState = PrintDialogState {}
+    pub updater: UpdaterState = UpdaterState {}
 
     // Wake fd for Shell.fd
     pub wake_read_fd: i32 = -1

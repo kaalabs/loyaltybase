@@ -78,6 +78,27 @@ int32_t lb_desktop_open_files(
 int32_t lb_desktop_open_url(const uint8_t *url, size_t url_len);
 int32_t lb_desktop_clipboard_read_png(uint64_t *out_meta, size_t meta_len);
 
+// --- Self-Updater (macOS .dmg atomic bundle swap / Linux Arch pacman + Polkit/terminal) ---
+int32_t lb_update_check_target(uint64_t *out_meta, size_t meta_len);
+int32_t lb_update_prepare_artifact(
+    const uint8_t *artifact_path,
+    size_t artifact_len,
+    const uint8_t *expected_version,
+    size_t version_len,
+    const uint8_t *stage_dir,
+    size_t stage_len,
+    uint64_t *out_meta,
+    size_t meta_len
+);
+int32_t lb_update_install_and_schedule_relaunch(
+    const uint8_t *staged_path,
+    size_t staged_len,
+    const uint8_t *target_path,
+    size_t target_len,
+    uint64_t *out_meta,
+    size_t meta_len
+);
+
 #ifdef __cplusplus
 }
 #endif

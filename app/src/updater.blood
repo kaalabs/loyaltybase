@@ -1,0 +1,628 @@
+namespace loyaltybase_app;
+
+pub const UPDATE_CHECK_INTERVAL_SECS: i64 = 21_600 // 6 hours
+pub const UPDATE_MAX_ARTIFACT_BYTES: u64 = 268_435_456 // 256 MiB safety cap
+pub const UPDATE_CHUNK_BYTES: u64 = 65_536
+
+pub fn update_cache_directory() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LOYALTYBASE_UPDATE_CACHE_DIR") is .Some(custom) {
+        let t = custom.trim()
+        if !t.is_empty() { return t }
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    if std.os.linux() {
+        if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+            let t = xdg.trim()
+            if !t.is_empty() {
+                return std.path.join(std.path.join(t, "loyaltybase"), "updates")
+            }
+        }
+        return std.path.join(std.path.join(std.path.join(home, ".cache"), "loyaltybase"), "updates")
+    }
+    std.path.join(std.path.join(std.path.join(std.path.join(home, "Library"), "Caches"), "LoyaltyBase"), "updates")
+}
+
+pub fn resolve_update_api_url() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LOYALTYBASE_UPDATE_API_URL") is .Some(custom) {
+        let t = custom.trim()
+        if !t.is_empty() { return t }
+    }
+    loyaltybase_core.GITHUB_RELEASES_API_URL
+}
+
+pub fn is_loopback_http_url(url: str) -> bool {
+    url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:") || url.starts_with("http://[::1]:")
+}
+
+priv fn describe_update_http_error(err: http.ClientError) -> str {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => "Timed out connecting to GitHub."
+            .Dns { .. } => "Could not resolve GitHub hostname. Check your internet connection."
+            .Connect { .. } => "Could not connect to GitHub."
+            .Tls { .. } => "Secure TLS connection to GitHub failed."
+            .Transport { .. } | .BodyRead { .. } => "Download connection was interrupted."
+            .Cancelled => "Update operation cancelled."
+            _ => loyaltybase_core.COPY_UPDATE_CHECK_FAILED
+        }
+        .Response { status, .. } => {
+            if status == 403 || status == 429 {
+                loyaltybase_core.COPY_UPDATE_RATE_LIMITED
+            } else {
+                "GitHub returned HTTP $status."
+            }
+        }
+    }
+}
+
+priv fn open_following_redirects(
+    initial_url: str,
+    accept_header: str,
+    timeout: http.ClientTimeout,
+    max_bytes: u64
+) -> Result<http.OpenedResponse, str> needs { http.Client } {
+    let cur_url = initial_url.clone()
+    let allow_http = is_loopback_http_url(initial_url)
+    let ua = "LoyaltyBase/${loyaltybase_core.APP_VERSION}"
+
+    for hop in 0u64..10u64 {
+        let parsed_res: Result<http.Url, http.BadUrl> = try { Result.Ok(http.parse_url(cur_url)?) } catch { e => Result.Err(move e) }
+        let .Ok(parsed) = move parsed_res else {
+            return Result.Err("Invalid update URL.")
+        }
+        if parsed.scheme == .Http && !allow_http {
+            return Result.Err("Refused insecure HTTP redirect during update.")
+        }
+
+        let base_req = http.ClientRequest.get(cur_url.clone())
+            .with_timeout(timeout)
+            .with_max_response_bytes(max_bytes)
+
+        let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+            let r = base_req.with_header("User-Agent", ua)?
+            if hop == 0 && !accept_header.is_empty() {
+                r = r.with_header("Accept", accept_header)?
+                if accept_header.contains("github") {
+                    r = r.with_header("X-GitHub-Api-Version", "2022-11-28")?
+                }
+            }
+            Result.Ok(move r)
+        } catch {
+            e => Result.Err(move e)
+        }
+        let .Ok(req) = move req_res else {
+            return Result.Err("Failed to build update HTTP request.")
+        }
+
+        let open_res: Result<http.OpenedResponse, http.ClientError> = try {
+            Result.Ok(http.Client.open(req.clone())?)
+        } catch {
+            e => Result.Err(move e)
+        }
+        let resp = match move open_res {
+            .Ok(r) => r
+            .Err(ce) => return Result.Err(describe_update_http_error(ce))
+        }
+
+        let st = resp.status
+        if st == 301 || st == 302 || st == 303 || st == 307 || st == 308 {
+            let loc_opt = resp.header("location")
+            resp.close_quiet()
+            let .Some(loc) = move loc_opt else {
+                return Result.Err("Update server returned a redirect without a Location header.")
+            }
+            let next_res: Result<Option<http.ClientRequest>, http.ClientError> = try {
+                Result.Ok(http.redirect_next_request(st, parsed.scheme, parsed.host, parsed.port, loc, move req)?)
+            } catch {
+                e => Result.Err(move e)
+            }
+            match move next_res {
+                .Ok(.Some(next_req)) => {
+                    if parsed.scheme == .Https && next_req.url.starts_with("http://") {
+                        return Result.Err("Refused HTTPS to HTTP downgrade during update.")
+                    }
+                    cur_url = next_req.url
+                    continue
+                }
+                .Ok(.None) => return Result.Err("Could not follow update redirect.")
+                .Err(ce) => return Result.Err(describe_update_http_error(ce))
+            }
+        }
+
+        return Result.Ok(move resp)
+    }
+
+    Result.Err("Too many redirects while downloading update.")
+}
+
+priv fn read_small_text_url(url: str, accept_header: str, timeout_ms: u64) -> Result<(u16, str), str> needs { http.Client } {
+    let timeout = http.ClientTimeout {
+        connect_ms: 10_000
+        headers_ms: timeout_ms
+        total_ms: timeout_ms
+        idle_ms: timeout_ms
+    }
+    let resp = match open_following_redirects(url, accept_header, timeout, 4_194_304) {
+        .Ok(r) => r
+        .Err(e) => return Result.Err(move e)
+    }
+    let (status, _, body) = resp.into_parts()
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let read_err: Option<str> = .None
+    while true {
+        let ch_res: Result<http.ClientBodyChunk, http.ClientError> = try {
+            Result.Ok(http.Client.read_body(mut body, 32_768)?)
+        } catch {
+            e => Result.Err(move e)
+        }
+        match move ch_res {
+            .Ok(chunk) => {
+                if !chunk.data.is_empty() {
+                    buf.push_bytes(chunk.data.view_of())
+                }
+                if chunk.done { break }
+            }
+            .Err(ce) => {
+                read_err = .Some(describe_update_http_error(ce))
+                break
+            }
+        }
+    }
+    http.Client.close_body_quiet(move body)
+    if read_err is .Some(e) {
+        return Result.Err(move e)
+    }
+    let text_res: Result<str, std.Malformed> = try { Result.Ok(buf.to_str()?) } catch { e => Result.Err(e) }
+    match move text_res {
+        .Ok(s) => Result.Ok((status, move s))
+        .Err(_) => Result.Err("GitHub returned invalid UTF-8 response.")
+    }
+}
+
+pub fn fetch_github_release_update(
+    api_url: str,
+    current_version: str,
+    channel: loyaltybase_core.UpdateChannel,
+    platform: loyaltybase_core.UpdatePlatform
+) -> Result<Option<loyaltybase_core.AvailableUpdate>, str> needs { http.Client } {
+    let (status, body) = match read_small_text_url(api_url, "application/vnd.github+json", 20_000) {
+        .Ok(pair) => pair
+        .Err(e) => return Result.Err(move e)
+    }
+    if status == 403 || status == 429 {
+        return Result.Err(loyaltybase_core.COPY_UPDATE_RATE_LIMITED)
+    }
+    if status < 200 || status >= 300 {
+        return Result.Err("GitHub Releases returned HTTP $status.")
+    }
+    Result.Ok(loyaltybase_core.select_best_github_release(body, current_version, channel, platform))
+}
+
+priv fn file_sha256_hex(path: str) -> Option<str> needs { std.sys.Fs } {
+    let data_res: Result<Vec<u8>, std.sys.IoError> = try { Result.Ok(std.sys.Fs.read(path)?) } catch { e => Result.Err(move e) }
+    let .Ok(data) = move data_res else { return .None }
+    .Some(loyaltybase_core.sha256_hex_bytes(data.view_of()))
+}
+
+priv fn prune_old_cached_updates(cache_dir: str, keep_filename: str) needs { std.sys.Fs } {
+    let list_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { Result.Ok(std.sys.Fs.list(cache_dir)?) } catch { e => Result.Err(move e) }
+    let .Ok(entries) = move list_res else { return }
+    for entry in entries {
+        if entry.name == keep_filename { continue }
+        if entry.name.ends_with(".dmg") || entry.name.ends_with(".pkg.tar.zst") || entry.name.ends_with(".part") {
+            let p = std.path.join(cache_dir, entry.name)
+            let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.remove(p)?) } catch { e => Result.Err(move e) }
+        }
+    }
+}
+
+pub enum DownloadOutcome {
+    Ready { path: str }
+    Cancelled
+    Failed { error: str }
+}
+
+pub fn stream_download_verified(
+    update: loyaltybase_core.AvailableUpdate,
+    cache_dir: str,
+    generation: u64,
+    active_gen: std.sync.Shared<std.sync.Mutex<u64>>,
+    move ev_sink_opt: Option<std.sync.Sink<AppEvent>>,
+    wake_write_fd: i32
+) -> DownloadOutcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    defer {
+        match move ev_sink_opt {
+            .Some(s) => std.sync.Sink.release(move s)
+            .None => ()
+        }
+    }
+
+    let expected_sha = update.asset.sha256_hex.clone()
+    if expected_sha is .None {
+        if update.checksums_url is .Some(sums_url) {
+            if read_small_text_url(sums_url, "text/plain", 15_000) is .Ok((st, txt)) {
+                if st >= 200 && st < 300 {
+                    expected_sha = loyaltybase_core.parse_sha256sums_for_asset(txt, update.asset.name)
+                }
+            }
+        }
+    }
+    let .Some(want_sha) = move expected_sha else {
+        return .Failed { error: loyaltybase_core.COPY_UPDATE_DIGEST_MISSING }
+    }
+
+    let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.make_dir_all(cache_dir)?) } catch { e => Result.Err(move e) }
+    let final_path = std.path.join(cache_dir, update.asset.name)
+    let part_path = "${final_path}.part"
+
+    // Reuse an already-downloaded and verified cached artifact
+    let exists = try { std.sys.Fs.exists(final_path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        if file_sha256_hex(final_path) == .Some(want_sha.clone()) {
+            return .Ready { path: move final_path }
+        }
+        let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.remove(final_path)?) } catch { e => Result.Err(move e) }
+    }
+
+    let timeout = http.ClientTimeout {
+        connect_ms: 15_000
+        headers_ms: 30_000
+        total_ms: 600_000
+        idle_ms: 45_000
+    }
+    let resp = match open_following_redirects(update.asset.download_url, "application/octet-stream", timeout, UPDATE_MAX_ARTIFACT_BYTES) {
+        .Ok(r) => r
+        .Err(e) => return .Failed { error: move e }
+    }
+    let status = resp.status
+    let header_len: u64 = match resp.header("content-length") {
+        .Some(cl) => try { std.num.parse_u64(cl.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        .None => 0u64
+    }
+    let total_bytes = if header_len > 0 { header_len } else { update.asset.size_bytes }
+    let (_, _, body) = resp.into_parts()
+
+    if status < 200 || status >= 300 {
+        http.Client.close_body_quiet(move body)
+        return .Failed { error: "Download failed with HTTP $status." }
+    }
+
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.open(part_path, .Truncate)?)
+    } catch {
+        e => Result.Err(move e)
+    }
+    let .Ok(fd) = move fd_res else {
+        http.Client.close_body_quiet(move body)
+        return .Failed { error: "Could not create temporary update file in cache directory." }
+    }
+
+    let hasher = std.crypto.Sha256.new()
+    let downloaded: u64 = 0
+    let last_emit_ns: i64 = 0
+    let cancelled = false
+    let err_msg: Option<str> = .None
+
+    while true {
+        let cur_gen = std.sync.Shared.with_mutex(active_gen) { g => g }
+        if cur_gen != generation {
+            cancelled = true
+            break
+        }
+        let ch_res: Result<http.ClientBodyChunk, http.ClientError> = try {
+            Result.Ok(http.Client.read_body(mut body, UPDATE_CHUNK_BYTES)?)
+        } catch {
+            e => Result.Err(move e)
+        }
+        match move ch_res {
+            .Ok(chunk) => {
+                if !chunk.data.is_empty() {
+                    let w_res: Result<(), std.sys.IoError> = try {
+                        Result.Ok(std.sys.Fs.write_all(fd, chunk.data.view_of())?)
+                    } catch {
+                        e => Result.Err(move e)
+                    }
+                    if w_res is .Err(_) {
+                        err_msg = .Some("Could not write downloaded update data to disk.")
+                        break
+                    }
+                    hasher.update(chunk.data.view_of())
+                    downloaded += chunk.data.len()
+                    let now_ns = std.sys.Clock.wall().ns
+                    if chunk.done || (now_ns - last_emit_ns) >= 80_000_000 {
+                        last_emit_ns = now_ns
+                        if ev_sink_opt is .Some(ref_sink) {
+                            let _ = ref_sink.try_send(.UpdateDownloadProgress {
+                                generation
+                                downloaded_bytes: downloaded
+                                total_bytes
+                            })
+                            notify_pipe(wake_write_fd)
+                        }
+                    }
+                }
+                if chunk.done { break }
+            }
+            .Err(ce) => {
+                err_msg = .Some(describe_update_http_error(ce))
+                break
+            }
+        }
+    }
+
+    http.Client.close_body_quiet(move body)
+    std.sys.Fs.close_quiet(move fd)
+
+    if cancelled {
+        let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.remove(part_path)?) } catch { e => Result.Err(move e) }
+        return .Cancelled
+    }
+    if err_msg is .Some(em) {
+        let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.remove(part_path)?) } catch { e => Result.Err(move e) }
+        return .Failed { error: move em }
+    }
+
+    let actual_sha = std.enc.hex_32(hasher.finish())
+    if actual_sha != want_sha {
+        let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.remove(part_path)?) } catch { e => Result.Err(move e) }
+        return .Failed { error: loyaltybase_core.COPY_UPDATE_DIGEST_MISMATCH }
+    }
+
+    let ren_res: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.rename(part_path, final_path)?)
+    } catch {
+        e => Result.Err(move e)
+    }
+    if ren_res is .Err(_) {
+        let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.remove(part_path)?) } catch { e => Result.Err(move e) }
+        return .Failed { error: "Could not finalize cached update artifact." }
+    }
+
+    prune_old_cached_updates(cache_dir, update.asset.name)
+    .Ready { path: move final_path }
+}
+
+pub fn simulated_update_state_from_env() -> Option<UpdateUiState> needs { std.sys.Env, std.sys.Clock } {
+    let raw_opt = std.sys.Env.var("LOYALTYBASE_UPDATE_SIMULATE")
+    let .Some(raw) = move raw_opt else { return .None }
+    let mode = std.text.ascii_lower_str(raw.trim())
+    if mode.is_empty() { return .None }
+
+    let fake_asset = if std.os.linux() {
+        loyaltybase_core.ReleaseAssetInfo {
+            name: "loyaltybase-2.4.0-1-x86_64.pkg.tar.zst"
+            download_url: "https://github.com/kaalabs/loyaltybase/releases/download/v2.4.0/loyaltybase-2.4.0-1-x86_64.pkg.tar.zst"
+            size_bytes: 17_289_817
+            sha256_hex: .Some("5dfa6918ab3c2248b68d4905afc2d150c0e1cc52929adf5b20b06d3d2972f6f1")
+        }
+    } else {
+        loyaltybase_core.ReleaseAssetInfo {
+            name: "LoyaltyBase-2.4.0.dmg"
+            download_url: "https://github.com/kaalabs/loyaltybase/releases/download/v2.4.0/LoyaltyBase-2.4.0.dmg"
+            size_bytes: 14_066_177
+            sha256_hex: .Some("404671d3bb0673854104c43206c580dda4b150ffa17dcd64eec3af2f880815eb")
+        }
+    }
+    let fake_upd = loyaltybase_core.AvailableUpdate {
+        tag_name: "v2.4.0"
+        version: "2.4.0"
+        title: "LoyaltyBase v2.4.0"
+        html_url: "https://github.com/kaalabs/loyaltybase/releases/tag/v2.4.0"
+        published_date: "Dec 27, 2026"
+        is_prerelease: false
+        asset: move fake_asset
+        checksums_url: .None
+    }
+
+    if mode == "checking" {
+        return .Some(.Checking { manual: true })
+    }
+    if mode == "available" {
+        return .Some(.UpdateAvailable { update: move fake_upd })
+    }
+    if mode == "downloading" {
+        return .Some(.Downloading {
+            update: move fake_upd
+            downloaded_bytes: 6_200_000
+            total_bytes: 14_066_177
+            auto_install: false
+        })
+    }
+    if mode == "preparing" {
+        return .Some(.Preparing {
+            update: move fake_upd
+            detail: "Verifying signature and extracting LoyaltyBase.app…"
+        })
+    }
+    if mode == "ready" {
+        return .Some(.ReadyToInstall {
+            update: move fake_upd
+            cached_path: "/tmp/LoyaltyBase-2.4.0.dmg"
+        })
+    }
+    if mode == "installing" {
+        return .Some(.Installing {
+            update: move fake_upd
+            detail: if std.os.linux() { "Waiting for administrator approval…" } else { "Replacing LoyaltyBase.app and relaunching…" }
+        })
+    }
+    if mode == "not_found" {
+        return .Some(.NotFound { checked_at_ns: std.sys.Clock.wall().ns })
+    }
+    if mode == "error" {
+        return .Some(.Error {
+            message: "Could not connect to GitHub. Check your internet connection and retry."
+            retry_update: .Some(move fake_upd)
+            retry_cached_path: .None
+        })
+    }
+    .None
+}
+
+// --- Background Update Worker Task ---
+
+pub linear struct UpdateWorkerBundle {
+    pub rx: std.sync.Channel<UpdateJobRequest>
+    pub ev_sink: std.sync.Sink<AppEvent>
+    pub active_gen: std.sync.Shared<std.sync.Mutex<u64>>
+    pub api_url: str
+    pub cache_dir: str
+    pub wake_write_fd: i32
+}
+
+pub fn release_update_slot(move slot: std.sync.Shared<std.sync.Mutex<Option<UpdateWorkerBundle>>>) {
+    std.sync.Shared.release_mutex_with(move slot) { move s =>
+        match move s {
+            .Some(b) => {
+                let UpdateWorkerBundle { rx, ev_sink, active_gen, api_url: _, cache_dir: _, wake_write_fd: _ } = move b
+                std.sync.Channel.release(move rx)
+                std.sync.Sink.release(move ev_sink)
+                std.sync.Shared.release_mutex(move active_gen)
+            }
+            .None => ()
+        }
+    }
+}
+
+pub fn run_update_worker_slot(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<UpdateWorkerBundle>>>
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client, loyaltybase_platform.LbPlatformFfi } {
+    let opt = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s, .None) }
+    release_update_slot(move slot)
+    let .Some(bundle) = move opt else { return }
+    let UpdateWorkerBundle { rx, ev_sink, active_gen, api_url, cache_dir, wake_write_fd } = move bundle
+    defer {
+        std.sync.Channel.release(move rx)
+        std.sync.Sink.release(move ev_sink)
+        std.sync.Shared.release_mutex(move active_gen)
+    }
+
+    while true {
+        let req_res: Result<UpdateJobRequest, std.sync.ChannelClosed> = try { Result.Ok(rx.recv()?) } catch { e => Result.Err(e) }
+        let .Ok(job) = move req_res else { break }
+        match move job {
+            .Shutdown => break
+            .Check { generation, channel, manual, current_version } => {
+                let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+                match fetch_github_release_update(api_url, current_version, channel, loyaltybase_core.UpdatePlatform.current()) {
+                    .Ok(upd_opt) => {
+                        let _ = ev_sink.try_send(.UpdateCheckFinished {
+                            generation
+                            manual
+                            checked_at_secs: now_secs
+                            update: move upd_opt
+                            error: .None
+                        })
+                    }
+                    .Err(err) => {
+                        let _ = ev_sink.try_send(.UpdateCheckFinished {
+                            generation
+                            manual
+                            checked_at_secs: now_secs
+                            update: .None
+                            error: .Some(move err)
+                        })
+                    }
+                }
+                notify_pipe(wake_write_fd)
+            }
+            .Download { generation, update, auto_install } => {
+                let dl_sink = ev_sink.share()
+                let outcome = stream_download_verified(update, cache_dir, generation, active_gen, .Some(move dl_sink), wake_write_fd)
+                match move outcome {
+                    .Ready { path } => {
+                        let _ = ev_sink.try_send(.UpdateDownloadFinished {
+                            generation
+                            update: move update
+                            auto_install
+                            cached_path: .Some(move path)
+                            cancelled: false
+                            error: .None
+                        })
+                    }
+                    .Cancelled => {
+                        let _ = ev_sink.try_send(.UpdateDownloadFinished {
+                            generation
+                            update: move update
+                            auto_install
+                            cached_path: .None
+                            cancelled: true
+                            error: .None
+                        })
+                    }
+                    .Failed { error } => {
+                        let _ = ev_sink.try_send(.UpdateDownloadFinished {
+                            generation
+                            update: move update
+                            auto_install
+                            cached_path: .None
+                            cancelled: false
+                            error: .Some(move error)
+                        })
+                    }
+                }
+                notify_pipe(wake_write_fd)
+            }
+            .PrepareAndInstall { generation, update, cached_path, target_path } => {
+                let pid = std.sys.Process.pid()
+                let stage_dir = std.path.join(cache_dir, "stage-${pid}-${generation}")
+                let prep_detail = if std.os.linux() {
+                    "Verifying Arch package metadata…"
+                } else {
+                    "Mounting disk image and verifying signature…"
+                }
+                let _ = ev_sink.try_send(.UpdateStageStatus {
+                    generation
+                    installing: false
+                    detail: prep_detail
+                })
+                notify_pipe(wake_write_fd)
+
+                match loyaltybase_platform.prepare_update_artifact(cached_path, update.version, stage_dir) {
+                    .Err(prep_err) => {
+                        let _ = ev_sink.try_send(.UpdateInstallFinished {
+                            generation
+                            update: move update
+                            cached_path: move cached_path
+                            relaunch_scheduled: false
+                            cancelled: false
+                            error: .Some(move prep_err)
+                        })
+                        notify_pipe(wake_write_fd)
+                    }
+                    .Ok(staged_path) => {
+                        let inst_detail = if std.os.linux() {
+                            "Waiting for administrator approval to run pacman…"
+                        } else {
+                            "Installing LoyaltyBase ${update.version} and relaunching…"
+                        }
+                        let _ = ev_sink.try_send(.UpdateStageStatus {
+                            generation
+                            installing: true
+                            detail: move inst_detail
+                        })
+                        notify_pipe(wake_write_fd)
+
+                        let res = loyaltybase_platform.install_and_schedule_relaunch(staged_path, target_path)
+                        let err_opt: Option<str> = if res.ok {
+                            .None
+                        } else if !res.error.is_empty() {
+                            .Some(res.error)
+                        } else {
+                            .Some("Failed to install LoyaltyBase update.")
+                        }
+                        let _ = ev_sink.try_send(.UpdateInstallFinished {
+                            generation
+                            update: move update
+                            cached_path: move cached_path
+                            relaunch_scheduled: res.ok
+                            cancelled: res.cancelled
+                            error: move err_opt
+                        })
+                        notify_pipe(wake_write_fd)
+                    }
+                }
+            }
+        }
+    }
+}

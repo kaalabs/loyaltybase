@@ -140,6 +140,34 @@ pub fn color_ok(theme: ui.tokens.Theme) -> ui.Color {
     }
 }
 
+pub fn color_bg_update_error_pill(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(255, 178, 64, 0.20)
+        .Light => ui.Color.srgb(176, 98, 0, 0.14)
+    }
+}
+
+pub fn color_bg_update_info_pill(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(32, 62, 108, 1.0)
+        .Light => ui.Color.srgb(38, 84, 156, 1.0)
+    }
+}
+
+pub fn color_bg_popover_footer(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(34, 34, 42, 1.0)
+        .Light => ui.Color.srgb(243, 245, 249, 1.0)
+    }
+}
+
+pub fn color_bg_popover_footer_hover(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(46, 46, 56, 1.0)
+        .Light => ui.Color.srgb(232, 236, 244, 1.0)
+    }
+}
+
 pub fn style_title(mut v: ui.View<Msg>, theme: ui.tokens.Theme) -> ui.StyleId {
     v.style(ui.Style {
         font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD)

@@ -13,6 +13,7 @@ Package {
                 "csrc/macos/lb_render_print_bridge.m"
                 "csrc/macos/lb_camera_bridge.m"
                 "csrc/macos/lb_shell_bridge.m"
+                "csrc/macos/lb_updater_macos.m"
             ]
             include_dirs: ["csrc"]
             c_flags: ["-fobjc-arc"]
@@ -37,6 +38,7 @@ Package {
                 "csrc/linux/lb_render_print_bridge_linux.c"
                 "csrc/linux/lb_camera_bridge_linux.c"
                 "csrc/linux/lb_shell_bridge_linux.c"
+                "csrc/linux/lb_updater_linux.c"
             ]
             include_dirs: ["csrc", "csrc/linux"]
             c_flags: [

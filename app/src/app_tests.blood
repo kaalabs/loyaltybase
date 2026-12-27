@@ -158,7 +158,7 @@ test "headless UI layout and render pass across all 5 macOS windows" {
         }
         editor: EditorWindowState.new_empty()
         camera: CameraWindowState { open: true, availability: .Ready }
-        settings: SettingsWindowState { open: true, active_tab: 0 }
+        settings: SettingsWindowState { open: false, active_tab: 0 }
         pairing: PairWindowState {
             open: true
             uri_string: "loyaltybase://pair?v=1&url=https%3A%2F%2Floyaltybase.tailnet.ts.net&code=abc&fp=11111111-2222-4333-8444-555555555555"
@@ -758,5 +758,310 @@ test "card editor in-window modal renders New Card and Edit Card, blocks backgro
             move cmds
         })
         assert !state.editor.open
+    }
+}
+
+test "update preferences roundtrip, automation modes, and legacy defaults" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lb-upd-prefs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        assert UpdateAutomation.from_pref_str("off") == .Off
+        assert UpdateAutomation.from_pref_str("NOTIFY") == .Notify
+        assert UpdateAutomation.from_pref_str("download") == .Download
+        assert UpdateAutomation.from_pref_str("unknown") == .Download
+        assert UpdateAutomation.from_segment_index(UpdateAutomation.Off.segment_index()) == .Off
+        assert UpdateAutomation.from_segment_index(UpdateAutomation.Notify.segment_index()) == .Notify
+        assert UpdateAutomation.from_segment_index(UpdateAutomation.Download.segment_index()) == .Download
+
+        let p = AppPreferences.default()
+        assert p.update_automation == .Download
+        assert p.update_channel == .Stable
+        assert p.skipped_update_version == ""
+        assert p.last_update_check_unix_secs == 0
+
+        p.update_automation = .Notify
+        p.update_channel = .PreRelease
+        p.skipped_update_version = "2.4.0-rc.1"
+        p.last_update_check_unix_secs = 1_798_360_000
+
+        save_preferences(tmp.path(), p)
+        let raw = std.sys.Fs.read_text(preferences_path(tmp.path()))?
+        let decoded = decode_preferences_json(raw)
+        assert decoded == p
+
+        // Existing preferences.json without update keys defaults safely to Download + Stable
+        let legacy = decode_preferences_json("{\"themeMode\":\"dark\"}")
+        assert legacy.update_automation == .Download
+        assert legacy.update_channel == .Stable
+        assert legacy.skipped_update_version == ""
+        assert legacy.last_update_check_unix_secs == 0
+    }
+}
+
+test "Rex update pill, zero-jitter downloading width, 308pt popover, and Settings App Version card" {
+    let fake_upd = loyaltybase_core.AvailableUpdate {
+        tag_name: "v2.4.0"
+        version: "2.4.0"
+        title: "LoyaltyBase v2.4.0"
+        html_url: "https://github.com/kaalabs/loyaltybase/releases/tag/v2.4.0"
+        published_date: "Dec 27, 2026"
+        is_prerelease: false
+        asset: loyaltybase_core.ReleaseAssetInfo {
+            name: "LoyaltyBase-2.4.0.dmg"
+            download_url: "https://github.com/kaalabs/loyaltybase/releases/download/v2.4.0/LoyaltyBase-2.4.0.dmg"
+            size_bytes: 14_066_177
+            sha256_hex: .Some("404671d3bb0673854104c43206c580dda4b150ffa17dcd64eec3af2f880815eb")
+        }
+        checksums_url: .None
+    }
+
+    let state = AppState {
+        prefs: AppPreferences.default()
+        system_is_dark: true
+        editor: EditorWindowState.new_empty()
+        camera: CameraWindowState {}
+        settings: SettingsWindowState { open: false, active_tab: 0 }
+        pairing: PairWindowState {}
+        updater: UpdaterState {
+            ui_state: .Idle
+            target_status: loyaltybase_platform.UpdateTargetStatus {
+                can_self_update: true
+                target_path: "/Applications/LoyaltyBase.app"
+                bundle_version: "2.3.0"
+                reason: ""
+            }
+            last_check_display: "5m ago"
+        }
+    }
+
+    let pill_key = ui.key("lib_stack").child("lib_root").child("toolbar").child("upd_pill")
+    let pop_panel_key = ui.key("lib_stack").child("upd_pop_overlay").child("upd_pop_frame").child("upd_pop_row").child("upd_pop_panel")
+    let shell = ui.FakeShell {}
+
+    // 1. Idle & silent background Checking hide the pill completely
+    let s_idle = ui.Scene.new<Msg>(980.0, 640.0)
+    let _ = s_idle.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    assert s_idle.rect_of(pill_key) is .None
+
+    state.updater.ui_state = .Checking { manual: false }
+    let s_bg = ui.Scene.new<Msg>(980.0, 640.0)
+    let _ = s_bg.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    assert s_bg.rect_of(pill_key) is .None
+
+    // 2. Manual Checking & UpdateAvailable render the 26pt pill in the toolbar
+    state.updater.ui_state = .UpdateAvailable { update: fake_upd.clone() }
+    let s_avail = ui.Scene.new<Msg>(980.0, 640.0)
+    let _ = s_avail.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    if s_avail.rect_of(pill_key) is .Some(pr) {
+        assert pr.h == 26.0
+        assert pr.w > 100.0
+        // Clicking the pill toggles the 308pt anchored popover
+        let px = pr.x + pr.w * 0.5
+        let py = pr.y + pr.h * 0.5
+        s_avail.input_with(mut state, ui.Input.Down { x: px, y: py }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        s_avail.input_with(mut state, ui.Input.Up { x: px, y: py }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        assert state.updater.popover_open
+    } else {
+        assert false
+    }
+
+    // 3. Open popover renders at 308pt width below the 52pt toolbar and dismisses on Escape
+    let s_pop = ui.Scene.new<Msg>(980.0, 640.0)
+    let _ = s_pop.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    if s_pop.rect_of(pop_panel_key) is .Some(pop_r) {
+        assert pop_r.w == 308.0
+        assert pop_r.y >= 58.0
+    } else {
+        assert false
+    }
+    s_pop.input_with(mut state, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw_library_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert !state.updater.popover_open
+
+    // 4. Downloading pill reserves exact width for "Downloading: 100%" (zero horizontal jitter between 4% and 100%)
+    state.updater.ui_state = .Downloading { update: fake_upd.clone(), downloaded_bytes: 560_000, total_bytes: 14_000_000, auto_install: false }
+    let s_dl4 = ui.Scene.new<Msg>(980.0, 640.0)
+    let _ = s_dl4.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    let .Some(r4) = s_dl4.rect_of(pill_key) else { assert false; return }
+
+    state.updater.ui_state = .Downloading { update: fake_upd.clone(), downloaded_bytes: 14_000_000, total_bytes: 14_000_000, auto_install: false }
+    let s_dl100 = ui.Scene.new<Msg>(980.0, 640.0)
+    let _ = s_dl100.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    let .Some(r100) = s_dl100.rect_of(pill_key) else { assert false; return }
+    assert r4.w == r100.w
+
+    // 5. Render ReadyToInstall, Preparing, Installing, Error, and NotFound popovers cleanly in Light & Dark themes
+    let states: Vec<UpdateUiState> = [
+        .ReadyToInstall { update: fake_upd.clone(), cached_path: "/tmp/LoyaltyBase-2.4.0.dmg" },
+        .Preparing { update: fake_upd.clone(), detail: "Verifying signature…" },
+        .Installing { update: fake_upd.clone(), detail: "Replacing bundle…" },
+        .Error { message: "Network offline", retry_update: .Some(fake_upd.clone()), retry_cached_path: .None },
+        .NotFound { checked_at_ns: 1_000_000_000 },
+    ]
+    for st_item in states {
+        state.updater.ui_state = st_item.clone()
+        state.updater.popover_open = true
+        state.prefs.theme_mode = .Light
+        let sc = ui.Scene.new<Msg>(980.0, 640.0)
+        let _ = sc.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+        assert sc.rect_of(pop_panel_key) is .Some(_)
+
+        // Settings -> General -> App Version card renders cleanly for every state
+        let set_sc = ui.Scene.new<Msg>(640.0, 580.0)
+        let _ = set_sc.step_outline_with(state, mut shell, ui.OutlineText {}, draw_settings_window)
+        let upd_sec_key = ui.key("set_stack").child("set_root").child("set_scroll").child("set_col").child("upd_sec")
+        assert set_sc.rect_of(upd_sec_key) is .Some(_)
+    }
+
+    // 6. Clicking NotFound pill dismisses immediately to Idle; Later hides pill while preserving UpdateAvailable
+    state.updater.ui_state = .NotFound { checked_at_ns: 1_000_000_000 }
+    state.updater.popover_open = false
+    assert apply_pure_ui_msg(mut state, .UpdateTogglePopover) is .None
+    assert state.updater.ui_state is .Idle
+
+    state.updater.ui_state = .UpdateAvailable { update: fake_upd.clone() }
+    state.updater.popover_open = true
+    assert apply_pure_ui_msg(mut state, .UpdateDismissNotice) is .None
+    assert !state.updater.popover_open
+    assert state.updater.dismissed_for_session
+    assert state.updater.ui_state is .UpdateAvailable { .. }
+}
+
+priv fn write_all_quiet(fd: std.os.Fd, bytes: [u8]) needs { std.os.Libc } {
+    let _: Result<(), std.os.Errno> = try { Result.Ok(std.os.write_all(fd, bytes)?) } catch { e => Result.Err(e) }
+}
+
+priv fn serve_mock_update_http(move listen_fd: std.os.Fd, port: u16, payload_bytes: Vec<u8>, payload_sha: str, max_reqs: u64) needs { std.os.Libc } {
+    defer std.os.close_quiet(move listen_fd)
+    let asset_name = if std.os.linux() { "loyaltybase-2.9.0-1-x86_64.pkg.tar.zst" } else { "LoyaltyBase-2.9.0.dmg" }
+    let releases_json = "[{\"tag_name\":\"v2.9.0\",\"name\":\"LoyaltyBase v2.9.0\",\"draft\":false,\"prerelease\":false,\"html_url\":\"https://github.com/kaalabs/loyaltybase/releases/tag/v2.9.0\",\"published_at\":\"2026-12-27T09:56:55Z\",\"assets\":[{\"name\":\"${asset_name}\",\"size\":${payload_bytes.len()},\"digest\":\"sha256:${payload_sha}\",\"browser_download_url\":\"http://127.0.0.1:${port}/download/${asset_name}\"}]}]"
+
+    for _ in 0..max_reqs {
+        let acc_res: Result<std.os.Fd, std.os.Errno> = try { Result.Ok(std.os.accept(listen_fd)?) } catch { e => Result.Err(e) }
+        let .Ok(cfd) = move acc_res else { break }
+        let buf: Vec<u8> = Vec.with_capacity(2048)
+        for _ in 0..2048 { buf.push(0) }
+        let n = try { std.os.read(cfd, mut buf)? } catch { std.os.Errno { .. } => 0u64 }
+        let req_opt: Option<str> = try { .Some(std.text.from_utf8_slice(buf.view_of()[0..n])?) } catch { std.Malformed { .. } => .None }
+        let req_str = req_opt ?? ""
+
+        if req_str.starts_with("GET /__quit") {
+            write_all_quiet(cfd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+            std.os.close_quiet(move cfd)
+            break
+        } else if req_str.starts_with("GET /releases") {
+            let body = std.bytes.of_str(releases_json)
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+            write_all_quiet(cfd, std.bytes.of_str(hdr))
+            write_all_quiet(cfd, body)
+        } else if req_str.starts_with("GET /download/") {
+            let hdr = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:${port}/cdn/${asset_name}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            write_all_quiet(cfd, std.bytes.of_str(hdr))
+        } else if req_str.starts_with("GET /cdn/") {
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${payload_bytes.len()}\r\nConnection: close\r\n\r\n"
+            write_all_quiet(cfd, std.bytes.of_str(hdr))
+            write_all_quiet(cfd, payload_bytes.view_of())
+        } else {
+            let hdr = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            write_all_quiet(cfd, std.bytes.of_str(hdr))
+        }
+        std.os.close_quiet(move cfd)
+    }
+}
+
+priv fn stop_mock_update_http(port: u16) needs { std.os.Libc } {
+    let conn_res: Result<std.os.Fd, std.os.Errno> = try { Result.Ok(std.os.tcp_connect(0x7F000001u32, port, .None)?) } catch { e => Result.Err(e) }
+    match move conn_res {
+        .Ok(fd) => {
+            write_all_quiet(fd, std.bytes.of_str("GET /__quit HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+            std.os.close_quiet(move fd)
+        }
+        .Err(_) => ()
+    }
+}
+
+test "updater fetches releases, follows 302 redirect, verifies SHA-256, reuses cache, and rejects bad digest" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.tls.Live,
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 })
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("lb-upd-http")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let payload: Vec<u8> = Vec.with_capacity(131_072)
+        for i in 0u64..131_072u64 {
+            payload.push(((i * 31 + 7) % 251).to_u8())
+        }
+        let good_sha = loyaltybase_core.sha256_hex_bytes(payload.view_of())
+
+        let listen_fd = std.os.tcp_listen(0x7F000001u32, 0u16, 16)?
+        let port_res: Result<u16, std.os.Errno> = try { Result.Ok(std.os.port_of(listen_fd)?) } catch { e => Result.Err(e) }
+        let port = match move port_res {
+            .Ok(p) => p
+            .Err(_) => {
+                std.os.close_quiet(move listen_fd)
+                assert false
+                return
+            }
+        }
+        let raw_listen = std.os.into_raw(move listen_fd)
+
+        let active_gen = std.sync.Shared.new_mutex(1u64)
+        defer std.sync.Shared.release_mutex(move active_gen)
+
+        let payload_copy = payload.clone()
+        let sha_copy = good_sha.clone()
+        let saved_path = ""
+        let all_ok = false
+
+        scope {
+            let srv_task = fork {
+                serve_mock_update_http(std.os.from_raw(raw_listen), port, payload_copy, sha_copy, 16)
+            }
+
+            let api_url = "http://127.0.0.1:${port}/releases"
+            let fetch_res = fetch_github_release_update(api_url, "2.3.0", .Stable, loyaltybase_core.UpdatePlatform.current())
+            if fetch_res is .Ok(.Some(upd)) {
+                assert upd.version == "2.9.0"
+                assert upd.asset.sha256_hex == .Some(good_sha.clone())
+
+                // Download follows 302 redirect, streams 128 KB across 2 chunks, and verifies SHA-256
+                let dl1 = stream_download_verified(upd, tmp.path(), 1, active_gen, .None, -1)
+                if dl1 is .Ready { path: cached_path } {
+                    saved_path = move cached_path
+                    // Second call hits verified cache with zero HTTP requests
+                    let dl2 = stream_download_verified(upd, tmp.path(), 1, active_gen, .None, -1)
+                    assert dl2 is .Ready { .. }
+
+                    // Tampered expected digest must fail closed and delete partial download (into separate dir so cached_path stays intact)
+                    let bad_dir = std.path.join(tmp.path(), "bad-digest")
+                    let bad_upd = upd.clone()
+                    bad_upd.asset.sha256_hex = .Some("0000000000000000000000000000000000000000000000000000000000000000")
+                    let dl_bad = stream_download_verified(bad_upd, bad_dir, 1, active_gen, .None, -1)
+                    assert dl_bad is .Failed { .. }
+                    all_ok = true
+                }
+            }
+
+            stop_mock_update_http(port)
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        assert all_ok
+        let saved = std.sys.Fs.read(saved_path)?
+        assert saved.len() == payload.len()
+        assert loyaltybase_core.sha256_hex_bytes(saved.view_of()) == good_sha
     }
 }

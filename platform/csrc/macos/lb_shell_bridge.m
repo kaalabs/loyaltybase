@@ -172,6 +172,14 @@ int32_t lb_read_legacy_user_defaults(uint64_t *out_meta, size_t meta_len) {
     settings.tag = 2;
     [menu addItem:settings];
 
+    NSString *updateLabel = state[@"updateLabel"];
+    if (updateLabel.length > 0) {
+        NSMenuItem *upd = [[NSMenuItem alloc] initWithTitle:updateLabel action:@selector(onMenuAction:) keyEquivalent:@""];
+        upd.target = self;
+        upd.tag = 8;
+        [menu addItem:upd];
+    }
+
     [menu addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"Quit LoyaltyBase" action:@selector(onMenuAction:) keyEquivalent:@"q"];

@@ -1,0 +1,519 @@
+namespace loyaltybase_app;
+
+// --- Cross-Platform Update Icons (macOS SF Symbols + Linux GPU Vector Canvas) ---
+
+priv fn draw_update_box_icon(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    if std.os.macos() {
+        v.system_symbol(key, "shippingbox.fill", 14.0, 12.0, ui.FACE_SEMIBOLD, ui.IconTint.Color { color })
+        return
+    }
+    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.35, ink: color, caps: 1u32 }
+        let top = ui.canvas.Pt.new(7.0, 1.8)
+        let r_top = ui.canvas.Pt.new(12.2, 4.4)
+        let r_bot = ui.canvas.Pt.new(12.2, 9.8)
+        let bot = ui.canvas.Pt.new(7.0, 12.4)
+        let l_bot = ui.canvas.Pt.new(1.8, 9.8)
+        let l_top = ui.canvas.Pt.new(1.8, 4.4)
+        let mid = ui.canvas.Pt.new(7.0, 7.0)
+        c.line(top, r_top, st)
+        c.line(r_top, r_bot, st)
+        c.line(r_bot, bot, st)
+        c.line(bot, l_bot, st)
+        c.line(l_bot, l_top, st)
+        c.line(l_top, top, st)
+        c.line(l_top, mid, st)
+        c.line(r_top, mid, st)
+        c.line(mid, bot, st)
+    }
+}
+
+priv fn draw_update_restart_icon(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    if std.os.macos() {
+        v.system_symbol(key, "arrow.clockwise.circle.fill", 14.0, 12.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color })
+        return
+    }
+    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink: color, caps: 1u32 }
+        c.arc(ui.canvas.Pt.new(7.0, 7.0), 4.8, -1.1, 4.4, st)
+        c.line(ui.canvas.Pt.new(9.2, 2.0), ui.canvas.Pt.new(11.3, 4.0), st)
+        c.line(ui.canvas.Pt.new(8.5, 4.4), ui.canvas.Pt.new(11.3, 4.0), st)
+    }
+}
+
+priv fn draw_update_info_icon(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    if std.os.macos() {
+        v.system_symbol(key, "info.circle", 14.0, 12.5, ui.FACE_MEDIUM, ui.IconTint.Color { color })
+        return
+    }
+    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.35, ink: color, caps: 1u32 }
+        c.arc(ui.canvas.Pt.new(7.0, 7.0), 5.4, 0.0, 6.2831853, st)
+        c.line(ui.canvas.Pt.new(7.0, 6.2), ui.canvas.Pt.new(7.0, 10.0), st)
+        c.line(ui.canvas.Pt.new(7.0, 4.1), ui.canvas.Pt.new(7.0, 4.3), st)
+    }
+}
+
+priv fn draw_update_warn_icon(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    if std.os.macos() {
+        v.system_symbol(key, "exclamationmark.triangle.fill", 14.0, 12.0, ui.FACE_SEMIBOLD, ui.IconTint.Color { color })
+        return
+    }
+    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.35, ink: color, caps: 1u32 }
+        let top = ui.canvas.Pt.new(7.0, 2.0)
+        let br = ui.canvas.Pt.new(12.2, 11.8)
+        let bl = ui.canvas.Pt.new(1.8, 11.8)
+        c.line(top, br, st)
+        c.line(br, bl, st)
+        c.line(bl, top, st)
+        c.line(ui.canvas.Pt.new(7.0, 5.4), ui.canvas.Pt.new(7.0, 8.6), st)
+        c.line(ui.canvas.Pt.new(7.0, 10.1), ui.canvas.Pt.new(7.0, 10.3), st)
+    }
+}
+
+priv fn draw_doc_icon(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    if std.os.macos() {
+        v.system_symbol(key, "doc.text", 13.0, 11.5, ui.FACE_MEDIUM, ui.IconTint.Color { color })
+        return
+    }
+    v.canvas_static(key, ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.2, ink: color, caps: 1u32 }
+        c.line(ui.canvas.Pt.new(3.0, 1.8), ui.canvas.Pt.new(8.2, 1.8), st)
+        c.line(ui.canvas.Pt.new(8.2, 1.8), ui.canvas.Pt.new(10.5, 4.1), st)
+        c.line(ui.canvas.Pt.new(10.5, 4.1), ui.canvas.Pt.new(10.5, 11.2), st)
+        c.line(ui.canvas.Pt.new(10.5, 11.2), ui.canvas.Pt.new(3.0, 11.2), st)
+        c.line(ui.canvas.Pt.new(3.0, 11.2), ui.canvas.Pt.new(3.0, 1.8), st)
+        c.line(ui.canvas.Pt.new(4.8, 6.2), ui.canvas.Pt.new(8.7, 6.2), st)
+        c.line(ui.canvas.Pt.new(4.8, 8.6), ui.canvas.Pt.new(8.0, 8.6), st)
+    }
+}
+
+priv fn draw_arrow_up_right_icon(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    if std.os.macos() {
+        v.system_symbol(key, "arrow.up.right", 11.0, 10.0, ui.FACE_MEDIUM, ui.IconTint.Color { color })
+        return
+    }
+    v.canvas_static(key, ui.Size { w: 11.0, h: 11.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.3, ink: color, caps: 1u32 }
+        c.line(ui.canvas.Pt.new(2.5, 8.5), ui.canvas.Pt.new(8.5, 2.5), st)
+        c.line(ui.canvas.Pt.new(4.2, 2.5), ui.canvas.Pt.new(8.5, 2.5), st)
+        c.line(ui.canvas.Pt.new(8.5, 2.5), ui.canvas.Pt.new(8.5, 6.8), st)
+    }
+}
+
+/// Smooth GPU-rendered circular progress ring matching Rex / Ghostty's `ProgressRingView`.
+priv fn draw_update_progress_ring(mut v: ui.View<Msg>, key: str, progress: f32, fg: ui.Color) {
+    let clamped = if progress < 0.0 { 0.0f32 } else if progress > 1.0 { 1.0f32 } else { progress }
+    let track = fg.with_alpha(0.22)
+    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+        let center = ui.canvas.Pt.new(7.0, 7.0)
+        let tau: f32 = 6.2831853
+        let start: f32 = -1.5707963
+        let track_st = ui.canvas.StrokeStyle { width: 1.9, ink: track, caps: 1u32 }
+        c.arc(center, 5.1, 0.0, tau, track_st)
+        if clamped > 0.01 {
+            let fill_st = ui.canvas.StrokeStyle { width: 1.9, ink: fg, caps: 1u32 }
+            c.arc(center, 5.1, start, start + clamped * tau, fill_st)
+        }
+    }
+}
+
+pub fn update_download_progress_ratio(downloaded_bytes: u64, total_bytes: u64) -> Option<f32> {
+    if total_bytes == 0 { return .None }
+    let raw = downloaded_bytes.to_f64() / total_bytes.to_f64()
+    let clamped = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+    .Some(clamped.to_f32())
+}
+
+pub fn update_pill_text(st: UpdateUiState) -> str {
+    match st {
+        .Idle => ""
+        .Checking { .. } => "Checking for Updates…"
+        .UpdateAvailable { update } => "Update Available: ${update.version}"
+        .Downloading { downloaded_bytes, total_bytes, .. } => {
+            if update_download_progress_ratio(downloaded_bytes, total_bytes) is .Some(r) {
+                let pct = std.f64.round(r.to_f64() * 100.0).to_u64()
+                "Downloading: ${pct}%"
+            } else {
+                "Downloading…"
+            }
+        }
+        .Preparing { .. } => "Preparing…"
+        .ReadyToInstall { update, .. } => {
+            if std.os.linux() {
+                "Install Update: ${update.version}"
+            } else {
+                "Restart to Update"
+            }
+        }
+        .Installing { .. } => "Installing…"
+        .NotFound { .. } => "No Updates Available"
+        .Error { .. } => "Update Failed"
+    }
+}
+
+pub fn update_pill_reserved_text(st: UpdateUiState) -> str {
+    match st {
+        .Downloading { .. } => "Downloading: 100%"
+        _ => update_pill_text(st)
+    }
+}
+
+/// Renders Superlogical Rex's unobtrusive titlebar/toolbar update pill.
+pub fn draw_toolbar_update_pill(s: AppState, mut v: ui.View<Msg>) {
+    if !s.updater.is_pill_visible() {
+        return
+    }
+    let st = s.updater.ui_state
+    let theme = s.effective_theme()
+    let white = ui.Color.from_rgb(0xffffffu32, 1.0)
+    let label = update_pill_text(st)
+    let reserved = update_pill_reserved_text(st)
+
+    let (bg, fg, border, border_w, hover_pole): (ui.Color, ui.Color, ui.Color, f32, ui.Color) = match st {
+        .UpdateAvailable { .. } | .ReadyToInstall { .. } => (
+            color_accent(theme),
+            white,
+            ui.Color.clear(),
+            0.0f32,
+            ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+        )
+        .NotFound { .. } => (
+            color_bg_update_info_pill(theme),
+            white,
+            ui.Color.clear(),
+            0.0f32,
+            ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+        )
+        .Error { .. } => (
+            color_bg_update_error_pill(theme),
+            color_warn(theme),
+            color_warn(theme).with_alpha(0.38),
+            1.0f32,
+            color_warn(theme)
+        )
+        .Downloading { .. } => (
+            color_bg_surface(theme),
+            color_text_primary(theme),
+            color_accent(theme).with_alpha(0.50),
+            1.0f32,
+            match theme {
+                .Dark => ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+                .Light => ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+            }
+        )
+        _ => (
+            color_bg_surface(theme),
+            color_text_primary(theme),
+            color_border_subtle(theme),
+            1.0f32,
+            match theme {
+                .Dark => ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+                .Light => ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+            }
+        )
+    }
+
+    let hover_bg = Option.Some(ui.Color.over_srgb(bg, hover_pole, 0.08))
+    let pressed_bg = Option.Some(ui.Color.over_srgb(bg, hover_pole, 0.16))
+    let pill_font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+
+    v.stack("upd_pill", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 } }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(bg)
+            hover_bg
+            pressed_bg
+            border: .Some(border)
+            border_w
+            radius: 13.0
+            pad: ui.Insets.zero()
+            focus_for: action_id
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, Msg.UpdateTogglePopover)
+
+        let row_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
+        v.row("content", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, style: row_st }) { mut v =>
+            v.decorative()
+            match st {
+                .Checking { .. } | .Preparing { .. } | .Installing { .. } => {
+                    ui.kit.spinner(mut v, "upd_spin", 13.0, color_accent(theme))
+                }
+                .UpdateAvailable { .. } => {
+                    draw_update_box_icon(mut v, "upd_ico", fg)
+                }
+                .Downloading { downloaded_bytes, total_bytes, .. } => {
+                    if update_download_progress_ratio(downloaded_bytes, total_bytes) is .Some(ratio) {
+                        draw_update_progress_ring(mut v, "upd_ring", ratio, color_accent(theme))
+                    } else {
+                        ui.kit.spinner(mut v, "upd_dl_spin", 13.0, color_accent(theme))
+                    }
+                }
+                .ReadyToInstall { .. } => {
+                    draw_update_restart_icon(mut v, "upd_rst_ico", fg)
+                }
+                .NotFound { .. } => {
+                    draw_update_info_icon(mut v, "upd_nf_ico", fg)
+                }
+                .Error { .. } => {
+                    draw_update_warn_icon(mut v, "upd_err_ico", fg)
+                }
+                .Idle => ()
+            }
+
+            // Lock pill width to reserved text (e.g. "Downloading: 100%") so percentage ticks never cause jitter
+            v.stack("lbl_slot", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                let hidden_st = v.style(ui.Style { font: pill_font, color: .Some(fg), opacity: 0.0 })
+                v.text("reserve", reserved, hidden_st)
+                let visible_st = v.style(ui.Style { font: pill_font, color: .Some(fg) })
+                v.text("label", label, visible_st)
+            }
+        }
+    }
+}
+
+priv fn draw_popover_meta_row(mut v: ui.View<Msg>, key: str, label: str, value: str, theme: ui.tokens.Theme) {
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        color: .Some(color_text_secondary(theme))
+        text_align: .Some(.Right)
+    })
+    let val_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(color_text_primary(theme))
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("${key}_l", label, .Fixed { pt: 64.0 }, .Hug, lbl_st)
+        v.text("${key}_v", value, val_st)
+    }
+}
+
+priv fn draw_release_notes_footer(mut v: ui.View<Msg>, theme: ui.tokens.Theme) {
+    draw_h_divider(mut v, "upd_pop_div", theme)
+    let bg = color_bg_popover_footer(theme)
+    let hover_bg = color_bg_popover_footer_hover(theme)
+    let fg = color_text_primary(theme)
+    let sec = color_text_secondary(theme)
+    let lbl_font = ui.Font.sized(11.5, ui.FACE_MEDIUM)
+
+    v.stack("upd_notes_btn", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 } }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let btn_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(bg)
+            hover_bg: .Some(hover_bg)
+            pressed_bg: .Some(hover_bg)
+            pad: ui.Insets.zero()
+            focus_for: action_id
+        })
+        v.button_box("action", "View Release Notes", .Fill, .Fill, btn_st, Msg.UpdateOpenReleaseNotes)
+
+        let row_st = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) })
+        v.row("row", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center, style: row_st }) { mut v =>
+            v.decorative()
+            draw_doc_icon(mut v, "doc_ico", sec)
+            let txt_st = v.style(ui.Style { font: lbl_font, color: .Some(fg) })
+            v.text("txt", "View Release Notes", txt_st)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            draw_arrow_up_right_icon(mut v, "ext_ico", sec)
+        }
+    }
+}
+
+/// Renders Superlogical Rex's 308pt anchored update popover below the toolbar pill.
+pub fn draw_update_popover_overlay(s: AppState, mut v: ui.View<Msg>) {
+    if !s.updater.popover_open || s.updater.ui_state is .Idle {
+        return
+    }
+    let theme = s.effective_theme()
+    let st = s.updater.ui_state
+    let overlay_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+    })
+
+    v.stack("upd_pop_overlay", ui.Box { w: .Fill, h: .Fill, style: overlay_st }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.UpdateClosePopover)
+
+        // Click outside to dismiss
+        let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.rect("upd_pop_backdrop", ui.Box { w: .Fill, h: .Fill, style: clear_st })
+        v.on_click(Msg.UpdateClosePopover)
+        v.decorative()
+
+        // Positioned top-right right below the 52pt unified toolbar
+        let frame_st = v.style(ui.Style {
+            pad: ui.Insets { left: 16.0, top: MAC_TOOLBAR_HEIGHT + 6.0, right: 16.0, bottom: 16.0 }
+        })
+        v.col("upd_pop_frame", ui.Box { w: .Fill, h: .Fill, style: frame_st }) { mut v =>
+            v.row("upd_pop_row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.spacer("upd_pop_l_sp", .Fill, .Fixed { pt: 1.0 })
+
+                let panel_st = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(color_bg_surface(theme))
+                    border: .Some(color_border_subtle(theme))
+                    border_w: 1.0
+                    radius: 10.0
+                    pad: ui.Insets.zero()
+                    shadow_blur: 24.0
+                    shadow_dy: 8.0
+                    shadow_alpha: 0.28
+                    clip_children: true
+                })
+                v.col("upd_pop_panel", ui.Box { w: .Fixed { pt: 308.0 }, h: .Hug, style: panel_st }) { mut v =>
+                    let body_st = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+                    let hs = style_heading(mut v, theme)
+                    let ss = style_secondary(mut v, theme)
+
+                    match st {
+                        .Checking { .. } => {
+                            v.col("pop_chk", ui.Box { w: .Fill, h: .Hug, gap: 14.0, style: body_st }) { mut v =>
+                                v.row("chk_hdr", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                    ui.kit.spinner(mut v, "chk_sp", 16.0, color_accent(theme))
+                                    v.text("chk_t", "Checking for updates…", hs)
+                                }
+                                v.row("chk_btns", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                                    ui.kit.button(mut v, "chk_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, Msg.UpdateCancelActive)
+                                }
+                            }
+                        }
+                        .UpdateAvailable { update } => {
+                            let can_self = s.updater.target_status.can_self_update
+                            v.col("pop_avail", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: body_st }) { mut v =>
+                                v.row("av_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    v.text("av_t", "Update Available", hs)
+                                    v.spacer("av_sp", .Fill, .Fixed { pt: 1.0 })
+                                    if update.is_prerelease {
+                                        ui.kit.badge(mut v, "av_pre", "Pre-release", .Warn, theme)
+                                    }
+                                }
+                                v.col("av_meta", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                    draw_popover_meta_row(mut v, "av_ver", "Version:", "${update.version} (current ${loyaltybase_core.APP_VERSION})", theme)
+                                    if update.asset.size_bytes > 0 {
+                                        draw_popover_meta_row(mut v, "av_sz", "Size:", loyaltybase_core.format_byte_size(update.asset.size_bytes), theme)
+                                    }
+                                    if !update.published_date.is_empty() {
+                                        draw_popover_meta_row(mut v, "av_dt", "Released:", update.published_date, theme)
+                                    }
+                                }
+                                if !can_self && !s.updater.target_status.reason.is_empty() {
+                                    let ws = style_warn(mut v, theme)
+                                    draw_wrapped_text(mut v, "av_unavail", s.updater.target_status.reason, ws)
+                                }
+                                v.row("av_btns", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    ui.kit.button(mut v, "av_skip", "Skip", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, Msg.UpdateSkipVersion)
+                                    ui.kit.button(mut v, "av_later", "Later", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, Msg.UpdateDismissNotice)
+                                    v.spacer("av_bsp", .Fill, .Fixed { pt: 1.0 })
+                                    let cta = if can_self { "Install and Relaunch" } else { "Download…" }
+                                    ui.kit.button(mut v, "av_install", cta, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, Msg.UpdateStartInstall)
+                                }
+                            }
+                            draw_release_notes_footer(mut v, theme)
+                        }
+                        .ReadyToInstall { update, .. } => {
+                            let can_self = s.updater.target_status.can_self_update
+                            v.col("pop_ready", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: body_st }) { mut v =>
+                                v.row("rd_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    v.text("rd_t", "Update Ready", hs)
+                                    v.spacer("rd_sp", .Fill, .Fixed { pt: 1.0 })
+                                    ui.kit.badge(mut v, "rd_ok", "Verified", .Ok, theme)
+                                }
+                                v.col("rd_meta", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                                    draw_popover_meta_row(mut v, "rd_ver", "Version:", "${update.version} (current ${loyaltybase_core.APP_VERSION})", theme)
+                                    if update.asset.size_bytes > 0 {
+                                        draw_popover_meta_row(mut v, "rd_sz", "Size:", loyaltybase_core.format_byte_size(update.asset.size_bytes), theme)
+                                    }
+                                    if !update.published_date.is_empty() {
+                                        draw_popover_meta_row(mut v, "rd_dt", "Released:", update.published_date, theme)
+                                    }
+                                }
+                                v.row("rd_btns", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                                    ui.kit.button(mut v, "rd_skip", "Skip", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, Msg.UpdateSkipVersion)
+                                    ui.kit.button(mut v, "rd_later", "Later", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, Msg.UpdateDismissNotice)
+                                    v.spacer("rd_bsp", .Fill, .Fixed { pt: 1.0 })
+                                    let cta = if !can_self {
+                                        "Download…"
+                                    } else if std.os.linux() {
+                                        "Install and Relaunch"
+                                    } else {
+                                        "Restart to Update"
+                                    }
+                                    ui.kit.button(mut v, "rd_install", cta, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, Msg.UpdateStartInstall)
+                                }
+                            }
+                            draw_release_notes_footer(mut v, theme)
+                        }
+                        .Downloading { update, downloaded_bytes, total_bytes, .. } => {
+                            v.col("pop_dl", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: body_st }) { mut v =>
+                                v.text("dl_t", "Downloading LoyaltyBase ${update.version}", hs)
+                                if update_download_progress_ratio(downloaded_bytes, total_bytes) is .Some(ratio) {
+                                    let pct = std.f64.round(ratio.to_f64() * 100.0).to_u64()
+                                    v.col("dl_prog", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                        ui.kit.progress_bar(mut v, "dl_bar", ratio, 276.0, theme)
+                                        let caption = "${loyaltybase_core.format_byte_size(downloaded_bytes)} of ${loyaltybase_core.format_byte_size(total_bytes)} (${pct}%)"
+                                        v.text("dl_cap", caption, ss)
+                                    }
+                                } else {
+                                    v.row("dl_indet", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                        ui.kit.spinner(mut v, "dl_sp", 16.0, color_accent(theme))
+                                        v.text("dl_ic", "${loyaltybase_core.format_byte_size(downloaded_bytes)} downloaded…", ss)
+                                    }
+                                }
+                                v.row("dl_btns", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                                    ui.kit.button(mut v, "dl_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, Msg.UpdateCancelActive)
+                                }
+                            }
+                            draw_release_notes_footer(mut v, theme)
+                        }
+                        .Preparing { update, detail } => {
+                            v.col("pop_prep", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: body_st }) { mut v =>
+                                v.text("pr_t", "Preparing LoyaltyBase ${update.version}", hs)
+                                v.row("pr_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                    ui.kit.spinner(mut v, "pr_sp", 16.0, color_accent(theme))
+                                    draw_wrapped_text(mut v, "pr_d", detail, ss)
+                                }
+                            }
+                        }
+                        .Installing { update, detail } => {
+                            v.col("pop_inst", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: body_st }) { mut v =>
+                                v.text("in_t", "Installing LoyaltyBase ${update.version}", hs)
+                                v.row("in_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                                    ui.kit.spinner(mut v, "in_sp", 16.0, color_accent(theme))
+                                    draw_wrapped_text(mut v, "in_d", detail, ss)
+                                }
+                            }
+                        }
+                        .NotFound { .. } => {
+                            v.col("pop_nf", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: body_st }) { mut v =>
+                                v.text("nf_t", "No Updates Found", hs)
+                                draw_wrapped_text(mut v, "nf_d", "You're already running the latest version (${loyaltybase_core.APP_VERSION}).", ss)
+                                v.row("nf_btns", ui.Box { w: .Fill, h: .Hug, justify: .End }) { mut v =>
+                                    ui.kit.button(mut v, "nf_ok", "OK", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, Msg.UpdateDismissNotice)
+                                }
+                            }
+                        }
+                        .Error { message, .. } => {
+                            v.col("pop_err", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: body_st }) { mut v =>
+                                v.row("er_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    draw_update_warn_icon(mut v, "er_ico", color_warn(theme))
+                                    v.text("er_t", "Update Failed", hs)
+                                }
+                                draw_wrapped_text(mut v, "er_d", message, ss)
+                                v.row("er_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                                    ui.kit.button(mut v, "er_ok", "OK", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, Msg.UpdateDismissNotice)
+                                    v.spacer("er_sp", .Fill, .Fixed { pt: 1.0 })
+                                    ui.kit.button(mut v, "er_retry", "Retry", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, Msg.UpdateRetry)
+                                }
+                            }
+                        }
+                        .Idle => ()
+                    }
+                }
+            }
+        }
+    }
+}

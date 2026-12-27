@@ -1,0 +1,463 @@
+namespace loyaltybase_core;
+
+pub const GITHUB_REPO: str = "kaalabs/loyaltybase"
+pub const GITHUB_RELEASES_API_URL: str = "https://api.github.com/repos/kaalabs/loyaltybase/releases?per_page=15"
+pub const GITHUB_RELEASES_BASE_URL: str = "https://github.com/kaalabs/loyaltybase/releases"
+
+@derive(Copy, Eq)
+pub enum UpdateChannel {
+    Stable
+    PreRelease
+}
+
+pub fn UpdateChannel.to_pref_str(c: UpdateChannel) -> str {
+    match c {
+        .Stable => "stable"
+        .PreRelease => "prerelease"
+    }
+}
+
+pub fn UpdateChannel.from_pref_str(raw: str) -> UpdateChannel {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "prerelease" || low == "pre-release" || low == "preview" {
+        .PreRelease
+    } else {
+        .Stable
+    }
+}
+
+pub fn UpdateChannel.segment_index(c: UpdateChannel) -> u64 {
+    match c {
+        .Stable => 0
+        .PreRelease => 1
+    }
+}
+
+pub fn UpdateChannel.from_segment_index(idx: u64) -> UpdateChannel {
+    match idx {
+        1 => .PreRelease
+        _ => .Stable
+    }
+}
+
+@derive(Copy, Eq)
+pub enum UpdatePlatform {
+    MacosArm64
+    LinuxArchX86_64
+}
+
+pub fn UpdatePlatform.current() -> UpdatePlatform {
+    if std.os.linux() {
+        .LinuxArchX86_64
+    } else {
+        .MacosArm64
+    }
+}
+
+@derive(Eq)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub prerelease: str
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if !is_ascii_digits(s) { return .None }
+    try { Option.Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => Option.None
+    }
+}
+
+pub fn parse_semver(raw: str) -> Option<SemVer> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    if s.starts_with("v") || s.starts_with("V") {
+        let v: view str = s[1..s.len()]
+        s = v.to_owned()
+    }
+    // Strip optional +build metadata
+    let plus_opt: Option<u64> = try { .Some(s.find("+")?) } catch { NotFound => .None }
+    if plus_opt is .Some(plus_idx) {
+        let v: view str = s[0..plus_idx]
+        s = v.to_owned()
+    }
+    if s.is_empty() { return .None }
+
+    let core_part = s.clone()
+    let pre_part = ""
+    let dash_opt: Option<u64> = try { .Some(s.find("-")?) } catch { NotFound => .None }
+    if dash_opt is .Some(dash_idx) {
+        let c_v: view str = s[0..dash_idx]
+        let p_v: view str = s[(dash_idx + 1)..s.len()]
+        core_part = c_v.to_owned()
+        pre_part = p_v.to_owned()
+        if pre_part.is_empty() { return .None }
+    }
+
+    let parts = core_part.split(".")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let .Some(major) = parse_u64_strict(parts[0]) else { return .None }
+    let .Some(minor) = parse_u64_strict(parts[1]) else { return .None }
+    let patch: u64 = if parts.len() == 3 {
+        let .Some(p) = parse_u64_strict(parts[2]) else { return .None }
+        p
+    } else {
+        0u64
+    }
+
+    .Some(SemVer {
+        major
+        minor
+        patch
+        prerelease: move pre_part
+    })
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_ascii(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    cmp_u64(a.len(), b.len())
+}
+
+pub fn SemVer.compare(a: SemVer, b: SemVer) -> Ordering {
+    let c_maj = cmp_u64(a.major, b.major)
+    if c_maj != .Equal { return c_maj }
+    let c_min = cmp_u64(a.minor, b.minor)
+    if c_min != .Equal { return c_min }
+    let c_pat = cmp_u64(a.patch, b.patch)
+    if c_pat != .Equal { return c_pat }
+
+    let a_pre = a.prerelease
+    let b_pre = b.prerelease
+    if a_pre.is_empty() && b_pre.is_empty() { return .Equal }
+    if a_pre.is_empty() { return .Greater }
+    if b_pre.is_empty() { return .Less }
+
+    let a_ids = a_pre.split(".")
+    let b_ids = b_pre.split(".")
+    let n = if a_ids.len() < b_ids.len() { a_ids.len() } else { b_ids.len() }
+    for i in 0..n {
+        let ai = a_ids[i]
+        let bi = b_ids[i]
+        let a_num = parse_u64_strict(ai)
+        let b_num = parse_u64_strict(bi)
+        let ord: Ordering = match (a_num, b_num) {
+            (.Some(an), .Some(bn)) => cmp_u64(an, bn)
+            (.Some(_), .None) => .Less
+            (.None, .Some(_)) => .Greater
+            (.None, .None) => cmp_ascii(ai, bi)
+        }
+        if ord != .Equal { return ord }
+    }
+    cmp_u64(a_ids.len(), b_ids.len())
+}
+
+pub fn SemVer.is_newer_than(candidate: SemVer, current: SemVer) -> bool {
+    SemVer.compare(candidate, current) == .Greater
+}
+
+pub fn SemVer.display(v: SemVer) -> str {
+    if v.prerelease.is_empty() {
+        "${v.major}.${v.minor}.${v.patch}"
+    } else {
+        "${v.major}.${v.minor}.${v.patch}-${v.prerelease}"
+    }
+}
+
+@derive(Eq)
+pub struct ReleaseAssetInfo {
+    pub name: str
+    pub download_url: str
+    pub size_bytes: u64
+    pub sha256_hex: Option<str>
+}
+
+@derive(Eq)
+pub struct AvailableUpdate {
+    pub tag_name: str
+    pub version: str
+    pub title: str
+    pub html_url: str
+    pub published_date: str
+    pub is_prerelease: bool
+    pub asset: ReleaseAssetInfo
+    pub checksums_url: Option<str>
+}
+
+pub fn parse_github_digest_sha256(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let low = std.text.ascii_lower_str(s)
+    let hex = if low.starts_with("sha256:") {
+        let v: view str = low[7..low.len()]
+        v.to_owned()
+    } else {
+        low
+    }
+    if hex.len() != 64 { return .None }
+    for i in 0..64 {
+        let b = hex.byte(i)
+        let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !is_hex { return .None }
+    }
+    .Some(move hex)
+}
+
+pub fn parse_sha256sums_for_asset(text: str, asset_name: str) -> Option<str> {
+    let target = asset_name.trim()
+    if target.is_empty() { return .None }
+    for line in text.lines() {
+        let t = line.trim()
+        if t.len() < 66 { continue }
+        let hash_v: view str = t[0..64]
+        let hash_str = hash_v.to_owned()
+        let .Some(valid_hex) = parse_github_digest_sha256(hash_str) else { continue }
+        let rest_v: view str = t[64..t.len()]
+        let rest = rest_v.to_owned().trim()
+        if rest.starts_with("*") {
+            let rv: view str = rest[1..rest.len()]
+            rest = rv.to_owned()
+        }
+        if rest.starts_with("./") {
+            let rv: view str = rest[2..rest.len()]
+            rest = rv.to_owned()
+        }
+        if rest == target {
+            return .Some(move valid_hex)
+        }
+    }
+    .None
+}
+
+pub fn asset_matches_platform(name: str, platform: UpdatePlatform) -> bool {
+    match platform {
+        .MacosArm64 => name.starts_with("LoyaltyBase-") && name.ends_with(".dmg")
+        .LinuxArchX86_64 => name.starts_with("loyaltybase-") && name.ends_with("-x86_64.pkg.tar.zst")
+    }
+}
+
+pub fn format_byte_size(bytes: u64) -> str {
+    if bytes < 1_000 {
+        return "$bytes B"
+    }
+    if bytes < 1_000_000 {
+        let tenths = (bytes * 10 + 500) / 1_000
+        let whole = tenths / 10
+        let frac = tenths % 10
+        return "${whole}.${frac} KB"
+    }
+    if bytes < 1_000_000_000 {
+        let tenths = (bytes * 10 + 500_000) / 1_000_000
+        let whole = tenths / 10
+        let frac = tenths % 10
+        return "${whole}.${frac} MB"
+    }
+    let tenths = (bytes * 10 + 500_000_000) / 1_000_000_000
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "${whole}.${frac} GB"
+}
+
+pub fn format_iso8601_short_date(iso: str) -> str {
+    let t = iso.trim()
+    if t.len() < 10 { return t }
+    let y_v: view str = t[0..4]
+    let m_v: view str = t[5..7]
+    let d_v: view str = t[8..10]
+    let y_s = y_v.to_owned()
+    let m_s = m_v.to_owned()
+    let d_s = d_v.to_owned()
+    if t.byte(4) != '-' || t.byte(7) != '-' { return t }
+    let .Some(month) = parse_u64_strict(m_s) else { return t }
+    let .Some(day) = parse_u64_strict(d_s) else { return t }
+    if !is_ascii_digits(y_s) || day == 0 || day > 31 { return t }
+    let mon_name = match month {
+        1 => "Jan"
+        2 => "Feb"
+        3 => "Mar"
+        4 => "Apr"
+        5 => "May"
+        6 => "Jun"
+        7 => "Jul"
+        8 => "Aug"
+        9 => "Sep"
+        10 => "Oct"
+        11 => "Nov"
+        12 => "Dec"
+        _ => return t
+    }
+    "${mon_name} ${day}, ${y_s}"
+}
+
+pub fn format_relative_check_time(last_check_secs: i64, now_secs: i64) -> str {
+    if last_check_secs <= 0 {
+        return "Never checked"
+    }
+    let delta = now_secs - last_check_secs
+    if delta < 60 {
+        return "Just now"
+    }
+    if delta < 3_600 {
+        let mins = delta / 60
+        return "${mins}m ago"
+    }
+    if delta < 86_400 {
+        let hrs = delta / 3_600
+        return "${hrs}h ago"
+    }
+    let days = delta / 86_400
+    "${days}d ago"
+}
+
+priv fn parse_release_object(
+    rel: std.json.Cursor,
+    channel: UpdateChannel,
+    platform: UpdatePlatform
+) -> Option<(SemVer, AvailableUpdate)> {
+    let is_draft: bool = (try { rel.opt_bool("draft")? } catch { std.json.Bad { .. } => .None }) ?? false
+    if is_draft { return .None }
+
+    let is_pre: bool = (try { rel.opt_bool("prerelease")? } catch { std.json.Bad { .. } => .None }) ?? false
+    if is_pre && channel == .Stable { return .None }
+
+    let tag_opt: Option<str> = try { rel.opt_str("tag_name")? } catch { std.json.Bad { .. } => .None }
+    let .Some(tag_name) = move tag_opt else { return .None }
+    let .Some(ver) = parse_semver(tag_name) else { return .None }
+
+    // Respect semver prerelease tags even if GitHub prerelease flag wasn't ticked
+    if !ver.prerelease.is_empty() && channel == .Stable { return .None }
+
+    let name_opt: Option<str> = try { rel.opt_str("name")? } catch { std.json.Bad { .. } => .None }
+    let title = match move name_opt {
+        .Some(n) if !n.trim().is_empty() => n.trim()
+        _ => "LoyaltyBase ${tag_name}"
+    }
+    let html_opt: Option<str> = try { rel.opt_str("html_url")? } catch { std.json.Bad { .. } => .None }
+    let html_url = match move html_opt {
+        .Some(u) if u.starts_with("https://") || u.starts_with("http://") => u
+        _ => "${GITHUB_RELEASES_BASE_URL}/tag/${tag_name}"
+    }
+    let pub_opt: Option<str> = try { rel.opt_str("published_at")? } catch { std.json.Bad { .. } => .None }
+    let published_date = match move pub_opt {
+        .Some(iso) => format_iso8601_short_date(iso)
+        .None => ""
+    }
+
+    let assets_res: Result<std.json.Cursor, std.json.Bad> = try { Result.Ok(rel.field("assets")?) } catch { e => Result.Err(move e) }
+    let .Ok(assets_cur) = move assets_res else { return .None }
+
+    let matched_asset: Option<ReleaseAssetInfo> = .None
+    let checksums_url: Option<str> = .None
+
+    let _: Result<(), std.json.Bad> = try {
+        while assets_cur.next_elem()? is .Some(a) {
+            let aname_opt: Option<str> = try { a.opt_str("name")? } catch { std.json.Bad { .. } => .None }
+            let aurl_opt: Option<str> = try { a.opt_str("browser_download_url")? } catch { std.json.Bad { .. } => .None }
+            let .Some(aname) = move aname_opt else { continue }
+            let .Some(aurl) = move aurl_opt else { continue }
+            if !aurl.starts_with("https://") && !aurl.starts_with("http://") { continue }
+
+            let lower_name = std.text.ascii_lower_str(aname)
+            if lower_name == "sha256sums.txt" || lower_name == "sha256sums" {
+                checksums_url = .Some(aurl.clone())
+                continue
+            }
+
+            if matched_asset is .None && asset_matches_platform(aname, platform) {
+                let sz: u64 = (try { Option.Some(a.field("size")?.as_u64()?) } catch { std.json.Bad { .. } => .None }) ?? 0u64
+                let dig_opt: Option<str> = try { a.opt_str("digest")? } catch { std.json.Bad { .. } => .None }
+                let sha: Option<str> = match move dig_opt {
+                    .Some(d) => parse_github_digest_sha256(d)
+                    .None => .None
+                }
+                matched_asset = .Some(ReleaseAssetInfo {
+                    name: move aname
+                    download_url: move aurl
+                    size_bytes: sz
+                    sha256_hex: move sha
+                })
+            }
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(move e)
+    }
+
+    let .Some(asset) = move matched_asset else { return .None }
+    let version = ver.display()
+    .Some((
+        move ver,
+        AvailableUpdate {
+            tag_name: move tag_name
+            version: move version
+            title: move title
+            html_url: move html_url
+            published_date: move published_date
+            is_prerelease: is_pre || !ver.prerelease.is_empty()
+            asset: move asset
+            checksums_url: move checksums_url
+        }
+    ))
+}
+
+pub fn select_best_github_release(
+    json_body: str,
+    current_version: str,
+    channel: UpdateChannel,
+    platform: UpdatePlatform
+) -> Option<AvailableUpdate> {
+    let .Some(cur_ver) = parse_semver(current_version) else { return .None }
+    let trimmed = json_body.trim()
+    if trimmed.is_empty() { return .None }
+
+    let cur = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    let best_ver: Option<SemVer> = .None
+    let best_upd: Option<AvailableUpdate> = .None
+
+    if trimmed.starts_with("[") {
+        let _: Result<(), std.json.Bad> = try {
+            while cur.next_elem()? is .Some(rel) {
+                if parse_release_object(rel, channel, platform) is .Some((ver, upd)) {
+                    if !SemVer.is_newer_than(ver, cur_ver) { continue }
+                    let take_it = match best_ver {
+                        .None => true
+                        .Some(prev) => SemVer.is_newer_than(ver, prev)
+                    }
+                    if take_it {
+                        best_ver = .Some(move ver)
+                        best_upd = .Some(move upd)
+                    }
+                }
+            }
+            Result.Ok(())
+        } catch {
+            e => Result.Err(move e)
+        }
+    } else if trimmed.starts_with("{") {
+        if parse_release_object(cur, channel, platform) is .Some((ver, upd)) {
+            if SemVer.is_newer_than(ver, cur_ver) {
+                best_upd = .Some(move upd)
+            }
+        }
+    }
+
+    best_upd
+}

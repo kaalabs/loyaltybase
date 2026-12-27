@@ -87,6 +87,14 @@ The desktop application, core domain library, barcode/QR encoders, print imposit
 - **Schema Downgrade Guard & Automatic Backups**: Stamps `PRAGMA user_version`, refuses to downgrade databases created by newer app versions, and automatically creates rolling backups (retaining the 5 most recent) before schema migrations.
 - **Automatic Legacy Migration**: Performs a one-time migration from legacy SwiftData stores and `NSUserDefaults` preferences.
 
+### Self-Updating (macOS & Linux / Omarchy)
+- **GitHub Releases-Backed Updates**: Checks [GitHub Releases](https://github.com/kaalabs/loyaltybase/releases) for newer macOS (`LoyaltyBase-<version>.dmg`) and Arch Linux / Omarchy (`loyaltybase-<version>-<pkgrel>-x86_64.pkg.tar.zst`) artifacts and verifies every downloaded package against its SHA-256 digest before staging or installing.
+- **Unobtrusive Titlebar Pill & Popover**: Hidden when up to date; appears in the top toolbar when an update is available, pre-downloading (with a circular progress ring), or ready to install. Clicking the pill opens an anchored popover with version/size/release date details, `Skip`, `Later`, `Install and Relaunch`, and a `View Release Notes` link. Supports `⇧⌘U` (macOS) / `Ctrl+Shift+U` (Linux) to install when an update is ready.
+- **Settings → General → App Version**: Displays the installed version and build number, lets you check manually, choose update automation (`Off`, `Notify`, or `Download` to pre-fetch updates in the background), and switch between `Stable` and `Pre-release` channels.
+- **Native Platform Installation**:
+  - **macOS**: Silently mounts the verified `.dmg`, checks bundle ID, version, `codesign`, and team continuity, atomically swaps `LoyaltyBase.app`, and relaunches.
+  - **Linux / Omarchy**: Validates `.PKGINFO` via `pacman -Qp`, runs `pkexec pacman -U --noconfirm` via Polkit (falling back automatically to an Omarchy terminal running `sudo pacman -U` if no Polkit agent is active), and cleanly relaunches `/usr/bin/loyaltybase`.
+
 ---
 
 ## Requirements

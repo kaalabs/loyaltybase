@@ -142,6 +142,135 @@ priv fn draw_general_settings(s: AppState, theme: ui.tokens.Theme, mut v: ui.Vie
         }
         draw_wrapped_text(mut v, "theme_desc", desc, ss)
     }
+
+    // Rex-style App Version & Software Updates card (Settings -> General -> App Version)
+    let upnl = style_panel(mut v, theme)
+    v.col("upd_sec", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: upnl }) { mut v =>
+        let hs = style_heading(mut v, theme)
+        let bs = style_body(mut v, theme)
+        let ss = style_secondary(mut v, theme)
+
+        v.row("upd_top", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            v.col("upd_info", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                v.text("upd_hdr", "App Version", hs)
+                v.text("upd_cur", "LoyaltyBase ${loyaltybase_core.app_version_display()}", bs)
+                match s.updater.ui_state {
+                    .Idle => {
+                        let checked = if !s.updater.last_check_display.is_empty() {
+                            s.updater.last_check_display.clone()
+                        } else if s.prefs.last_update_check_unix_secs > 0 {
+                            "Checked recently"
+                        } else {
+                            "Never checked"
+                        }
+                        let note = if s.prefs.update_automation == .Off {
+                            "Automatic checks turned off · ${checked}"
+                        } else {
+                            "Up to date · Last checked: ${checked}"
+                        }
+                        draw_wrapped_text(mut v, "upd_st_idle", note, ss)
+                    }
+                    .Checking { .. } => {
+                        v.row("upd_st_chk", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            ui.kit.spinner(mut v, "upd_set_spin", 13.0, color_accent(theme))
+                            v.text("upd_st_ct", "Checking GitHub Releases…", ss)
+                        }
+                    }
+                    .UpdateAvailable { update } => {
+                        let ok = style_ok(mut v, theme)
+                        let sz = if update.asset.size_bytes > 0 { " (${loyaltybase_core.format_byte_size(update.asset.size_bytes)})" } else { "" }
+                        draw_wrapped_text(mut v, "upd_st_av", "LoyaltyBase ${update.version} is available${sz}.", ok)
+                    }
+                    .Downloading { update, downloaded_bytes, total_bytes, .. } => {
+                        let txt = if update_download_progress_ratio(downloaded_bytes, total_bytes) is .Some(r) {
+                            let pct = std.f64.round(r.to_f64() * 100.0).to_u64()
+                            "Downloading LoyaltyBase ${update.version} (${pct}%)…"
+                        } else {
+                            "Downloading LoyaltyBase ${update.version}…"
+                        }
+                        v.row("upd_st_dl", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            ui.kit.spinner(mut v, "upd_set_dlsp", 13.0, color_accent(theme))
+                            v.text("upd_st_dlt", txt, ss)
+                        }
+                    }
+                    .Preparing { update, detail } => {
+                        v.row("upd_st_pr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            ui.kit.spinner(mut v, "upd_set_prsp", 13.0, color_accent(theme))
+                            draw_wrapped_text(mut v, "upd_st_prt", "Preparing ${update.version}: ${detail}", ss)
+                        }
+                    }
+                    .ReadyToInstall { update, .. } => {
+                        let ok = style_ok(mut v, theme)
+                        draw_wrapped_text(mut v, "upd_st_rd", "LoyaltyBase ${update.version} is downloaded and SHA-256 verified.", ok)
+                    }
+                    .Installing { update, detail } => {
+                        v.row("upd_st_in", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            ui.kit.spinner(mut v, "upd_set_insp", 13.0, color_accent(theme))
+                            draw_wrapped_text(mut v, "upd_st_int", "Installing ${update.version}: ${detail}", ss)
+                        }
+                    }
+                    .NotFound { .. } => {
+                        let ok = style_ok(mut v, theme)
+                        v.text("upd_st_nf", "You're running the latest version.", ok)
+                    }
+                    .Error { message, .. } => {
+                        let ws = style_warn(mut v, theme)
+                        draw_wrapped_text(mut v, "upd_st_er", message, ws)
+                    }
+                }
+            }
+
+            match s.updater.ui_state {
+                .Checking { .. } | .Downloading { .. } => {
+                    ui.kit.button(mut v, "upd_btn_cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, Msg.UpdateCancelActive)
+                }
+                .Preparing { .. } | .Installing { .. } => ()
+                .UpdateAvailable { .. } | .ReadyToInstall { .. } => {
+                    v.row("upd_act_row", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        ui.kit.button(mut v, "upd_btn_notes", "Release Notes", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, Msg.UpdateOpenReleaseNotes)
+                        let cta = if !s.updater.target_status.can_self_update {
+                            "Download…"
+                        } else if s.updater.ui_state is .ReadyToInstall { .. } && !std.os.linux() {
+                            "Restart to Update"
+                        } else {
+                            "Install and Relaunch"
+                        }
+                        ui.kit.button(mut v, "upd_btn_inst", cta, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, Msg.UpdateStartInstall)
+                    }
+                }
+                _ => {
+                    ui.kit.button(mut v, "upd_btn_chk", "Check for Updates", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, Msg.UpdateCheckNow)
+                }
+            }
+        }
+
+        draw_h_divider(mut v, "upd_sec_div", theme)
+
+        v.col("upd_auto_col", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("upd_auto_lbl", "Automatic Updates", bs)
+            ui.kit.segments(mut v, "upd_auto_seg", ["Off", "Notify", "Download"], s.prefs.update_automation.segment_index(), 300.0, theme) { idx =>
+                Msg.UpdateSelectAutomation { mode: UpdateAutomation.from_segment_index(idx) }
+            }
+            let auto_desc = match s.prefs.update_automation {
+                .Off => "Only checks GitHub Releases when you click Check for Updates."
+                .Notify => "Checks GitHub Releases in the background and shows a pill in the toolbar when an update is available."
+                .Download => "Automatically downloads and SHA-256 verifies updates in the background so they are ready to install and relaunch."
+            }
+            draw_wrapped_text(mut v, "upd_auto_desc", auto_desc, ss)
+        }
+
+        v.col("upd_chan_col", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.text("upd_chan_lbl", "Update Channel", bs)
+            ui.kit.segments(mut v, "upd_chan_seg", ["Stable", "Pre-release"], s.prefs.update_channel.segment_index(), 240.0, theme) { idx =>
+                Msg.UpdateSelectChannel { channel: loyaltybase_core.UpdateChannel.from_segment_index(idx) }
+            }
+            let chan_desc = match s.prefs.update_channel {
+                .Stable => "Official stable releases published on GitHub."
+                .PreRelease => "Includes preview and release-candidate builds marked as pre-release on GitHub."
+            }
+            draw_wrapped_text(mut v, "upd_chan_desc", chan_desc, ss)
+        }
+    }
 }
 
 priv fn draw_google_ai_settings(s: AppState, theme: ui.tokens.Theme, mut v: ui.View<Msg>) {

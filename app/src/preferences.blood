@@ -50,6 +50,48 @@ pub fn ThemeMode.resolve(m: ThemeMode, system_is_dark: bool) -> ui.tokens.Theme 
     }
 }
 
+@derive(Copy, Eq)
+pub enum UpdateAutomation {
+    Off
+    Notify
+    Download
+}
+
+pub fn UpdateAutomation.to_pref_str(m: UpdateAutomation) -> str {
+    match m {
+        .Off => "off"
+        .Notify => "notify"
+        .Download => "download"
+    }
+}
+
+pub fn UpdateAutomation.from_pref_str(raw: str) -> UpdateAutomation {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "off" || low == "manual" {
+        .Off
+    } else if low == "notify" {
+        .Notify
+    } else {
+        .Download
+    }
+}
+
+pub fn UpdateAutomation.segment_index(m: UpdateAutomation) -> u64 {
+    match m {
+        .Off => 0
+        .Notify => 1
+        .Download => 2
+    }
+}
+
+pub fn UpdateAutomation.from_segment_index(idx: u64) -> UpdateAutomation {
+    match idx {
+        0 => .Off
+        1 => .Notify
+        _ => .Download
+    }
+}
+
 @derive(Eq)
 pub struct AppPreferences {
     pub theme_mode: ThemeMode = .System
@@ -63,6 +105,10 @@ pub struct AppPreferences {
     pub remote_access_control_url: str = ""
     pub show_menu_bar_extra: bool = false
     pub has_explicit_menu_bar_pref: bool = false
+    pub update_automation: UpdateAutomation = .Download
+    pub update_channel: loyaltybase_core.UpdateChannel = .Stable
+    pub skipped_update_version: str = ""
+    pub last_update_check_unix_secs: i64 = 0
 }
 
 pub fn AppPreferences.default() -> AppPreferences {
@@ -78,6 +124,10 @@ pub fn AppPreferences.default() -> AppPreferences {
         remote_access_control_url: ""
         show_menu_bar_extra: false
         has_explicit_menu_bar_pref: false
+        update_automation: .Download
+        update_channel: .Stable
+        skipped_update_version: ""
+        last_update_check_unix_secs: 0
     }
 }
 
@@ -120,7 +170,11 @@ pub fn encode_preferences_json(p: AppPreferences) -> str {
     out.push_str("  \"remoteAccessHostname\": "); push_jstr(mut out, p.remote_access_hostname); out.push_str(",\n")
     out.push_str("  \"remoteAccessControlURL\": "); push_jstr(mut out, p.remote_access_control_url); out.push_str(",\n")
     out.push_str("  \"showMenuBarExtra\": "); out.push_str(if p.show_menu_bar_extra { "true" } else { "false" }); out.push_str(",\n")
-    out.push_str("  \"hasExplicitMenuBarPref\": "); out.push_str(if p.has_explicit_menu_bar_pref { "true" } else { "false" }); out.push_str("\n")
+    out.push_str("  \"hasExplicitMenuBarPref\": "); out.push_str(if p.has_explicit_menu_bar_pref { "true" } else { "false" }); out.push_str(",\n")
+    out.push_str("  \"updateAutomation\": "); push_jstr(mut out, p.update_automation.to_pref_str()); out.push_str(",\n")
+    out.push_str("  \"updateChannel\": "); push_jstr(mut out, p.update_channel.to_pref_str()); out.push_str(",\n")
+    out.push_str("  \"skippedUpdateVersion\": "); push_jstr(mut out, p.skipped_update_version); out.push_str(",\n")
+    out.push_str("  \"lastUpdateCheckUnixSecs\": "); out.push_i64(p.last_update_check_unix_secs); out.push_str("\n")
     out.push_str("}\n")
     try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
 }
@@ -172,6 +226,22 @@ pub fn decode_preferences_json(raw: str) -> AppPreferences {
     let emb_opt: Option<bool> = try { cur.opt_bool("hasExplicitMenuBarPref")? } catch { std.json.Bad { .. } => .None }
     if emb_opt is .Some(v) {
         p.has_explicit_menu_bar_pref = v
+    }
+    let ua_opt: Option<str> = try { cur.opt_str("updateAutomation")? } catch { std.json.Bad { .. } => .None }
+    if ua_opt is .Some(v) {
+        p.update_automation = UpdateAutomation.from_pref_str(v)
+    }
+    let uc_opt: Option<str> = try { cur.opt_str("updateChannel")? } catch { std.json.Bad { .. } => .None }
+    if uc_opt is .Some(v) {
+        p.update_channel = loyaltybase_core.UpdateChannel.from_pref_str(v)
+    }
+    let sk_opt: Option<str> = try { cur.opt_str("skippedUpdateVersion")? } catch { std.json.Bad { .. } => .None }
+    if sk_opt is .Some(v) {
+        p.skipped_update_version = v.trim()
+    }
+    let lc_opt: Option<i64> = try { Option.Some(cur.field("lastUpdateCheckUnixSecs")?.as_i64()?) } catch { std.json.Bad { .. } => .None }
+    if lc_opt is .Some(v) {
+        p.last_update_check_unix_secs = v
     }
     p
 }

@@ -45,6 +45,19 @@ pub shareable extern service LbPlatformFfi {
     fn desktop_open_files(title: [u8], exts_csv: [u8], mut out_meta: [u64]) -> i32 = "lb_desktop_open_files"
     fn desktop_open_url(url: [u8]) -> i32 = "lb_desktop_open_url"
     fn desktop_clipboard_read_png(mut out_meta: [u64]) -> i32 = "lb_desktop_clipboard_read_png"
+
+    fn update_check_target(mut out_meta: [u64]) -> i32 = "lb_update_check_target"
+    fn update_prepare_artifact(
+        artifact_path: [u8],
+        expected_version: [u8],
+        stage_dir: [u8],
+        mut out_meta: [u64]
+    ) -> i32 = "lb_update_prepare_artifact"
+    fn update_install_and_schedule_relaunch(
+        staged_path: [u8],
+        target_path: [u8],
+        mut out_meta: [u64]
+    ) -> i32 = "lb_update_install_and_schedule_relaunch"
 }
 
 pub fn take_c_bytes(addr: u64, len: u64) -> Vec<u8> needs { LbPlatformFfi } {

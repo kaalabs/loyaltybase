@@ -1,0 +1,146 @@
+namespace loyaltybase_core;
+
+test "semver parsing and ordering with stable and prerelease tags" {
+    let .Some(v230) = parse_semver("v2.3.0") else { assert false; return }
+    let .Some(v230_plain) = parse_semver("2.3.0") else { assert false; return }
+    let .Some(v231) = parse_semver("v2.3.1") else { assert false; return }
+    let .Some(v240_beta) = parse_semver("v2.4.0-beta.1") else { assert false; return }
+    let .Some(v240_rc1) = parse_semver("v2.4.0-rc.1") else { assert false; return }
+    let .Some(v240_rc2) = parse_semver("v2.4.0-rc.2") else { assert false; return }
+    let .Some(v240_rc10) = parse_semver("v2.4.0-rc.10") else { assert false; return }
+    let .Some(v240) = parse_semver("v2.4.0+build.9") else { assert false; return }
+
+    assert SemVer.compare(v230, v230_plain) == .Equal
+    assert SemVer.is_newer_than(v231, v230)
+    assert !SemVer.is_newer_than(v230, v231)
+    assert SemVer.is_newer_than(v240_beta, v231)
+    assert SemVer.is_newer_than(v240_rc1, v240_beta)
+    assert SemVer.is_newer_than(v240_rc2, v240_rc1)
+    assert SemVer.is_newer_than(v240_rc10, v240_rc2)
+    assert SemVer.is_newer_than(v240, v240_rc10)
+    assert !SemVer.is_newer_than(v240_rc10, v240)
+
+    assert v240.display() == "2.4.0"
+    assert v240_rc1.display() == "2.4.0-rc.1"
+    assert parse_semver("") is .None
+    assert parse_semver("not-a-version") is .None
+    assert parse_semver("v2.4.0-") is .None
+}
+
+test "github releases selection filters channel, platform assets, drafts, and digests" {
+    let sample_json = """
+[
+  {
+    "tag_name": "v2.5.0-rc.1",
+    "name": "LoyaltyBase v2.5.0-rc.1",
+    "draft": false,
+    "prerelease": true,
+    "html_url": "https://github.com/kaalabs/loyaltybase/releases/tag/v2.5.0-rc.1",
+    "published_at": "2026-12-28T10:00:00Z",
+    "assets": [
+      {
+        "name": "LoyaltyBase-2.5.0-rc.1.dmg",
+        "size": 15200000,
+        "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "browser_download_url": "https://github.com/kaalabs/loyaltybase/releases/download/v2.5.0-rc.1/LoyaltyBase-2.5.0-rc.1.dmg"
+      }
+    ]
+  },
+  {
+    "tag_name": "v2.4.0",
+    "name": "LoyaltyBase v2.4.0",
+    "draft": false,
+    "prerelease": false,
+    "html_url": "https://github.com/kaalabs/loyaltybase/releases/tag/v2.4.0",
+    "published_at": "2026-12-27T09:56:55Z",
+    "assets": [
+      {
+        "name": "loyaltybase-2.4.0-1-x86_64.pkg.tar.zst",
+        "size": 17289817,
+        "digest": "sha256:5dfa6918ab3c2248b68d4905afc2d150c0e1cc52929adf5b20b06d3d2972f6f1",
+        "browser_download_url": "https://github.com/kaalabs/loyaltybase/releases/download/v2.4.0/loyaltybase-2.4.0-1-x86_64.pkg.tar.zst"
+      },
+      {
+        "name": "LoyaltyBase-2.4.0.dmg",
+        "size": 14066177,
+        "digest": "sha256:404671d3bb0673854104c43206c580dda4b150ffa17dcd64eec3af2f880815eb",
+        "browser_download_url": "https://github.com/kaalabs/loyaltybase/releases/download/v2.4.0/LoyaltyBase-2.4.0.dmg"
+      }
+    ]
+  },
+  {
+    "tag_name": "v2.6.0",
+    "name": "Draft Release",
+    "draft": true,
+    "prerelease": false,
+    "assets": [
+      {
+        "name": "LoyaltyBase-2.6.0.dmg",
+        "size": 14000000,
+        "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "browser_download_url": "https://github.com/kaalabs/loyaltybase/releases/download/v2.6.0/LoyaltyBase-2.6.0.dmg"
+      }
+    ]
+  }
+]
+"""
+
+    // Stable channel on macOS picks 2.4.0 DMG and skips draft 2.6.0 & prerelease 2.5.0-rc.1
+    let .Some(mac_stable) = select_best_github_release(sample_json, "2.3.0", .Stable, .MacosArm64) else {
+        assert false
+        return
+    }
+    assert mac_stable.version == "2.4.0"
+    assert mac_stable.asset.name == "LoyaltyBase-2.4.0.dmg"
+    assert mac_stable.asset.size_bytes == 14_066_177
+    assert mac_stable.asset.sha256_hex == .Some("404671d3bb0673854104c43206c580dda4b150ffa17dcd64eec3af2f880815eb")
+    assert mac_stable.published_date == "Dec 27, 2026"
+    assert !mac_stable.is_prerelease
+
+    // Stable channel on Linux/Omarchy picks 2.4.0 Arch package
+    let .Some(lin_stable) = select_best_github_release(sample_json, "2.3.0", .Stable, .LinuxArchX86_64) else {
+        assert false
+        return
+    }
+    assert lin_stable.version == "2.4.0"
+    assert lin_stable.asset.name == "loyaltybase-2.4.0-1-x86_64.pkg.tar.zst"
+    assert lin_stable.asset.sha256_hex == .Some("5dfa6918ab3c2248b68d4905afc2d150c0e1cc52929adf5b20b06d3d2972f6f1")
+
+    // PreRelease channel on macOS picks 2.5.0-rc.1
+    let .Some(mac_pre) = select_best_github_release(sample_json, "2.4.0", .PreRelease, .MacosArm64) else {
+        assert false
+        return
+    }
+    assert mac_pre.version == "2.5.0-rc.1"
+    assert mac_pre.is_prerelease
+
+    // PreRelease channel on Linux falls back to 2.4.0 because 2.5.0-rc.1 has no Arch asset
+    let .Some(lin_pre) = select_best_github_release(sample_json, "2.3.0", .PreRelease, .LinuxArchX86_64) else {
+        assert false
+        return
+    }
+    assert lin_pre.version == "2.4.0"
+
+    // Already on 2.4.0 on Stable -> no update
+    assert select_best_github_release(sample_json, "2.4.0", .Stable, .MacosArm64) is .None
+}
+
+test "sha256sums parser, byte size, date, and relative time formatters" {
+    let sums = "404671d3bb0673854104c43206c580dda4b150ffa17dcd64eec3af2f880815eb  LoyaltyBase-2.3.0.dmg\n5dfa6918ab3c2248b68d4905afc2d150c0e1cc52929adf5b20b06d3d2972f6f1 *loyaltybase-2.3.0-1-x86_64.pkg.tar.zst\n"
+    assert parse_sha256sums_for_asset(sums, "LoyaltyBase-2.3.0.dmg") == .Some("404671d3bb0673854104c43206c580dda4b150ffa17dcd64eec3af2f880815eb")
+    assert parse_sha256sums_for_asset(sums, "loyaltybase-2.3.0-1-x86_64.pkg.tar.zst") == .Some("5dfa6918ab3c2248b68d4905afc2d150c0e1cc52929adf5b20b06d3d2972f6f1")
+    assert parse_sha256sums_for_asset(sums, "other.dmg") is .None
+
+    assert format_byte_size(512) == "512 B"
+    assert format_byte_size(14_066_177) == "14.1 MB"
+    assert format_byte_size(17_289_817) == "17.3 MB"
+    assert format_iso8601_short_date("2026-12-27T09:56:55Z") == "Dec 27, 2026"
+    assert format_iso8601_short_date("2026-01-05T00:00:00Z") == "Jan 5, 2026"
+    assert format_relative_check_time(0, 1000) == "Never checked"
+    assert format_relative_check_time(980, 1000) == "Just now"
+    assert format_relative_check_time(700, 1000) == "5m ago"
+    assert format_relative_check_time(1000, 8200) == "2h ago"
+    assert format_relative_check_time(1000, 200_000) == "2d ago"
+    assert parse_semver(APP_VERSION) is .Some(_)
+    assert APP_BUILD >= 1
+}

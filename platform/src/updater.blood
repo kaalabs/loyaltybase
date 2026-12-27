@@ -1,0 +1,96 @@
+namespace loyaltybase_platform;
+
+@derive(Eq)
+pub struct UpdateTargetStatus {
+    pub can_self_update: bool = false
+    pub target_path: str = ""
+    pub bundle_version: str = ""
+    pub reason: str = ""
+}
+
+@derive(Eq)
+pub struct UpdateInstallOutcome {
+    pub ok: bool = false
+    pub cancelled: bool = false
+    pub error: str = ""
+}
+
+priv fn upd_opt_str(cur: std.json.Cursor, key: str) -> str {
+    let opt: Option<str> = try { cur.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+    opt ?? ""
+}
+
+priv fn upd_opt_bool(cur: std.json.Cursor, key: str) -> bool {
+    let opt: Option<bool> = try { cur.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
+    opt ?? false
+}
+
+pub fn check_update_target() -> UpdateTargetStatus needs { LbPlatformFfi } {
+    let meta: Vec<u64> = [0, 0]
+    let rc = LbPlatformFfi.update_check_target(mut meta)
+    if rc != 0 || meta[0] == 0 {
+        return UpdateTargetStatus {
+            can_self_update: false
+            target_path: ""
+            bundle_version: ""
+            reason: "Could not inspect LoyaltyBase installation path."
+        }
+    }
+    let json = take_c_str(meta[0], meta[1])
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    UpdateTargetStatus {
+        can_self_update: upd_opt_bool(cur, "canSelfUpdate")
+        target_path: upd_opt_str(cur, "targetPath")
+        bundle_version: upd_opt_str(cur, "bundleVersion")
+        reason: upd_opt_str(cur, "reason")
+    }
+}
+
+pub fn prepare_update_artifact(
+    artifact_path: str,
+    expected_version: str,
+    stage_dir: str
+) -> Result<str, str> needs { LbPlatformFfi } {
+    let meta: Vec<u64> = [0, 0]
+    let rc = LbPlatformFfi.update_prepare_artifact(
+        std.bytes.of_str(artifact_path),
+        std.bytes.of_str(expected_version),
+        std.bytes.of_str(stage_dir),
+        mut meta
+    )
+    if rc != 0 || meta[0] == 0 {
+        return Result.Err("Could not prepare downloaded update artifact.")
+    }
+    let json = take_c_str(meta[0], meta[1])
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    let ok = upd_opt_bool(cur, "ok")
+    if ok {
+        Result.Ok(upd_opt_str(cur, "stagedPath"))
+    } else {
+        let err = upd_opt_str(cur, "error")
+        Result.Err(if err.is_empty() { "Could not verify downloaded update artifact." } else { err })
+    }
+}
+
+pub fn install_and_schedule_relaunch(staged_path: str, target_path: str) -> UpdateInstallOutcome needs { LbPlatformFfi } {
+    let meta: Vec<u64> = [0, 0]
+    let rc = LbPlatformFfi.update_install_and_schedule_relaunch(
+        std.bytes.of_str(staged_path),
+        std.bytes.of_str(target_path),
+        mut meta
+    )
+    if rc != 0 || meta[0] == 0 {
+        return UpdateInstallOutcome {
+            ok: false
+            cancelled: false
+            error: "Could not invoke platform update installer."
+        }
+    }
+    let json = take_c_str(meta[0], meta[1])
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    UpdateInstallOutcome {
+        ok: upd_opt_bool(cur, "ok")
+        cancelled: upd_opt_bool(cur, "cancelled")
+        error: upd_opt_str(cur, "error")
+    }
+}

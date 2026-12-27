@@ -113,6 +113,16 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     if s.wake_read_fd >= 0 {
         sh.fd(s.wake_read_fd, Msg.WakeInbox)
     }
+    if s.prefs.update_automation != .Off {
+        if !s.updater.initial_check_done {
+            sh.every("upd_bg_init", std.time.seconds(10), Msg.UpdateBackgroundTick)
+        } else {
+            sh.every("upd_bg_poll", std.time.seconds(1800), Msg.UpdateBackgroundTick)
+        }
+    }
+    if s.updater.ui_state is .NotFound { .. } {
+        sh.every("upd_nf_tick", std.time.seconds(1), Msg.UpdateNotFoundTimeoutTick)
+    }
 }
 
 priv fn make_field(val: str) -> ui.TextField {
@@ -208,7 +218,7 @@ priv fn build_edge_config(
         auth_key: auth_key.clone()
         state_directory: move state_dir
         socket_path: move sock_path
-        server_version: "2.3.0"
+        server_version: loyaltybase_core.APP_VERSION
         helper_path: helper_path.clone()
         max_auto_restarts: 3
         base_env: loyaltybase_server.capture_current_env()
@@ -263,7 +273,7 @@ priv fn detect_remote_access_build(helper_path: str) -> bool needs { std.sys.Env
     try { std.sys.Fs.exists(helper_path)? } catch { std.sys.IoError { .. } => false }
 }
 
-priv fn notify_pipe(raw_fd: i32) needs { std.os.Libc } {
+pub fn notify_pipe(raw_fd: i32) needs { std.os.Libc } {
     if raw_fd >= 0 {
         let b: Vec<u8> = [1]
         let _: Result<(), std.os.Errno> = try { Result.Ok(std.os.write_raw_all(raw_fd, b)?) } catch { e => Result.Err(e) }
@@ -930,6 +940,33 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
             s.settings.open = false
             .None
         }
+        .UpdateTogglePopover => {
+            if s.updater.ui_state is .NotFound { .. } && !s.updater.popover_open {
+                s.updater.ui_state = .Idle
+                s.updater.popover_open = false
+                s.updater.dismissed_for_session = false
+            } else if !(s.updater.ui_state is .Idle) {
+                s.updater.popover_open = !s.updater.popover_open
+            }
+            .None
+        }
+        .UpdateClosePopover => {
+            s.updater.popover_open = false
+            .None
+        }
+        .UpdateDismissNotice => {
+            s.updater.popover_open = false
+            match s.updater.ui_state {
+                .NotFound { .. } | .Error { .. } => {
+                    s.updater.ui_state = .Idle
+                    s.updater.dismissed_for_session = false
+                }
+                _ => {
+                    s.updater.dismissed_for_session = true
+                }
+            }
+            .None
+        }
         .WindowClosed { id } => {
             match id {
                 .Main => {
@@ -973,10 +1010,20 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
     }
 }
 
+priv fn status_bar_update_label(s: AppState) -> str {
+    match s.updater.ui_state {
+        .UpdateAvailable { update } => "Install Update (${update.version})…"
+        .ReadyToInstall { update, .. } => "Restart to Update (${update.version})…"
+        .Checking { .. } => "Checking for Updates…"
+        .Downloading { .. } => "Downloading Update…"
+        _ => "Check for Updates…"
+    }
+}
+
 priv fn sync_status_bar(s: AppState, wake_write_fd: i32) needs { loyaltybase_platform.LbPlatformFfi } {
     if !s.remote_access_enabled_build {
         loyaltybase_platform.set_status_bar(false, loyaltybase_platform.StatusBarState {
-            symbol: "creditcard", summary: "", endpoint_url: "", is_running: false, needs_login: false, https_disabled: false, is_enabled: false, can_serve: false
+            symbol: "creditcard", summary: "", endpoint_url: "", is_running: false, needs_login: false, https_disabled: false, is_enabled: false, can_serve: false, update_label: ""
         }, wake_write_fd)
         return
     }
@@ -998,6 +1045,7 @@ priv fn sync_status_bar(s: AppState, wake_write_fd: i32) needs { loyaltybase_pla
         https_disabled: https_d
         is_enabled: s.prefs.remote_access_enabled
         can_serve: !s.store_failed
+        update_label: status_bar_update_label(s)
     }, wake_write_fd)
 }
 
@@ -1294,6 +1342,24 @@ pub fn main() -> u8 {
             wake_write_fd: wake_write_raw
         }))
         defer release_job_slot(move job_slot)
+
+        let upd_ch = std.sync.Channel.new<UpdateJobRequest>(16)
+        let upd_sink = upd_ch.sink()
+        defer std.sync.Sink.release(move upd_sink)
+        let upd_ev_sink = ev_ch.sink()
+        let active_upd_gen = std.sync.Shared.new_mutex(0u64)
+        let upd_api_url = resolve_update_api_url()
+        let upd_cache_dir = update_cache_directory()
+        let upd_slot = std.sync.Shared.new_mutex(Option.Some(UpdateWorkerBundle {
+            rx: move upd_ch
+            ev_sink: move upd_ev_sink
+            active_gen: active_upd_gen.share()
+            api_url: move upd_api_url
+            cache_dir: move upd_cache_dir
+            wake_write_fd: wake_write_raw
+        }))
+        defer release_update_slot(move upd_slot)
+        defer std.sync.Shared.release_mutex(move active_upd_gen)
         defer std.sync.Channel.release(move ev_ch)
 
         let init_cards = try_all_cards(store) ?? []
@@ -1310,6 +1376,17 @@ pub fn main() -> u8 {
         }
 
         let init_system_dark = loyaltybase_platform.system_is_dark_mode()
+        let init_target = loyaltybase_platform.check_update_target()
+        let sim_upd_opt = simulated_update_state_from_env()
+        let has_sim_upd = sim_upd_opt is .Some(_)
+        let init_updater = UpdaterState {
+            ui_state: match move sim_upd_opt {
+                .Some(sim) => move sim
+                .None => .Idle
+            }
+            initial_check_done: has_sim_upd
+            target_status: move init_target
+        }
 
         let state = AppState {
             main_open: true
@@ -1328,6 +1405,7 @@ pub fn main() -> u8 {
             camera: CameraWindowState {}
             settings: SettingsWindowState {}
             pairing: PairWindowState {}
+            updater: move init_updater
             wake_read_fd: wake_read_raw
         }
 
@@ -1339,6 +1417,10 @@ pub fn main() -> u8 {
             let job_task = fork {
                 let js = job_slot.share()
                 run_job_worker_slot(move js)
+            }
+            let upd_task = fork {
+                let us = upd_slot.share()
+                run_update_worker_slot(move us)
             }
 
             if remote_build && state.prefs.remote_access_enabled {
@@ -1839,6 +1921,8 @@ pub fn main() -> u8 {
                             s.settings.hostname_field = make_field(s.prefs.remote_access_hostname)
                             s.settings.control_url_field = make_field(s.prefs.remote_access_control_url)
                             s.settings.auth_key_field = make_field(keychain_read(TAILSCALE_AUTHKEY_ACCOUNT) ?? "")
+                            let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+                            s.updater.last_check_display = loyaltybase_core.format_relative_check_time(s.prefs.last_update_check_unix_secs, now_s)
                             if try_paired_devices(store) is .Some(ds) {
                                 s.paired_devices = move ds
                             }
@@ -1976,6 +2060,209 @@ pub fn main() -> u8 {
                                 s.pairing.remaining_secs = if rem < 0 { 0i64 } else { rem }
                             }
                         }
+                        .UpdateCheckNow => {
+                            s.updater.generation += 1
+                            let gen = s.updater.generation
+                            std.sync.Shared.with_mutex(active_upd_gen) { mut g => g = gen }
+                            s.updater.dismissed_for_session = false
+                            s.updater.popover_open = false
+                            s.updater.ui_state = .Checking { manual: true }
+                            let _ = upd_sink.try_send(.Check {
+                                generation: gen
+                                channel: s.prefs.update_channel
+                                manual: true
+                                current_version: loyaltybase_core.APP_VERSION
+                            })
+                            sync_status_bar(s, wake_write_raw)
+                        }
+                        .UpdateBackgroundTick => {
+                            let is_initial = !s.updater.initial_check_done
+                            s.updater.initial_check_done = true
+                            if s.prefs.update_automation == .Off { return }
+                            if !(s.updater.ui_state is .Idle) { return }
+                            let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+                            let due = is_initial || s.prefs.last_update_check_unix_secs <= 0 || (now_secs - s.prefs.last_update_check_unix_secs) >= UPDATE_CHECK_INTERVAL_SECS
+                            if !due { return }
+                            s.updater.generation += 1
+                            let gen = s.updater.generation
+                            std.sync.Shared.with_mutex(active_upd_gen) { mut g => g = gen }
+                            s.updater.ui_state = .Checking { manual: false }
+                            let _ = upd_sink.try_send(.Check {
+                                generation: gen
+                                channel: s.prefs.update_channel
+                                manual: false
+                                current_version: loyaltybase_core.APP_VERSION
+                            })
+                        }
+                        .UpdateNotFoundTimeoutTick => {
+                            if s.updater.ui_state is .NotFound { checked_at_ns } {
+                                let now_ns = std.sys.Clock.wall().ns
+                                if (now_ns - checked_at_ns) >= 5_000_000_000 {
+                                    s.updater.ui_state = .Idle
+                                    s.updater.popover_open = false
+                                    s.updater.dismissed_for_session = false
+                                    sync_status_bar(s, wake_write_raw)
+                                }
+                            }
+                        }
+                        .UpdateStartInstall => {
+                            s.updater.popover_open = false
+                            if !s.updater.target_status.can_self_update {
+                                if s.updater.ui_state.active_update() is .Some(upd) {
+                                    open_url_quiet(upd.html_url)
+                                } else {
+                                    open_url_quiet(loyaltybase_core.GITHUB_RELEASES_BASE_URL)
+                                }
+                                return
+                            }
+                            match s.updater.ui_state.clone() {
+                                .ReadyToInstall { update, cached_path } => {
+                                    s.updater.generation += 1
+                                    let gen = s.updater.generation
+                                    std.sync.Shared.with_mutex(active_upd_gen) { mut g => g = gen }
+                                    s.updater.dismissed_for_session = false
+                                    s.updater.ui_state = .Preparing {
+                                        update: update.clone()
+                                        detail: "Preparing LoyaltyBase ${update.version}…"
+                                    }
+                                    let _ = upd_sink.try_send(.PrepareAndInstall {
+                                        generation: gen
+                                        update: move update
+                                        cached_path: move cached_path
+                                        target_path: s.updater.target_status.target_path.clone()
+                                    })
+                                    sync_status_bar(s, wake_write_raw)
+                                }
+                                .UpdateAvailable { update } => {
+                                    s.updater.generation += 1
+                                    let gen = s.updater.generation
+                                    std.sync.Shared.with_mutex(active_upd_gen) { mut g => g = gen }
+                                    s.updater.dismissed_for_session = false
+                                    let total = update.asset.size_bytes
+                                    s.updater.ui_state = .Downloading {
+                                        update: update.clone()
+                                        downloaded_bytes: 0
+                                        total_bytes: total
+                                        auto_install: true
+                                    }
+                                    let _ = upd_sink.try_send(.Download {
+                                        generation: gen
+                                        update: move update
+                                        auto_install: true
+                                    })
+                                    sync_status_bar(s, wake_write_raw)
+                                }
+                                _ => ()
+                            }
+                        }
+                        .UpdateCancelActive => {
+                            s.updater.generation += 1
+                            let gen = s.updater.generation
+                            std.sync.Shared.with_mutex(active_upd_gen) { mut g => g = gen }
+                            s.updater.popover_open = false
+                            match s.updater.ui_state.clone() {
+                                .Checking { .. } => {
+                                    s.updater.ui_state = .Idle
+                                }
+                                .Downloading { update, .. } => {
+                                    s.updater.ui_state = .UpdateAvailable { update: move update }
+                                }
+                                _ => ()
+                            }
+                            sync_status_bar(s, wake_write_raw)
+                        }
+                        .UpdateSkipVersion => {
+                            if s.updater.ui_state.active_update() is .Some(upd) {
+                                s.prefs.skipped_update_version = upd.version.clone()
+                                save_preferences(s.app_dir, s.prefs)
+                            }
+                            s.updater.ui_state = .Idle
+                            s.updater.popover_open = false
+                            s.updater.dismissed_for_session = false
+                            sync_status_bar(s, wake_write_raw)
+                        }
+                        .UpdateRetry => {
+                            s.updater.popover_open = false
+                            match s.updater.ui_state.clone() {
+                                .Error { retry_update: .Some(upd), retry_cached_path: .Some(path), .. } if s.updater.target_status.can_self_update => {
+                                    s.updater.generation += 1
+                                    let gen = s.updater.generation
+                                    std.sync.Shared.with_mutex(active_upd_gen) { mut g => g = gen }
+                                    s.updater.ui_state = .Preparing {
+                                        update: upd.clone()
+                                        detail: "Preparing LoyaltyBase ${upd.version}…"
+                                    }
+                                    let _ = upd_sink.try_send(.PrepareAndInstall {
+                                        generation: gen
+                                        update: move upd
+                                        cached_path: move path
+                                        target_path: s.updater.target_status.target_path.clone()
+                                    })
+                                }
+                                .Error { retry_update: .Some(upd), .. } => {
+                                    s.updater.generation += 1
+                                    let gen = s.updater.generation
+                                    std.sync.Shared.with_mutex(active_upd_gen) { mut g => g = gen }
+                                    let total = upd.asset.size_bytes
+                                    s.updater.ui_state = .Downloading {
+                                        update: upd.clone()
+                                        downloaded_bytes: 0
+                                        total_bytes: total
+                                        auto_install: true
+                                    }
+                                    let _ = upd_sink.try_send(.Download {
+                                        generation: gen
+                                        update: move upd
+                                        auto_install: true
+                                    })
+                                }
+                                _ => {
+                                    cmds.send(Msg.UpdateCheckNow)
+                                }
+                            }
+                            sync_status_bar(s, wake_write_raw)
+                        }
+                        .UpdateOpenReleaseNotes => {
+                            s.updater.popover_open = false
+                            if s.updater.ui_state.active_update() is .Some(upd) {
+                                open_url_quiet(upd.html_url)
+                            } else {
+                                open_url_quiet(loyaltybase_core.GITHUB_RELEASES_BASE_URL)
+                            }
+                        }
+                        .UpdateSelectAutomation { mode } => {
+                            s.prefs.update_automation = mode
+                            save_preferences(s.app_dir, s.prefs)
+                            if mode == .Download {
+                                if s.updater.ui_state.clone() is .UpdateAvailable { update } {
+                                    s.updater.generation += 1
+                                    let gen = s.updater.generation
+                                    std.sync.Shared.with_mutex(active_upd_gen) { mut g => g = gen }
+                                    let total = update.asset.size_bytes
+                                    s.updater.ui_state = .Downloading {
+                                        update: update.clone()
+                                        downloaded_bytes: 0
+                                        total_bytes: total
+                                        auto_install: false
+                                    }
+                                    let _ = upd_sink.try_send(.Download {
+                                        generation: gen
+                                        update: move update
+                                        auto_install: false
+                                    })
+                                }
+                            }
+                        }
+                        .UpdateSelectChannel { channel } => {
+                            if s.prefs.update_channel != channel {
+                                s.prefs.update_channel = channel
+                                s.prefs.skipped_update_version = ""
+                                save_preferences(s.app_dir, s.prefs)
+                                if s.prefs.update_automation != .Off {
+                                    cmds.send(Msg.UpdateCheckNow)
+                                }
+                            }
+                        }
                         .WakeInbox => {
                             drain_pipe(wake_read_raw)
                             // 0. Sync system appearance for System theme mode
@@ -2009,6 +2296,16 @@ pub fn main() -> u8 {
                                         open_url_quiet("https://login.tailscale.com/admin/dns")
                                     }
                                     .Quit => cmds.quit()
+                                    .UpdateAction => {
+                                        s.main_open = true
+                                        loyaltybase_platform.activate_app()
+                                        if s.updater.ui_state.can_trigger_install() {
+                                            s.updater.dismissed_for_session = false
+                                            s.updater.popover_open = true
+                                        } else {
+                                            cmds.send(Msg.UpdateCheckNow)
+                                        }
+                                    }
                                 }
                             }
 
@@ -2105,6 +2402,143 @@ pub fn main() -> u8 {
                                                 }
                                             }
                                         }
+                                        .UpdateCheckFinished { generation, manual, checked_at_secs, update, error } => {
+                                            if generation == s.updater.generation {
+                                                if checked_at_secs > 0 {
+                                                    s.prefs.last_update_check_unix_secs = checked_at_secs
+                                                    s.updater.last_check_display = "Just now"
+                                                    save_preferences(s.app_dir, s.prefs)
+                                                }
+                                                if error is .Some(err) {
+                                                    if manual {
+                                                        s.updater.ui_state = .Error {
+                                                            message: move err
+                                                            retry_update: .None
+                                                            retry_cached_path: .None
+                                                        }
+                                                        s.updater.dismissed_for_session = false
+                                                    } else {
+                                                        s.updater.ui_state = .Idle
+                                                    }
+                                                } else if update is .Some(upd) {
+                                                    let is_skipped = !manual && !s.prefs.skipped_update_version.is_empty() && s.prefs.skipped_update_version == upd.version
+                                                    if is_skipped {
+                                                        s.updater.ui_state = .Idle
+                                                    } else if s.prefs.update_automation == .Download && s.updater.target_status.can_self_update {
+                                                        s.updater.generation += 1
+                                                        let dl_gen = s.updater.generation
+                                                        std.sync.Shared.with_mutex(active_upd_gen) { mut g => g = dl_gen }
+                                                        let total = upd.asset.size_bytes
+                                                        s.updater.dismissed_for_session = false
+                                                        s.updater.ui_state = .Downloading {
+                                                            update: upd.clone()
+                                                            downloaded_bytes: 0
+                                                            total_bytes: total
+                                                            auto_install: false
+                                                        }
+                                                        let _ = upd_sink.try_send(.Download {
+                                                            generation: dl_gen
+                                                            update: move upd
+                                                            auto_install: false
+                                                        })
+                                                    } else {
+                                                        s.updater.dismissed_for_session = false
+                                                        s.updater.ui_state = .UpdateAvailable { update: move upd }
+                                                    }
+                                                } else {
+                                                    if manual {
+                                                        s.updater.dismissed_for_session = false
+                                                        s.updater.ui_state = .NotFound { checked_at_ns: std.sys.Clock.wall().ns }
+                                                    } else {
+                                                        s.updater.ui_state = .Idle
+                                                    }
+                                                }
+                                                sync_status_bar(s, wake_write_raw)
+                                            }
+                                        }
+                                        .UpdateDownloadProgress { generation, downloaded_bytes, total_bytes } => {
+                                            if generation == s.updater.generation {
+                                                if s.updater.ui_state.clone() is .Downloading { update, auto_install, .. } {
+                                                    s.updater.ui_state = .Downloading {
+                                                        update: move update
+                                                        downloaded_bytes
+                                                        total_bytes
+                                                        auto_install
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .UpdateDownloadFinished { generation, update, auto_install, cached_path, cancelled, error } => {
+                                            if generation == s.updater.generation {
+                                                if cancelled {
+                                                    s.updater.ui_state = .UpdateAvailable { update: move update }
+                                                } else if error is .Some(err) {
+                                                    if auto_install {
+                                                        s.updater.ui_state = .Error {
+                                                            message: move err
+                                                            retry_update: .Some(move update)
+                                                            retry_cached_path: .None
+                                                        }
+                                                    } else {
+                                                        // Background pre-download failed quietly: keep UpdateAvailable pill so user can click to retry
+                                                        s.updater.ui_state = .UpdateAvailable { update: move update }
+                                                    }
+                                                } else if cached_path is .Some(path) {
+                                                    if auto_install {
+                                                        s.updater.generation += 1
+                                                        let inst_gen = s.updater.generation
+                                                        std.sync.Shared.with_mutex(active_upd_gen) { mut g => g = inst_gen }
+                                                        s.updater.ui_state = .Preparing {
+                                                            update: update.clone()
+                                                            detail: "Preparing LoyaltyBase ${update.version}…"
+                                                        }
+                                                        let _ = upd_sink.try_send(.PrepareAndInstall {
+                                                            generation: inst_gen
+                                                            update: move update
+                                                            cached_path: move path
+                                                            target_path: s.updater.target_status.target_path.clone()
+                                                        })
+                                                    } else {
+                                                        s.updater.dismissed_for_session = false
+                                                        s.updater.ui_state = .ReadyToInstall {
+                                                            update: move update
+                                                            cached_path: move path
+                                                        }
+                                                    }
+                                                }
+                                                sync_status_bar(s, wake_write_raw)
+                                            }
+                                        }
+                                        .UpdateStageStatus { generation, installing, detail } => {
+                                            if generation == s.updater.generation {
+                                                if s.updater.ui_state.active_update() is .Some(upd) {
+                                                    if installing {
+                                                        s.updater.ui_state = .Installing { update: move upd, detail: move detail }
+                                                    } else {
+                                                        s.updater.ui_state = .Preparing { update: move upd, detail: move detail }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .UpdateInstallFinished { generation, update, cached_path, relaunch_scheduled, cancelled, error } => {
+                                            if generation == s.updater.generation {
+                                                if relaunch_scheduled {
+                                                    cmds.quit()
+                                                } else if cancelled {
+                                                    s.updater.ui_state = .ReadyToInstall {
+                                                        update: move update
+                                                        cached_path: move cached_path
+                                                    }
+                                                } else {
+                                                    s.updater.ui_state = .Error {
+                                                        message: error ?? "Update installation failed."
+                                                        retry_update: .Some(move update)
+                                                        retry_cached_path: .Some(move cached_path)
+                                                    }
+                                                }
+                                                sync_status_bar(s, wake_write_raw)
+                                            }
+                                        }
                                     }
                                     .Err(_) => break
                                 }
@@ -2142,8 +2576,11 @@ pub fn main() -> u8 {
             sup.request_shutdown()
             let _ = job_sink.try_send(.Shutdown)
             std.sync.Sink.close(job_sink)
+            let _ = upd_sink.try_send(.Shutdown)
+            std.sync.Sink.close(upd_sink)
             std.tasks.Task.join_ok(move sup_task)
             std.tasks.Task.join_ok(move job_task)
+            std.tasks.Task.join_ok(move upd_task)
         }
         0
     }
