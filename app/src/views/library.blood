@@ -33,7 +33,7 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
 
     v.stack("lib_stack", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.col("lib_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            let modal_open = s.confirm_delete || s.print_dialog.open || (!std.os.macos() && s.settings.open) || (editor_uses_in_window_modal() && s.editor.open)
+            let modal_open = s.confirm_delete || s.print_dialog.open || s.triage_open || (!std.os.macos() && s.settings.open) || (editor_uses_in_window_modal() && s.editor.open)
             if !modal_open && s.updater.ui_state.can_trigger_install() {
                 let upd_mods = if std.os.macos() {
                     ui.Mods { shift: true, cmd: true }
@@ -55,15 +55,38 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                 let title_st = style_heading(mut v, theme)
                 v.text("app_title", "LoyaltyBase", title_st)
                 if s.remote_access_enabled_build {
-                    let (badge_lbl, tone) = match s.edge_status {
-                        .Running { .. } => ("Online", ui.kit.BadgeTone.Ok)
-                        .Starting => ("Starting…", ui.kit.BadgeTone.Accent)
-                        .NeedsLogin { .. } => ("Sign-In Needed", ui.kit.BadgeTone.Warn)
-                        .HttpsDisabled { .. } => ("HTTPS Off", ui.kit.BadgeTone.Warn)
-                        .Failed { .. } | .HelperMissing { .. } => ("Error", ui.kit.BadgeTone.Danger)
-                        .Stopped => ("Local", ui.kit.BadgeTone.Neutral)
+                    let (badge_lbl, tone) = match s.prefs.remote_access_mode {
+                        .Client => match s.client_status {
+                            .Online { .. } => ("Client: Synced", ui.kit.BadgeTone.Ok)
+                            .Syncing | .Pairing | .StartingTailscale => ("Client: Syncing…", ui.kit.BadgeTone.Accent)
+                            .TailscaleLoginRequired { .. } => ("Client: Sign-In", ui.kit.BadgeTone.Warn)
+                            .StormBackoff { .. } => ("Client: Backoff", ui.kit.BadgeTone.Warn)
+                            .Offline { .. } => ("Client: Offline", ui.kit.BadgeTone.Warn)
+                            .DeviceRevoked | .ServerMismatch | .Failed { .. } | .HelperMissing { .. } => ("Client: Error", ui.kit.BadgeTone.Danger)
+                            .Unpaired | .Stopped => ("Client: Unpaired", ui.kit.BadgeTone.Neutral)
+                        }
+                        .Server => match s.edge_status {
+                            .Running { .. } => match s.storm_metrics.state {
+                                .Normal => ("Online", ui.kit.BadgeTone.Ok)
+                                .Coalescing => ("Storm: Coalescing", ui.kit.BadgeTone.Accent)
+                                .Throttled => ("Storm: Throttling", ui.kit.BadgeTone.Warn)
+                                .Quarantined => ("Storm: Quarantined", ui.kit.BadgeTone.Danger)
+                            }
+                            .Starting => ("Starting…", ui.kit.BadgeTone.Accent)
+                            .NeedsLogin { .. } => ("Sign-In Needed", ui.kit.BadgeTone.Warn)
+                            .HttpsDisabled { .. } => ("HTTPS Off", ui.kit.BadgeTone.Warn)
+                            .Failed { .. } | .HelperMissing { .. } => ("Error", ui.kit.BadgeTone.Danger)
+                            .Stopped => ("Local", ui.kit.BadgeTone.Neutral)
+                        }
+                        .Off => match s.edge_status {
+                            .Running { .. } => ("Online", ui.kit.BadgeTone.Ok)
+                            _ => ("Local", ui.kit.BadgeTone.Neutral)
+                        }
                     }
                     ui.kit.badge(mut v, "srv_badge", badge_lbl, tone, theme)
+                }
+                if !s.sync_conflicts.is_empty() {
+                    ui.kit.button(mut v, "btn_triage", "Triage (${s.sync_conflicts.len()})", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, theme, Msg.OpenSyncTriage)
                 }
                 v.spacer("tb_sp", .Fill, .Fixed { pt: 1.0 })
 
@@ -459,6 +482,11 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
             }
+        }
+
+        // Duplicate Card & Conflict Triage Modal Overlay
+        if s.triage_open {
+            draw_sync_triage_modal(s, mut v)
         }
 
         // Linux / Omarchy In-Window Settings Modal Overlay (avoids separate tiled Hyprland window)

@@ -84,6 +84,28 @@ pub enum Msg {
     SettingsPickImageModel { idx: u64 }
     SettingsToggleDecisionRanking
     SettingsToggleRemoteAccess
+    SettingsSelectRemoteMode { mode: RemoteAccessMode }
+    SettingsSelectDuplicateResolution { policy: loyaltybase_core.DuplicateResolutionPolicy }
+    SettingsClientPairingInputChanged { change: ui.FieldChange }
+    SettingsClientPairConnect
+    SettingsClientSyncNow
+    SettingsClientRequestUnpair
+    SettingsClientConfirmUnpair
+    SettingsClientCancelUnpair
+    SettingsClientHostnameChanged { change: ui.FieldChange }
+    SettingsClientControlUrlChanged { change: ui.FieldChange }
+    SettingsClientAuthKeyChanged { change: ui.FieldChange }
+    SettingsClientSaveAuthKey
+    SettingsClientToggleSystemTailscale
+    SettingsClientApplyConnection
+    SettingsClientRequestSignOut
+    SettingsClientConfirmSignOut
+    SettingsClientCancelSignOut
+    SettingsClearStormQuarantine
+    OpenSyncTriage
+    CloseSyncTriage
+    ResolveSyncConflict { id: str, choice: loyaltybase_core.ConflictResolutionChoice }
+    ResolveAllSyncConflicts { choice: loyaltybase_core.ConflictResolutionChoice }
     SettingsToggleMenuBar
     SettingsHostnameChanged { change: ui.FieldChange }
     SettingsControlUrlChanged { change: ui.FieldChange }
@@ -385,6 +407,14 @@ pub struct SettingsWindowState {
     pub pending_revoke_id: Option<str> = .None
     pub pending_revoke_name: str = ""
     pub copied_endpoint: bool = false
+    pub client_pairing_field: ui.TextField = ui.TextField {}
+    pub client_pairing_error: Option<str> = .None
+    pub client_hostname_field: ui.TextField = ui.TextField {}
+    pub client_control_url_field: ui.TextField = ui.TextField {}
+    pub client_auth_key_field: ui.TextField = ui.TextField {}
+    pub client_auth_key_status: Option<str> = .None
+    pub confirm_unpair_client: bool = false
+    pub confirm_client_sign_out: bool = false
 }
 
 pub struct PairWindowState {
@@ -435,11 +465,17 @@ pub struct AppState {
     pub scroll_to_selected_card: bool = false
     pub retired_main_imgs: Vec<ui.ImageId> = []
 
-    // Remote Access live status
+    // Remote Access live status (Server & Client)
     pub edge_status: loyaltybase_server.EdgeStatus = .Stopped
     pub edge_error: Option<str> = .None
     pub paired_devices: Vec<loyaltybase_core.PairedDeviceSummaryDto> = []
     pub owner_login: Option<str> = .None
+    pub storm_metrics: loyaltybase_core.StormMetricsDto = loyaltybase_core.StormMetricsDto {}
+    pub client_status: loyaltybase_server.ClientSyncStatus = .Stopped
+    pub client_error: Option<str> = .None
+    pub client_profile: Option<loyaltybase_core.ClientSyncProfile> = .None
+    pub sync_conflicts: Vec<loyaltybase_core.SyncConflictRecord> = []
+    pub triage_open: bool = false
 
     // Sidebar drag-and-drop reorder state
     pub drag_card_id: Option<str> = .None

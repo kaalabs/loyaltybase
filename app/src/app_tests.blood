@@ -1066,3 +1066,135 @@ test "updater fetches releases, follows 302 redirect, verifies SHA-256, reuses c
         assert loyaltybase_core.sha256_hex_bytes(saved.view_of()) == good_sha
     }
 }
+
+test "tailscale client mode preferences, settings UI, and duplicate card triage modal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lb-cli-prefs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let p = AppPreferences.default()
+        assert p.remote_access_mode == .Off
+        assert p.client_duplicate_resolution == .ServerLeads
+        p.remote_access_mode = .Client
+        p.client_duplicate_resolution = .UserTriage
+        p.client_hostname = "arch-laptop"
+        p.client_control_url = "https://hs.example.com"
+        p.client_use_system_tailscale = true
+
+        save_preferences(tmp.path(), p)
+        let raw = std.sys.Fs.read_text(preferences_path(tmp.path()))?
+        assert decode_preferences_json(raw) == p
+
+        // Legacy prefs with remoteAccessEnabled=true and no remoteAccessMode upgrades cleanly to .Server
+        let legacy = decode_preferences_json("{\"remoteAccessEnabled\":true}")
+        assert legacy.remote_access_mode == .Server
+    }
+
+    // Headless UI test: Settings Remote Access tab (Off, Server with Storm panel, Client with Duplicate Resolution picker) + Triage Modal
+    let dto_local = loyaltybase_core.CardSyncDto {
+        id: "LOCAL-1"
+        program_name: "Albert Heijn"
+        member_name: "Client Member"
+        card_number: "2620123456789"
+        expiry_month: .None
+        expiry_year: .None
+        note: "Edited locally"
+        template: .Barcode
+        image_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        image_extension: "png"
+        image_byte_count: 100
+        created_at_ns: 1_700_000_000_000_000_000
+        updated_at_ns: 1_700_000_000_000_000_000
+        revision: 2
+        sort_order: .Some(0)
+    }
+    let dto_server = loyaltybase_core.CardSyncDto {
+        id: "SRV-1"
+        member_name: "Server Member"
+        note: "Edited on server"
+        revision: 4
+        ..dto_local.clone()
+    }
+    let conflict = loyaltybase_core.SyncConflictRecord {
+        id: "cf-LOCAL-1-SRV-1"
+        kind: .DuplicateCard
+        local_card_id: "LOCAL-1"
+        server_card_id: "SRV-1"
+        local_card: .Some(dto_local)
+        server_card: .Some(dto_server)
+        server_image_filename: ""
+        detected_at_ns: 1_700_000_000_000_000_000
+        reason: "Duplicate card exists on both devices."
+    }
+
+    let state = AppState {
+        prefs: AppPreferences {
+            remote_access_mode: .Server
+            remote_access_enabled: true
+            client_duplicate_resolution: .UserTriage
+            ..AppPreferences.default()
+        }
+        remote_access_enabled_build: true
+        storm_metrics: loyaltybase_core.StormMetricsDto {
+            state: .Coalescing
+            coalesced_broadcasts: 4
+            throttled_requests: 1
+            quarantined_clients: 1
+            oscillation_freezes: 1
+            active_frozen_cards: 1
+            deduped_noop_writes: 3
+            idempotent_batch_hits: 2
+        }
+        client_status: .Online { last_synced_ns: 1_700_000_000_000_000_000, revision: 9, storm_state: .Normal }
+        sync_conflicts: [conflict]
+        editor: EditorWindowState.new_empty()
+        camera: CameraWindowState {}
+        settings: SettingsWindowState { open: true, active_tab: 1 }
+        pairing: PairWindowState {
+            open: true
+            uri_string: "loyaltybase://pair?v=1&url=https%3A%2F%2Floyaltybase.tail.ts.net&code=abc&fp=11111111-2222-4333-8444-555555555555"
+            server_url: "https://loyaltybase.tail.ts.net"
+            remaining_secs: 200
+        }
+    }
+
+    // 1. Settings Server mode shows mode selector & Update Storm Resolution Protocol panel + Clear Quarantine button
+    let set_scene = ui.Scene.new<Msg>(620.0, 620.0)
+    let shell = ui.FakeShell {}
+    let _ = set_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_settings_window)
+    let set_col = ui.key("set_stack").child("set_root").child("set_scroll").child("set_col")
+    assert set_scene.rect_of(set_col.child("ra_mode_sec").child("ra_mode_seg")) is .Some(_)
+    assert set_scene.rect_of(set_col.child("storm_sec").child("storm_qrow").child("storm_clear")) is .Some(_)
+
+    // 2. Settings Client mode shows Duplicate Card Resolution picker & Review Conflicts button
+    state.prefs.remote_access_mode = .Client
+    set_scene.invalidate()
+    let _ = set_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_settings_window)
+    assert set_scene.rect_of(set_col.child("dup_sec").child("dup_res_seg")) is .Some(_)
+    assert set_scene.rect_of(set_col.child("dup_sec").child("dup_cf_row").child("b_open_triage")) is .Some(_)
+
+    // 3. Pair Device window renders Copy Pairing Link button
+    let pair_scene = ui.Scene.new<Msg>(440.0, 540.0)
+    let _ = pair_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_pair_device_window)
+    assert pair_scene.rect_of(ui.key("pair_root").child("pair_body").child("p_btns").child("p_copy")) is .Some(_)
+
+    // 4. Library window shows Triage (1) button, opens Triage modal with Keep Server / Keep Client / Keep Both, and closes on Escape
+    let lib_scene = ui.Scene.new<Msg>(900.0, 620.0)
+    let _ = lib_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    assert lib_scene.rect_of(ui.key("lib_stack").child("lib_root").child("toolbar").child("btn_triage")) is .Some(_)
+
+    assert apply_pure_ui_msg(mut state, .OpenSyncTriage) is .None
+    assert state.triage_open
+    lib_scene.invalidate()
+    let _ = lib_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    let cf_acts = ui.key("lib_stack").child("triage_backdrop").child("triage_frame").child("triage_scroll").child("triage_list").child("cf_card_0").child("cf_acts_0")
+    assert lib_scene.rect_of(cf_acts.child("cf_keep_srv_0")) is .Some(_)
+    assert lib_scene.rect_of(cf_acts.child("cf_keep_cli_0")) is .Some(_)
+    assert lib_scene.rect_of(cf_acts.child("cf_keep_both_0")) is .Some(_)
+
+    lib_scene.input_with(mut state, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw_library_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert !state.triage_open
+}

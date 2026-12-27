@@ -291,3 +291,312 @@ test "edge helper event parser and supervisor lifecycle with mock helper" {
         assert sup.status() == .Stopped
     }
 }
+
+priv fn make_test_draft(prog: str, mem: str, num: str, note: str) -> loyaltybase_core.CardDraft {
+    loyaltybase_core.CardDraft {
+        program_name: prog.clone()
+        member_name: mem.clone()
+        card_number: num.clone()
+        expiry_month: .None
+        expiry_year: .None
+        note: note.clone()
+        template: .Barcode
+    }
+}
+
+priv fn sample_png_color(r: u8, g: u8, b: u8) -> loyaltybase_core.PreparedImage {
+    let img = loyaltybase_core.RgbaImage.solid(12, 12, r, g, b, 255)
+    loyaltybase_core.PreparedImage { data: img.encode_png() ?? [], file_extension: "png" }
+}
+
+test "bidirectional desktop client sync across ServerLeads, ClientLeads, and UserTriage policies" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PosixServerFfi, http.DnsLookup, http.tls.Live, http.Client.Live } {
+        let srv_tmp = std.r#test.TempDir.with_prefix("lb-bi-srv")?
+        defer std.r#test.TempDir.close_quiet(move srv_tmp)
+        let cli_tmp = std.r#test.TempDir.with_prefix("lb-bi-cli")?
+        defer std.r#test.TempDir.close_quiet(move cli_tmp)
+
+        let srv_store = SharedCardStore.new(loyaltybase_core.CardStore.open(srv_tmp.path())?)
+        defer srv_store.release()
+        let cli_store = SharedCardStore.new(loyaltybase_core.CardStore.open(cli_tmp.path())?)
+        defer cli_store.release()
+
+        let srv_id = srv_store.with { mut st =>
+            st.set_owner_tailscale_login(.Some("remco@example.com"))?
+            let _ = st.save_with_prepared_image(make_test_draft("Albert Heijn", "ServerUser", "2620123456789", "Server note"), sample_png_color(10, 100, 220), .None)?
+            st.server_id()?
+        }?
+
+        // Client starts with a pre-existing DUPLICATE card (different UUID, same card number!) AND a unique card
+        let _ = cli_store.with { mut st =>
+            let _ = st.save_with_prepared_image(make_test_draft("Albert Heijn", "ClientUser", "2620123456789", "Client note"), sample_png_color(200, 50, 40), .None)?
+            let _ = st.save_with_prepared_image(make_test_draft("Decathlon", "ClientOnly", "998877665544", "Unique client card"), sample_png_color(30, 180, 90), .None)?
+        }?
+
+        let pairing = PairingManager.new()
+        defer pairing.release()
+        let bc = SyncEventBroadcaster.new()
+        defer bc.release()
+        let storm = UpdateStormController.new()
+        defer storm.release()
+        let mut_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move mut_flag)
+
+        let secret = "bi-sync-edge-secret"
+        let cfg = ServerConfiguration.new(secret, "2.5.0")
+        let pair = SharedHttpServer.bind_full(.Loopback { port: 0 }, srv_store, pairing, bc, storm, cfg, Option.None, mut_flag, -1)?
+        let BoundServerPair { handle: srv_handle, slot: srv_slot } = move pair
+        defer srv_handle.release()
+        defer release_server_slot(move srv_slot)
+        let port = match srv_handle.endpoint {
+            .Loopback { port } => port
+            .UnixSocket { .. } => 0u16
+        }
+
+        scope {
+            let srv_task = fork {
+                let s = srv_slot.share()
+                run_server_slot(move s)
+            }
+            defer {
+                srv_handle.signal_stop()
+                std.tasks.Task.join_ok(move srv_task)
+            }
+
+            let transport = ClientTransport.LoopbackTest {
+                port
+                edge_secret: secret.clone()
+                owner_login: "remco@example.com"
+                node_id: "desktop-client-node"
+            }
+
+            // 1. Pair desktop client
+            let sess = pairing.create_session()?
+            let uri = loyaltybase_core.PairingUri.new("https://loyaltybase.test.ts.net", sess.code, srv_id)?
+            let claimed = claim_pairing_via_transport(transport.clone(), uri, "Remco Linux", "linux")?
+            assert claimed.capabilities.contains("cards.write")
+            assert claimed.capabilities.contains("sync.storm_control")
+
+            cli_store.with { mut st =>
+                st.save_client_sync_profile(loyaltybase_core.ClientSyncProfile {
+                    server_url: "https://loyaltybase.test.ts.net"
+                    server_id: claimed.server_id.clone()
+                    device_id: claimed.device_id.clone()
+                    control_url: .None
+                    last_synced_revision: 0
+                    last_synced_at_ns: 0
+                })?
+            }?
+
+            // 2. Sync with UserTriage -> unique Decathlon card pushes to server, while duplicate Albert Heijn queues for triage!
+            let sum_triage = run_bidirectional_sync_once(cli_store, transport.clone(), claimed.device_token, .UserTriage)?
+            assert sum_triage.new_conflicts == 1
+            assert sum_triage.pushed_accepted == 1
+            let srv_cards_1 = srv_store.with { mut st => st.all_cards()? }?
+            assert srv_cards_1.len() == 2 // Albert Heijn (server) + Decathlon (pushed from client)
+            let conflicts = cli_store.with { mut st => st.pending_sync_conflicts()? }?
+            assert conflicts.len() == 1
+            assert conflicts[0].kind == .DuplicateCard
+
+            // 3. Resolve conflict with KeepBoth -> both Albert Heijn cards sync cleanly and next sync produces ZERO conflicts!
+            assert resolve_sync_conflict(cli_store, conflicts[0].id, .KeepBoth)?
+            let sum_after_both = run_bidirectional_sync_once(cli_store, transport.clone(), claimed.device_token, .UserTriage)?
+            assert sum_after_both.new_conflicts == 0
+            assert srv_store.with { mut st => st.all_cards()? }?.len() == 3
+            assert cli_store.with { mut st => st.all_cards()? }?.len() == 3
+            // Second sync stays quiet (no loop, no re-flagged conflict)
+            let sum_quiet = run_bidirectional_sync_once(cli_store, transport.clone(), claimed.device_token, .UserTriage)?
+            assert sum_quiet.new_conflicts == 0
+            assert sum_quiet.pushed_accepted == 0
+
+            // 4. Test ClientLeads on same-ID concurrent edit conflict
+            let dec_id = ""
+            let cli_cards_now = cli_store.with { mut st => st.all_cards()? }?
+            for c in cli_cards_now {
+                if c.program_name == "Decathlon" { dec_id = c.id.clone(); break }
+            }
+            assert !dec_id.is_empty()
+            let _ = srv_store.with { mut st => st.save_keeping_existing_image(make_test_draft("Decathlon", "ServerEdit", "998877665544", "Server edit"), dec_id, true)? }?
+            let _ = cli_store.with { mut st => st.save_keeping_existing_image(make_test_draft("Decathlon", "ClientWins", "998877665544", "Client edit"), dec_id, true)? }?
+            let _ = run_bidirectional_sync_once(cli_store, transport.clone(), claimed.device_token, .ClientLeads)?
+            let srv_dec = srv_store.with { mut st => st.card_by_id(dec_id)? }?
+            assert srv_dec is .Some(_)
+            if srv_dec is .Some(c) {
+                assert c.member_name == "ClientWins"
+            }
+
+            // 5. Test ServerLeads on same-ID concurrent edit conflict
+            let _ = srv_store.with { mut st => st.save_keeping_existing_image(make_test_draft("Decathlon", "ServerWins", "998877665544", "Server authoritative"), dec_id, true)? }?
+            let _ = cli_store.with { mut st => st.save_keeping_existing_image(make_test_draft("Decathlon", "ClientLoses", "998877665544", "Local"), dec_id, true)? }?
+            let _ = run_bidirectional_sync_once(cli_store, transport.clone(), claimed.device_token, .ServerLeads)?
+            let cli_dec = cli_store.with { mut st => st.card_by_id(dec_id)? }?
+            assert cli_dec is .Some(_)
+            if cli_dec is .Some(c) {
+                assert c.member_name == "ServerWins"
+            }
+
+            // 6. Test client delete pushes tombstone to server
+            let _ = cli_store.with { mut st => st.delete_cards([dec_id.clone()])? }?
+            let _ = run_bidirectional_sync_once(cli_store, transport, claimed.device_token, .ClientLeads)?
+            assert srv_store.with { mut st => st.card_by_id(dec_id)? }? is .None
+        }
+    }
+}
+
+test "update storm resolution protocol: coalescing, batch idempotency, rate limit, quarantine, and oscillation freeze" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PosixServerFfi, http.DnsLookup, http.tls.Live, http.Client.Live } {
+        // 1. Unit-test UpdateStormController state machine deterministically
+        let cfg = StormConfig {
+            coalesce_burst_threshold: 2
+            coalesce_detect_window_ns: 1_000_000_000
+            coalesce_flush_window_ns: 500_000_000
+            per_device_window_ns: 10_000_000_000
+            per_device_max_pushes: 3
+            global_max_pushes: 20
+            throttle_backoff_ms: 1_500
+            quarantine_violation_threshold: 2
+            quarantine_base_duration_ns: 10_000_000_000
+            quarantine_max_duration_ns: 60_000_000_000
+            oscillation_window_ns: 10_000_000_000
+            oscillation_max_writes: 4
+            oscillation_freeze_ns: 10_000_000_000
+            batch_cache_ttl_ns: 60_000_000_000
+            batch_cache_max_entries: 32
+        }
+        let ctrl = UpdateStormController.new(cfg)
+        defer ctrl.release()
+
+        let t0: i64 = 100_000_000_000
+        // Burst broadcast coalescing: 1st immediate, 2nd+3rd coalesced into 1 flush!
+        assert ctrl.plan_revision_broadcast(1, .Some("DEV-A"), t0) is .Immediate { .. }
+        assert ctrl.plan_revision_broadcast(2, .Some("DEV-A"), t0 + 10_000_000) is .Coalesced { .. }
+        assert ctrl.plan_revision_broadcast(3, .Some("DEV-B"), t0 + 20_000_000) is .Coalesced { .. }
+        assert ctrl.poll_pending_flush(3, t0 + 100_000_000).revision is .None
+        let flushed = ctrl.poll_pending_flush(3, t0 + 600_000_000)
+        assert flushed.revision is .Some((3, .None, _))
+
+        // Rate limit -> Throttle -> Quarantine for DEV-A, while DEV-B stays Allowed!
+        assert ctrl.evaluate_push("DEV-A", ["c1"], 3, t0) is .Allowed { .. }
+        assert ctrl.evaluate_push("DEV-A", ["c1"], 3, t0 + 1_000) is .Allowed { .. }
+        assert ctrl.evaluate_push("DEV-A", ["c1"], 3, t0 + 2_000) is .Allowed { .. }
+        // 4th push -> Throttled (violation 1)
+        assert ctrl.evaluate_push("DEV-A", ["c1"], 3, t0 + 3_000) is .Throttled { .. }
+        // 5th push -> Quarantined (violation 2)
+        assert ctrl.evaluate_push("DEV-A", ["c1"], 3, t0 + 4_000) is .Quarantined { .. }
+        // Healthy peer DEV-B is NOT blocked!
+        assert ctrl.evaluate_push("DEV-B", ["c2"], 3, t0 + 5_000) is .Allowed { .. }
+
+        // Per-card oscillation freeze across two clients fighting over "card-hot"
+        assert !ctrl.record_card_write("DEV-B", "card-hot", "hash-1", t0 + 10_000)
+        assert !ctrl.record_card_write("DEV-C", "card-hot", "hash-2", t0 + 20_000)
+        assert !ctrl.record_card_write("DEV-B", "card-hot", "hash-1", t0 + 30_000)
+        assert ctrl.record_card_write("DEV-C", "card-hot", "hash-2", t0 + 40_000)
+        let after_freeze = ctrl.evaluate_push("DEV-B", ["card-hot"], 4, t0 + 50_000)
+        assert after_freeze is .Allowed { .. }
+        if after_freeze is .Allowed { frozen_card_ids, .. } {
+            assert frozen_card_ids.contains("card-hot")
+        }
+
+        let m = ctrl.metrics(t0 + 60_000)
+        assert m.coalesced_broadcasts == 2
+        assert m.throttled_requests == 2
+        assert m.quarantined_clients == 1
+        assert m.oscillation_freezes == 1
+        assert m.active_frozen_cards == 1
+
+        // Admin clear_quarantine resets cleanly
+        ctrl.clear_quarantine()
+        assert ctrl.evaluate_push("DEV-A", ["card-hot"], 4, t0 + 70_000) is .Allowed { .. }
+
+        // 2. End-to-end HTTP 429 storm backoff + idempotent batchID + echo suppression over live BoundHttpServer
+        let srv_tmp = std.r#test.TempDir.with_prefix("lb-storm-srv")?
+        defer std.r#test.TempDir.close_quiet(move srv_tmp)
+        let srv_store = SharedCardStore.new(loyaltybase_core.CardStore.open(srv_tmp.path())?)
+        defer srv_store.release()
+        let (card_id, dev_tok) = srv_store.with { mut st =>
+            st.set_owner_tailscale_login(.Some("remco@example.com"))?
+            let (cid, _) = st.save_with_prepared_image(make_test_draft("IKEA", "Remco", "777788889999", "Init"), sample_png_color(0, 80, 170), .None)?
+            let _ = st.register_paired_device("StormClient", "macos", "remco@example.com", "node-s", "storm-bearer-tok")?
+            (move cid, "storm-bearer-tok")
+        }?
+
+        let tight_storm = UpdateStormController.new(StormConfig {
+            per_device_max_pushes: 2
+            quarantine_violation_threshold: 2
+            throttle_backoff_ms: 1_500
+            ..StormConfig {}
+        })
+        defer tight_storm.release()
+        let pairing = PairingManager.new()
+        defer pairing.release()
+        let bc = SyncEventBroadcaster.new()
+        defer bc.release()
+        let mut_flag = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move mut_flag)
+
+        let secret = "storm-edge-sec"
+        let pair = SharedHttpServer.bind_full(.Loopback { port: 0 }, srv_store, pairing, bc, tight_storm, ServerConfiguration.new(secret, "2.5.0"), Option.None, mut_flag, -1)?
+        let BoundServerPair { handle: srv_handle, slot: srv_slot } = move pair
+        defer srv_handle.release()
+        defer release_server_slot(move srv_slot)
+        let port = match srv_handle.endpoint {
+            .Loopback { port } => port
+            .UnixSocket { .. } => 0u16
+        }
+
+        scope {
+            let srv_task = fork {
+                let s = srv_slot.share()
+                run_server_slot(move s)
+            }
+            defer {
+                srv_handle.signal_stop()
+                std.tasks.Task.join_ok(move srv_task)
+            }
+
+            let transport = ClientTransport.LoopbackTest {
+                port
+                edge_secret: secret.clone()
+                owner_login: "remco@example.com"
+                node_id: "node-s"
+            }
+
+            let card_dto = srv_store.with { mut st => st.card_by_id(card_id)? }?
+            assert card_dto is .Some(_)
+            let .Some(base_card) = move card_dto else { return }
+            let dto = base_card.sync_dto()
+
+            // Push same batchID twice -> 2nd hits idempotent cache without counting against rate limit!
+            let same_batch = loyaltybase_core.encode_sync_push_request_json(loyaltybase_core.SyncPushRequestDto {
+                client_id: "StormClient"
+                batch_id: "IDEMP-1"
+                base_revision: 1
+                resolution_policy: .ClientLeads
+                upserts: [loyaltybase_core.SyncCardUpsertDto { card: dto.clone(), base_revision: 1, force: true }]
+                deletes: []
+            })
+            let r1 = client_http_exchange(transport.clone(), "POST", "/api/v1/sync/push", [("Authorization", "Bearer $dev_tok"), ("Content-Type", "application/json")], std.bytes.of_str(same_batch.clone()))?
+            assert r1.status == 200
+            let r1_dup = client_http_exchange(transport.clone(), "POST", "/api/v1/sync/push", [("Authorization", "Bearer $dev_tok"), ("Content-Type", "application/json")], std.bytes.of_str(same_batch))?
+            assert r1_dup.status == 200
+            assert tight_storm.metrics(std.sys.Clock.wall().ns).idempotent_batch_hits == 1
+            // No-op write did not bump revision!
+            assert srv_store.with { mut st => st.latest_revision()? }? == 1
+
+            // 2nd distinct push allowed, 3rd push hits HTTP 429 Throttled with Retry-After + X-LB-Storm-State!
+            let b2 = loyaltybase_core.encode_sync_push_request_json(loyaltybase_core.SyncPushRequestDto {
+                client_id: "StormClient", batch_id: "B-2", base_revision: 1, resolution_policy: .ClientLeads, upserts: [], deletes: []
+            })
+            let r2 = client_http_exchange(transport.clone(), "POST", "/api/v1/sync/push", [("Authorization", "Bearer $dev_tok"), ("Content-Type", "application/json")], std.bytes.of_str(b2))?
+            assert r2.status == 200
+
+            let b3 = loyaltybase_core.encode_sync_push_request_json(loyaltybase_core.SyncPushRequestDto {
+                client_id: "StormClient", batch_id: "B-3", base_revision: 1, resolution_policy: .ClientLeads, upserts: [], deletes: []
+            })
+            let r3 = client_http_exchange(transport, "POST", "/api/v1/sync/push", [("Authorization", "Bearer $dev_tok"), ("Content-Type", "application/json")], std.bytes.of_str(b3))?
+            assert r3.status == 429
+            assert r3.header("x-lb-storm-state") == .Some("throttled")
+            assert r3.header("retry-after") is .Some(_)
+        }
+    }
+}

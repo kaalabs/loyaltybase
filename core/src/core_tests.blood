@@ -107,3 +107,82 @@ test "sync protocol sha256, json wire encoding, and pairing uri round-trip" {
     assert info_json.contains("\"latestRevision\":7")
     assert info_json.contains("\"protocolVersion\":1")
 }
+
+test "duplicate card matching, content hashing, and bidirectional push JSON roundtrip" {
+    assert DuplicateResolutionPolicy.from_wire_str("server_leads") == .ServerLeads
+    assert DuplicateResolutionPolicy.from_wire_str("client_leads") == .ClientLeads
+    assert DuplicateResolutionPolicy.from_wire_str("user_triage") == .UserTriage
+    assert DuplicateResolutionPolicy.from_segment_index(DuplicateResolutionPolicy.ClientLeads.segment_index()) == .ClientLeads
+    assert StormState.from_wire_str("coalescing") == .Coalescing
+    assert StormState.from_wire_str("throttled") == .Throttled
+    assert StormState.from_wire_str("quarantined") == .Quarantined
+
+    let card_a = CardSyncDto {
+        id: "AAAA-1"
+        program_name: "Albert Heijn"
+        member_name: "Remco"
+        card_number: "2620-1234-56789"
+        expiry_month: .Some(12)
+        expiry_year: .Some(2028)
+        note: "Main"
+        template: .Barcode
+        image_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        image_extension: "png"
+        image_byte_count: 100
+        created_at_ns: 1_700_000_000_000_000_000
+        updated_at_ns: 1_700_000_000_000_000_000
+        revision: 1
+        sort_order: .Some(0)
+    }
+    let card_b = CardSyncDto {
+        id: "BBBB-2"
+        program_name: "albert   heijn "
+        card_number: "2620 1234 56789"
+        ..card_a.clone()
+    }
+    let card_diff_num = CardSyncDto {
+        id: "CCCC-3"
+        card_number: "2620 9999 00001"
+        ..card_a.clone()
+    }
+    let short_gym = CardSyncDto { id: "S-1", program_name: "Local Gym", card_number: "42", ..card_a.clone() }
+    let short_cafe = CardSyncDto { id: "S-2", program_name: "Coffee Club", card_number: "42", ..card_a.clone() }
+
+    assert cards_are_duplicate_candidates(card_a, card_b)
+    assert !cards_are_duplicate_candidates(card_a, card_a)
+    assert !cards_are_duplicate_candidates(card_a, card_diff_num)
+    assert !cards_are_duplicate_candidates(short_gym, short_cafe)
+
+    let push_req = SyncPushRequestDto {
+        client_id: "DEV-1"
+        batch_id: "BATCH-42"
+        base_revision: 5
+        resolution_policy: .UserTriage
+        upserts: [SyncCardUpsertDto { card: card_a.clone(), base_revision: 4, force: false, replaces_duplicate_id: .Some("SRV-1"), keep_both_with_ids: ["KEEP-1"] }]
+        deletes: [SyncCardDeleteDto { id: "DEL-1", deleted_at_ns: 1_700_000_000_000_000_000, base_revision: 3, force: true }]
+    }
+    let enc_req = encode_sync_push_request_json(push_req)
+    let dec_req = decode_sync_push_request_json(std.bytes.of_str(enc_req))?
+    assert dec_req.client_id == "DEV-1"
+    assert dec_req.batch_id == "BATCH-42"
+    assert dec_req.resolution_policy == .UserTriage
+    assert dec_req.upserts.len() == 1
+    assert dec_req.upserts[0].replaces_duplicate_id == .Some("SRV-1")
+    assert dec_req.upserts[0].keep_both_with_ids == ["KEEP-1"]
+    assert dec_req.deletes.len() == 1 && dec_req.deletes[0].force
+
+    let push_resp = SyncPushResponseDto {
+        server_id: "SRV-UUID"
+        latest_revision: 9
+        accepted: [SyncPushAcceptedDto { local_card_id: "AAAA-1", canonical_card_id: "SRV-1", revision: 9, was_noop: false }]
+        conflicts: [SyncPushConflictDto { kind: .DuplicateCard, local_card_id: "L-1", server_card_id: "S-1", server_card: .Some(card_a), server_deleted: false, reason: "Duplicate" }]
+        missing_images: ["bbbb"]
+        storm: StormDirectiveDto { state: .Coalescing, retry_after_ms: 500, coalesce_window_ms: 750, recommended_min_interval_ms: 1500, server_revision: 9 }
+    }
+    let enc_resp = encode_sync_push_response_json(push_resp)
+    let dec_resp = decode_sync_push_response_json(std.bytes.of_str(enc_resp))?
+    assert dec_resp.latest_revision == 9
+    assert dec_resp.accepted.len() == 1 && dec_resp.accepted[0].canonical_card_id == "SRV-1"
+    assert dec_resp.conflicts.len() == 1 && dec_resp.conflicts[0].kind == .DuplicateCard
+    assert dec_resp.storm.state == .Coalescing
+}

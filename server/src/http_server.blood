@@ -42,7 +42,7 @@ pub fn ServerConfiguration.new(edge_secret: str, server_version: str) -> ServerC
     ServerConfiguration {
         edge_secret: edge_secret.clone()
         server_version: server_version.clone()
-        capabilities: loyaltybase_core.sync_default_capabilities()
+        capabilities: loyaltybase_core.sync_read_write_capabilities()
         sse_keepalive_ns: 25_000_000_000
     }
 }
@@ -79,28 +79,58 @@ priv struct TrustedEdgeIdentity {
 pub linear struct LoyaltyBaseRouter {
     pub store: SharedCardStore
     pub pairing: PairingManager
+    pub broadcaster: SyncEventBroadcaster
+    pub storm: UpdateStormController
     pub config: std.sync.Shared<std.sync.Mutex<ServerConfiguration>>
     pub paired_sink: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<loyaltybase_core.PairedDeviceSummaryDto>>>>
+    pub remote_mutation_flag: std.sync.Shared<std.sync.Atomic<bool>>
+    pub wake_fd: i32
 }
 
 pub fn LoyaltyBaseRouter.share(r: LoyaltyBaseRouter) -> LoyaltyBaseRouter {
     LoyaltyBaseRouter {
         store: r.store.share()
         pairing: r.pairing.share()
+        broadcaster: r.broadcaster.share()
+        storm: r.storm.share()
         config: r.config.share()
         paired_sink: r.paired_sink.share()
+        remote_mutation_flag: r.remote_mutation_flag.share()
+        wake_fd: r.wake_fd
     }
 }
 
 pub fn LoyaltyBaseRouter.release(move r: LoyaltyBaseRouter) needs { std.sys.Fs } {
-    let LoyaltyBaseRouter { store, pairing, config, paired_sink } = move r
+    let LoyaltyBaseRouter { store, pairing, broadcaster, storm, config, paired_sink, remote_mutation_flag, wake_fd: _ } = move r
     store.release()
     pairing.release()
+    broadcaster.release()
+    storm.release()
     std.sync.Shared.release_mutex(move config)
     std.sync.Shared.release_mutex_with(move paired_sink) { move opt =>
         match move opt {
             .Some(s) => std.sync.Sink.release(move s)
             .None => ()
+        }
+    }
+    std.sync.Shared.release_atomic(move remote_mutation_flag)
+}
+
+pub fn dispatch_storm_revision_broadcast(
+    storm: UpdateStormController,
+    broadcaster: SyncEventBroadcaster,
+    revision: i64,
+    origin_device_id: Option<str>,
+    now_ns: i64
+) {
+    match storm.plan_revision_broadcast(revision, origin_device_id, now_ns) {
+        .Immediate { revision: rev, origin_device_id: orig, storm_state } => {
+            broadcaster.broadcast_with_origin(rev, orig, storm_state)
+        }
+        .Coalesced { advisory } => {
+            if advisory is .Some(dir) {
+                broadcaster.broadcast_storm(dir)
+            }
         }
     }
 }
@@ -216,7 +246,175 @@ priv fn handle_pair_claim(r: LoyaltyBaseRouter, req: HttpRequest, id: TrustedEdg
     HttpResponse.json(200, loyaltybase_core.encode_pair_claim_response_json(dto), [("Cache-Control", "no-store")])
 }
 
-pub fn LoyaltyBaseRouter.route(r: LoyaltyBaseRouter, req: HttpRequest) -> RouteOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn handle_sync_push(
+    r: LoyaltyBaseRouter,
+    req: HttpRequest,
+    authed_device: loyaltybase_core.PairedDeviceSummaryDto
+) -> HttpResponse needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let push_req = try {
+        loyaltybase_core.decode_sync_push_request_json(req.body)?
+    } catch {
+        std.json.Bad { .. } => return HttpResponse.error(400, "invalid_json", "Invalid sync push payload.")
+    }
+
+    let now_ns = std.sys.Clock.wall().ns
+    let dev_id = authed_device.id.clone()
+
+    // 1. Idempotent batch replay check: retries of an already-applied batch return cached result without amplification
+    if !push_req.batch_id.trim().is_empty() {
+        if r.storm.lookup_idempotent_batch(dev_id, push_req.batch_id, now_ns) is .Some(cached) {
+            return HttpResponse.json(200, loyaltybase_core.encode_sync_push_response_json(cached), storm_response_headers(cached.storm))
+        }
+    }
+
+    let latest_before_res: Result<i64, loyaltybase_core.CardStoreError> = try {
+        Result.Ok(r.store.with { mut st => st.latest_revision()? }?)
+    } catch { ce => Result.Err(move ce) }
+    let latest_before = match latest_before_res {
+        .Ok(v) => v
+        .Err(_) => return HttpResponse.error(500, "internal_error", "Could not read server revision.")
+    }
+
+    // 2. Update Storm Resolution Protocol admission check (rate limits, quarantine, per-card oscillation freeze)
+    let touched_ids: Vec<str> = []
+    for u in push_req.upserts {
+        touched_ids.push(u.card.id.clone())
+        if u.replaces_duplicate_id is .Some(rid) && !rid.trim().is_empty() {
+            touched_ids.push(rid.trim())
+        }
+    }
+    for d in push_req.deletes {
+        touched_ids.push(d.id.clone())
+    }
+
+    let (storm_dir, frozen_ids) = match r.storm.evaluate_push(dev_id, touched_ids.view_of(), latest_before, now_ns) {
+        .Allowed { directive, frozen_card_ids } => (directive, move frozen_card_ids)
+        .Throttled { directive, code, message } => {
+            r.broadcaster.broadcast_storm(directive)
+            return HttpResponse.storm_error(429, code, message, directive)
+        }
+        .Quarantined { directive, code, message } => {
+            r.broadcaster.broadcast_storm(directive)
+            return HttpResponse.storm_error(429, code, message, directive)
+        }
+    }
+
+    // 3. Apply upserts & deletes with duplicate resolution policy and storm oscillation freeze enforcement
+    let accepted: Vec<loyaltybase_core.SyncPushAcceptedDto> = []
+    let conflicts: Vec<loyaltybase_core.SyncPushConflictDto> = []
+    let missing_images: Vec<str> = []
+    let mutated_any = false
+    let mut_records: Vec<(str, str)> = []
+    let noop_count: u64 = 0
+
+    let apply_res: Result<(str, i64), loyaltybase_core.CardStoreError> = try {
+        let pair = r.store.with { mut st =>
+            for u in push_req.upserts {
+                let target_frozen = frozen_ids.contains(u.card.id) || (match u.replaces_duplicate_id {
+                    .Some(rid) => frozen_ids.contains(rid)
+                    .None => false
+                })
+                match st.apply_client_upsert(u.clone(), push_req.resolution_policy, target_frozen)? {
+                    .Accepted { local_card_id, canonical_card_id, revision, was_noop } => {
+                        if was_noop {
+                            noop_count += 1
+                        } else {
+                            mutated_any = true
+                            mut_records.push((canonical_card_id.clone(), loyaltybase_core.card_content_hash(u.card)))
+                        }
+                        accepted.push(loyaltybase_core.SyncPushAcceptedDto {
+                            local_card_id: move local_card_id
+                            canonical_card_id: move canonical_card_id
+                            revision
+                            was_noop
+                        })
+                    }
+                    .Conflict { conflict } => {
+                        conflicts.push(move conflict)
+                    }
+                    .MissingImage { sha256 } => {
+                        if !sha256.is_empty() && !missing_images.contains(sha256) {
+                            missing_images.push(move sha256)
+                        }
+                    }
+                }
+            }
+            for d in push_req.deletes {
+                let target_frozen = frozen_ids.contains(d.id)
+                match st.apply_client_delete(d.clone(), push_req.resolution_policy, target_frozen)? {
+                    .Accepted { card_id, revision, was_noop } => {
+                        if was_noop {
+                            noop_count += 1
+                        } else {
+                            mutated_any = true
+                            mut_records.push((card_id.clone(), "DELETED"))
+                        }
+                        accepted.push(loyaltybase_core.SyncPushAcceptedDto {
+                            local_card_id: card_id.clone()
+                            canonical_card_id: move card_id
+                            revision
+                            was_noop
+                        })
+                    }
+                    .Conflict { conflict } => {
+                        conflicts.push(move conflict)
+                    }
+                }
+            }
+            (st.server_id()?, st.latest_revision()?)
+        }?
+        Result.Ok(move pair)
+    } catch {
+        ce => Result.Err(move ce)
+    }
+
+    let (srv_id, latest_after) = match move apply_res {
+        .Ok(p) => p
+        .Err(.InvalidDraft { message }) => return HttpResponse.error(400, "invalid_card", message)
+        .Err(_) => return HttpResponse.error(500, "internal_error", "Could not apply sync mutations.")
+    }
+
+    for _ in 0..noop_count {
+        r.storm.record_noop_write()
+    }
+    let newly_frozen = false
+    for rec in mut_records {
+        if r.storm.record_card_write(dev_id, rec.0, rec.1, now_ns) {
+            newly_frozen = true
+        }
+    }
+
+    let final_storm = r.storm.current_directive(latest_after, now_ns)
+    if newly_frozen {
+        r.broadcaster.broadcast_storm(final_storm)
+    }
+
+    if mutated_any {
+        dispatch_storm_revision_broadcast(r.storm, r.broadcaster, latest_after, .Some(dev_id.clone()), now_ns)
+        std.sync.Shared.with(r.remote_mutation_flag) { a => a.store(true, .Release) }
+        if r.wake_fd >= 0 {
+            let b: Vec<u8> = [1]
+            let _: Result<(), std.os.Errno> = try { Result.Ok(std.os.write_raw_all(r.wake_fd, b)?) } catch { e => Result.Err(e) }
+        }
+    }
+
+    let resp = loyaltybase_core.SyncPushResponseDto {
+        server_id: move srv_id
+        latest_revision: latest_after
+        accepted: move accepted
+        conflicts: move conflicts
+        missing_images: move missing_images
+        storm: final_storm
+    }
+    // Only cache batch when no images were missing (so client can upload images and retry with same batchID)
+    if resp.missing_images.is_empty() && !push_req.batch_id.trim().is_empty() {
+        r.storm.store_idempotent_batch(dev_id, push_req.batch_id, resp.clone(), now_ns)
+    }
+    let _ = storm_dir
+    HttpResponse.json(200, loyaltybase_core.encode_sync_push_response_json(resp), storm_response_headers(final_storm))
+}
+
+pub fn LoyaltyBaseRouter.route(r: LoyaltyBaseRouter, req: HttpRequest) -> RouteOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let .Some(identity) = authenticate_edge(r, req) else {
         return .Response { response: HttpResponse.error(403, "forbidden", "Forbidden.") }
     }
@@ -254,9 +452,20 @@ pub fn LoyaltyBaseRouter.route(r: LoyaltyBaseRouter, req: HttpRequest) -> RouteO
             Result.Ok(r.store.with { mut st => st.server_info(cfg.server_version, cfg.capabilities.clone())? }?)
         } catch { ce => Result.Err(move ce) }
         return match move info_res {
-            .Ok(info) => .Response { response: HttpResponse.json(200, loyaltybase_core.encode_server_info_json(info), [("Cache-Control", "no-store")]) }
+            .Ok(info) => {
+                let now_ns = std.sys.Clock.wall().ns
+                let dir = r.storm.current_directive(info.latest_revision, now_ns)
+                .Response { response: HttpResponse.json(200, loyaltybase_core.encode_server_info_json(info), storm_response_headers(dir)) }
+            }
             .Err(_) => .Response { response: HttpResponse.error(500, "internal_error", "Could not load server info.") }
         }
+    }
+
+    if req.path == "/api/v1/sync/push" {
+        if req.method != "POST" {
+            return .Response { response: HttpResponse.error(405, "method_not_allowed", "Method not allowed.") }
+        }
+        return .Response { response: handle_sync_push(r, req, authed_device) }
     }
 
     if req.path == "/api/v1/changes" {
@@ -320,13 +529,30 @@ pub fn LoyaltyBaseRouter.route(r: LoyaltyBaseRouter, req: HttpRequest) -> RouteO
     }
 
     if req.path.starts_with("/api/v1/images/") {
-        if req.method != "GET" {
-            return .Response { response: HttpResponse.error(405, "method_not_allowed", "Method not allowed.") }
-        }
         let rem_v: view str = req.path[15..req.path.len()]
         let sha = rem_v.to_owned()
         if sha.is_empty() || sha.contains("/") {
             return .Response { response: HttpResponse.error(404, "not_found", "Image not found.") }
+        }
+        if req.method == "PUT" {
+            if req.body.is_empty() {
+                return .Response { response: HttpResponse.error(400, "empty_image", "Image body cannot be empty.") }
+            }
+            let ext_hdr = req.header("x-lb-image-extension") ?? "png"
+            let put_res: Result<(str, str, i64), loyaltybase_core.CardStoreError> = try {
+                Result.Ok(r.store.with { mut st => st.store_image_blob(sha, ext_hdr, req.body)? }?)
+            } catch { ce => Result.Err(move ce) }
+            return match move put_res {
+                .Ok((norm_sha, ext, bcount)) => {
+                    let body = "{\"sha256\":\"$norm_sha\",\"extension\":\"$ext\",\"byteCount\":$bcount}"
+                    .Response { response: HttpResponse.json(200, body, [("Cache-Control", "no-store")]) }
+                }
+                .Err(.InvalidDraft { message }) => .Response { response: HttpResponse.error(400, "invalid_image", message) }
+                .Err(_) => .Response { response: HttpResponse.error(500, "internal_error", "Could not store image.") }
+            }
+        }
+        if req.method != "GET" {
+            return .Response { response: HttpResponse.error(405, "method_not_allowed", "Method not allowed.") }
         }
         let img_res: Result<Option<(Vec<u8>, str)>, loyaltybase_core.CardStoreError> = try {
             Result.Ok(r.store.with { mut st => st.image_data_for_sha256(sha)? }?)
@@ -423,8 +649,14 @@ priv fn handle_client_fd(
             let safe_ka = if keepalive_ns < 50_000_000 { 50_000_000u64 } else { keepalive_ns }
             while !is_flag_set(stop) {
                 match ch.recv_timeout(safe_ka) {
-                    .Ok(.Revision { revision }) => {
-                        let ev = "event: revision\ndata: ${loyaltybase_core.encode_revision_event_json(revision)}\n\n"
+                    .Ok(.Revision { revision, origin_device_id, storm_state }) => {
+                        let ev_dto = loyaltybase_core.RevisionEventDto { revision, origin_device_id, storm_state }
+                        let ev = "event: revision\ndata: ${loyaltybase_core.encode_revision_event_with_meta_json(ev_dto)}\n\n"
+                        let sent = try { std.os.write_all(fd, std.bytes.of_str(ev))?; true } catch { std.os.Errno { .. } => false }
+                        if !sent { break }
+                    }
+                    .Ok(.StormAdvisory { directive }) => {
+                        let ev = "event: storm\ndata: ${loyaltybase_core.encode_storm_directive_json(directive)}\n\n"
                         let sent = try { std.os.write_all(fd, std.bytes.of_str(ev))?; true } catch { std.os.Errno { .. } => false }
                         if !sent { break }
                     }
@@ -497,7 +729,11 @@ pub fn BoundHttpServer.bind(
     broadcaster: SyncEventBroadcaster,
     config: ServerConfiguration
 ) -> BoundHttpServer needs { std.os.Libc, std.sys.Fs, PosixServerFfi } fails { HttpServerError } {
-    BoundHttpServer.bind_with_sink(bind, store, pairing, broadcaster, config, Option.None)?
+    let storm = UpdateStormController.new()
+    defer storm.release()
+    let flag = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move flag)
+    BoundHttpServer.bind_full(bind, store, pairing, broadcaster, storm, config, Option.None, flag, -1)?
 }
 
 pub fn BoundHttpServer.bind_with_sink(
@@ -507,6 +743,24 @@ pub fn BoundHttpServer.bind_with_sink(
     broadcaster: SyncEventBroadcaster,
     config: ServerConfiguration,
     move paired_sink: Option<std.sync.Sink<loyaltybase_core.PairedDeviceSummaryDto>>
+) -> BoundHttpServer needs { std.os.Libc, std.sys.Fs, PosixServerFfi } fails { HttpServerError } {
+    let storm = UpdateStormController.new()
+    defer storm.release()
+    let flag = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move flag)
+    BoundHttpServer.bind_full(bind, store, pairing, broadcaster, storm, config, move paired_sink, flag, -1)?
+}
+
+pub fn BoundHttpServer.bind_full(
+    bind: ServerBindAddress,
+    store: SharedCardStore,
+    pairing: PairingManager,
+    broadcaster: SyncEventBroadcaster,
+    storm: UpdateStormController,
+    config: ServerConfiguration,
+    move paired_sink: Option<std.sync.Sink<loyaltybase_core.PairedDeviceSummaryDto>>,
+    remote_mutation_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_fd: i32
 ) -> BoundHttpServer needs { std.os.Libc, std.sys.Fs, PosixServerFfi } fails { HttpServerError } {
     let sink_box = std.sync.Shared.new_mutex(move paired_sink)
     defer std.sync.Shared.release_mutex_with(move sink_box) { move opt =>
@@ -563,8 +817,12 @@ pub fn BoundHttpServer.bind_with_sink(
         router: LoyaltyBaseRouter {
             store: store.share()
             pairing: pairing.share()
+            broadcaster: broadcaster.share()
+            storm: storm.share()
             config: std.sync.Shared.new_mutex(config.clone())
             paired_sink: sink_box.share()
+            remote_mutation_flag: remote_mutation_flag.share()
+            wake_fd
         }
         broadcaster: broadcaster.share()
         keepalive_ns: ka_ns
@@ -620,12 +878,65 @@ priv fn run_worker_from_tickets(
     }
 }
 
+priv linear struct StormFlusherBundle {
+    storm: UpdateStormController
+    broadcaster: SyncEventBroadcaster
+    store: SharedCardStore
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn run_storm_flusher(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<StormFlusherBundle>>>
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let opt = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s, .None) }
+    std.sync.Shared.release_mutex_with(move slot) { move s =>
+        match move s {
+            .Some(b) => {
+                let StormFlusherBundle { storm, broadcaster, store, stop } = move b
+                storm.release()
+                broadcaster.release()
+                store.release()
+                std.sync.Shared.release_atomic(move stop)
+            }
+            .None => ()
+        }
+    }
+    let .Some(b) = move opt else { return }
+    let StormFlusherBundle { storm, broadcaster, store, stop } = move b
+    defer {
+        storm.release()
+        broadcaster.release()
+        store.release()
+        std.sync.Shared.release_atomic(move stop)
+    }
+    while !is_flag_set(stop) {
+        let _ = try { std.tasks.sleep(std.time.millis(100))? } catch { std.tasks.Cancelled { .. } => break }
+        if is_flag_set(stop) { break }
+        let now_ns = std.sys.Clock.wall().ns
+        let latest_res: Result<i64, loyaltybase_core.CardStoreError> = try {
+            Result.Ok(store.with { mut st => st.latest_revision()? }?)
+        } catch { ce => Result.Err(move ce) }
+        let latest = match latest_res {
+            .Ok(v) => v
+            .Err(_) => 0i64
+        }
+        let act = storm.poll_pending_flush(latest, now_ns)
+        if act.revision is .Some((rev, orig, st_state)) {
+            broadcaster.broadcast_with_origin(rev, orig, st_state)
+        }
+        if act.advisory is .Some(dir) {
+            broadcaster.broadcast_storm(dir)
+        }
+    }
+}
+
 pub fn BoundHttpServer.run(move s: BoundHttpServer) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let BoundHttpServer { endpoint, listen_fd, stop, router, broadcaster, keepalive_ns } = move s
     let conn_ch = std.sync.Channel.new<i32>(64)
     let tickets_vec: Vec<WorkerTicket> = Vec.new_linear()
+    let worker_count: u64 = 8
     conn_ch.with_receiver { rx =>
-        for _ in 0u64..4u64 {
+        for _ in 0u64..worker_count {
             tickets_vec.push_linear(WorkerTicket {
                 rx: rx.share()
                 router: router.share()
@@ -636,14 +947,24 @@ pub fn BoundHttpServer.run(move s: BoundHttpServer) needs { std.os.Libc, std.sys
         }
     }
     let tickets = std.sync.Shared.new_mutex(move tickets_vec)
+    let flusher_slot = std.sync.Shared.new_mutex(Option.Some(StormFlusherBundle {
+        storm: router.storm.share()
+        broadcaster: broadcaster.share()
+        store: router.store.share()
+        stop: stop.share()
+    }))
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        for _ in 0u64..4u64 {
+        for _ in 0u64..worker_count {
             let w = fork {
                 let t = tickets.share()
                 run_worker_from_tickets(move t)
             }
             workers.push_linear(move w)
+        }
+        let flush_task = fork {
+            let fs = flusher_slot.share()
+            run_storm_flusher(move fs)
         }
         while !is_flag_set(stop) {
             let client_res: Result<std.os.Fd, std.os.Errno> = match endpoint {
@@ -674,6 +995,19 @@ pub fn BoundHttpServer.run(move s: BoundHttpServer) needs { std.os.Libc, std.sys
         std.sync.Channel.close(conn_ch)
         for w in move workers {
             std.tasks.Task.join_ok(move w)
+        }
+        std.tasks.Task.join_ok(move flush_task)
+    }
+    std.sync.Shared.release_mutex_with(move flusher_slot) { move opt =>
+        match move opt {
+            .Some(b) => {
+                let StormFlusherBundle { storm, broadcaster: bc, store: st, stop: sp } = move b
+                storm.release()
+                bc.release()
+                st.release()
+                std.sync.Shared.release_atomic(move sp)
+            }
+            .None => ()
         }
     }
     std.sync.Shared.release_mutex_with(move tickets) { move list =>
@@ -746,6 +1080,23 @@ pub fn SharedHttpServer.bind_with_sink(
     move paired_sink: Option<std.sync.Sink<loyaltybase_core.PairedDeviceSummaryDto>>
 ) -> BoundServerPair needs { std.os.Libc, std.sys.Fs, PosixServerFfi } fails { HttpServerError } {
     let srv = BoundHttpServer.bind_with_sink(bind, store, pairing, broadcaster, config, move paired_sink)?
+    let handle = srv.handle()
+    let runner = std.sync.Shared.new_mutex(Option.Some(move srv))
+    BoundServerPair { handle: move handle, slot: move runner }
+}
+
+pub fn SharedHttpServer.bind_full(
+    bind: ServerBindAddress,
+    store: SharedCardStore,
+    pairing: PairingManager,
+    broadcaster: SyncEventBroadcaster,
+    storm: UpdateStormController,
+    config: ServerConfiguration,
+    move paired_sink: Option<std.sync.Sink<loyaltybase_core.PairedDeviceSummaryDto>>,
+    remote_mutation_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_fd: i32
+) -> BoundServerPair needs { std.os.Libc, std.sys.Fs, PosixServerFfi } fails { HttpServerError } {
+    let srv = BoundHttpServer.bind_full(bind, store, pairing, broadcaster, storm, config, move paired_sink, remote_mutation_flag, wake_fd)?
     let handle = srv.handle()
     let runner = std.sync.Shared.new_mutex(Option.Some(move srv))
     BoundServerPair { handle: move handle, slot: move runner }

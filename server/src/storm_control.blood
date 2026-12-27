@@ -1,0 +1,546 @@
+namespace loyaltybase_server;
+
+@derive(Copy, Eq)
+pub struct StormConfig {
+    pub coalesce_burst_threshold: u64 = 3
+    pub coalesce_detect_window_ns: i64 = 1_000_000_000
+    pub coalesce_flush_window_ns: i64 = 750_000_000
+    pub per_device_window_ns: i64 = 10_000_000_000
+    pub per_device_max_pushes: u64 = 15
+    pub global_max_pushes: u64 = 40
+    pub throttle_backoff_ms: i64 = 2_000
+    pub quarantine_violation_threshold: u64 = 3
+    pub quarantine_base_duration_ns: i64 = 15_000_000_000
+    pub quarantine_max_duration_ns: i64 = 60_000_000_000
+    pub oscillation_window_ns: i64 = 10_000_000_000
+    pub oscillation_max_writes: u64 = 5
+    pub oscillation_freeze_ns: i64 = 15_000_000_000
+    pub batch_cache_ttl_ns: i64 = 120_000_000_000
+    pub batch_cache_max_entries: u64 = 128
+}
+
+@derive(Eq)
+pub enum StormPushDecision {
+    Allowed {
+        directive: loyaltybase_core.StormDirectiveDto
+        frozen_card_ids: Vec<str>
+    }
+    Throttled {
+        directive: loyaltybase_core.StormDirectiveDto
+        code: str
+        message: str
+    }
+    Quarantined {
+        directive: loyaltybase_core.StormDirectiveDto
+        code: str
+        message: str
+    }
+}
+
+@derive(Eq)
+pub enum BroadcastPlan {
+    Immediate {
+        revision: i64
+        origin_device_id: Option<str>
+        storm_state: loyaltybase_core.StormState
+    }
+    Coalesced {
+        advisory: Option<loyaltybase_core.StormDirectiveDto>
+    }
+}
+
+@derive(Eq)
+pub struct StormFlushAction {
+    pub revision: Option<(i64, Option<str>, loyaltybase_core.StormState)> = .None
+    pub advisory: Option<loyaltybase_core.StormDirectiveDto> = .None
+}
+
+priv struct DeviceRateRecord {
+    push_times_ns: Vec<i64> = []
+    violations: u64 = 0
+    quarantine_count: u64 = 0
+    quarantine_until_ns: i64 = 0
+}
+
+priv struct CardWriteEntry {
+    ts_ns: i64
+    device_id: str
+    content_hash: str
+}
+
+priv struct CardOscillationRecord {
+    writes: Vec<CardWriteEntry> = []
+    frozen_until_ns: i64 = 0
+}
+
+priv struct BatchCacheEntry {
+    key: str
+    stored_at_ns: i64
+    response: loyaltybase_core.SyncPushResponseDto
+}
+
+priv struct PendingBroadcast {
+    revision: i64
+    origin_device_id: Option<str>
+    flush_at_ns: i64
+}
+
+priv struct StormInner {
+    config: StormConfig
+    current_state: loyaltybase_core.StormState = .Normal
+    global_push_times_ns: Vec<i64> = []
+    broadcast_times_ns: Vec<i64> = []
+    devices: Map<str, DeviceRateRecord> = Map.new()
+    cards: Map<str, CardOscillationRecord> = Map.new()
+    batch_cache: Vec<BatchCacheEntry> = []
+    pending_broadcast: Option<PendingBroadcast> = .None
+    coalesced_broadcasts: u64 = 0
+    throttled_requests: u64 = 0
+    quarantined_events: u64 = 0
+    oscillation_freezes: u64 = 0
+    deduped_noop_writes: u64 = 0
+    idempotent_batch_hits: u64 = 0
+}
+
+pub linear struct UpdateStormController {
+    priv state: std.sync.Shared<std.sync.Mutex<StormInner>>
+}
+
+pub fn UpdateStormController.new(config: StormConfig = StormConfig {}) -> UpdateStormController {
+    UpdateStormController {
+        state: std.sync.Shared.new_mutex(StormInner { config })
+    }
+}
+
+pub fn UpdateStormController.share(c: UpdateStormController) -> UpdateStormController {
+    UpdateStormController { state: c.state.share() }
+}
+
+pub fn UpdateStormController.release(move c: UpdateStormController) {
+    let UpdateStormController { state } = move c
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn prune_timestamps(xs: Vec<i64>, cutoff_ns: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for t in xs {
+        if t >= cutoff_ns {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn norm_device_key(device_id: str) -> str {
+    std.text.ascii_upper_str(device_id.trim())
+}
+
+priv fn compute_global_state(st: StormInner, now_ns: i64) -> loyaltybase_core.StormState {
+    let any_quarantined = false
+    let dkeys = st.devices.keys_view()
+    for dk in dkeys {
+        if st.devices.get_view(dk) is .Some(rec) {
+            if rec.quarantine_until_ns > now_ns {
+                any_quarantined = true
+                break
+            }
+        }
+    }
+    if any_quarantined {
+        return .Quarantined
+    }
+    let push_cutoff = now_ns - st.config.per_device_window_ns
+    let recent_global: u64 = 0
+    for t in st.global_push_times_ns {
+        if t >= push_cutoff { recent_global += 1 }
+    }
+    if recent_global >= st.config.global_max_pushes {
+        return .Throttled
+    }
+    let bc_cutoff = now_ns - st.config.coalesce_detect_window_ns
+    let recent_bc: u64 = 0
+    for t in st.broadcast_times_ns {
+        if t >= bc_cutoff { recent_bc += 1 }
+    }
+    if st.pending_broadcast is .Some(_) || recent_bc >= st.config.coalesce_burst_threshold {
+        return .Coalescing
+    }
+    .Normal
+}
+
+priv fn directive_for_state(
+    cfg: StormConfig,
+    state: loyaltybase_core.StormState,
+    retry_after_ms: i64,
+    latest_revision: i64
+) -> loyaltybase_core.StormDirectiveDto {
+    let (coalesce_ms, min_interval_ms) = match state {
+        .Normal => (0i64, 400i64)
+        .Coalescing => (cfg.coalesce_flush_window_ns / 1_000_000, 1_500i64)
+        .Throttled => (cfg.coalesce_flush_window_ns / 1_000_000, if retry_after_ms > 2_000 { retry_after_ms } else { 2_000i64 })
+        .Quarantined => (cfg.coalesce_flush_window_ns / 1_000_000, if retry_after_ms > 5_000 { retry_after_ms } else { 5_000i64 })
+    }
+    loyaltybase_core.StormDirectiveDto {
+        state
+        retry_after_ms
+        coalesce_window_ms: coalesce_ms
+        recommended_min_interval_ms: min_interval_ms
+        server_revision: latest_revision
+    }
+}
+
+pub fn UpdateStormController.lookup_idempotent_batch(
+    c: UpdateStormController,
+    device_id: str,
+    batch_id: str,
+    now_ns: i64
+) -> Option<loyaltybase_core.SyncPushResponseDto> {
+    let bid = batch_id.trim()
+    if bid.is_empty() { return .None }
+    let key = "${norm_device_key(device_id)}:$bid"
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        let cutoff = now_ns - st.config.batch_cache_ttl_ns
+        let kept: Vec<BatchCacheEntry> = []
+        let found: Option<loyaltybase_core.SyncPushResponseDto> = .None
+        for entry in st.batch_cache {
+            if entry.stored_at_ns >= cutoff {
+                if entry.key == key && found is .None {
+                    found = .Some(entry.response.clone())
+                }
+                kept.push(entry.clone())
+            }
+        }
+        st.batch_cache = move kept
+        if found is .Some(_) {
+            st.idempotent_batch_hits += 1
+        }
+        found
+    }
+}
+
+pub fn UpdateStormController.store_idempotent_batch(
+    c: UpdateStormController,
+    device_id: str,
+    batch_id: str,
+    resp: loyaltybase_core.SyncPushResponseDto,
+    now_ns: i64
+) {
+    let bid = batch_id.trim()
+    if bid.is_empty() { return }
+    let key = "${norm_device_key(device_id)}:$bid"
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        let cutoff = now_ns - st.config.batch_cache_ttl_ns
+        let kept: Vec<BatchCacheEntry> = []
+        for entry in st.batch_cache {
+            if entry.stored_at_ns >= cutoff && entry.key != key {
+                kept.push(entry.clone())
+            }
+        }
+        kept.push(BatchCacheEntry {
+            key: move key
+            stored_at_ns: now_ns
+            response: resp.clone()
+        })
+        let cap = if st.config.batch_cache_max_entries < 8 { 8u64 } else { st.config.batch_cache_max_entries }
+        if kept.len() > cap {
+            let trimmed: Vec<BatchCacheEntry> = []
+            let start = kept.len() - cap
+            for i in start..kept.len() {
+                trimmed.push(kept[i].clone())
+            }
+            st.batch_cache = move trimmed
+        } else {
+            st.batch_cache = move kept
+        }
+    }
+}
+
+pub fn UpdateStormController.evaluate_push(
+    c: UpdateStormController,
+    device_id: str,
+    card_ids: [str],
+    latest_revision: i64,
+    now_ns: i64
+) -> StormPushDecision {
+    let dkey = norm_device_key(device_id)
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        let cfg = st.config
+        let win_cutoff = now_ns - cfg.per_device_window_ns
+        st.global_push_times_ns = prune_timestamps(st.global_push_times_ns.clone(), win_cutoff)
+
+        let dev = match st.devices.lookup(dkey) {
+            .Some(d) => d
+            .None => DeviceRateRecord {}
+        }
+        dev.push_times_ns = prune_timestamps(dev.push_times_ns.clone(), win_cutoff)
+
+        // 1. Active quarantine check for this client
+        if dev.quarantine_until_ns > now_ns {
+            let rem_ms = (dev.quarantine_until_ns - now_ns) / 1_000_000
+            let safe_ms = if rem_ms < 500 { 500i64 } else { rem_ms }
+            st.throttled_requests += 1
+            st.current_state = .Quarantined
+            let dir = directive_for_state(cfg, .Quarantined, safe_ms, latest_revision)
+            return StormPushDecision.Quarantined {
+                directive: dir
+                code: "update_storm_quarantined"
+                message: "Client temporarily quarantined due to an update storm; wait before retrying."
+            }
+        }
+
+        // 2. Per-device or global sliding-window rate limit check
+        let over_device = dev.push_times_ns.len() >= cfg.per_device_max_pushes
+        let over_global = st.global_push_times_ns.len() >= cfg.global_max_pushes
+        if over_device || over_global {
+            st.throttled_requests += 1
+            if over_device {
+                dev.violations += 1
+                if dev.violations >= cfg.quarantine_violation_threshold {
+                    dev.violations = 0
+                    dev.quarantine_count += 1
+                    let shift = if dev.quarantine_count > 3 { 3u64 } else { dev.quarantine_count - 1 }
+                    let mult = 1i64 << shift.to_i64()
+                    let raw_dur = cfg.quarantine_base_duration_ns * mult
+                    let dur = if raw_dur > cfg.quarantine_max_duration_ns { cfg.quarantine_max_duration_ns } else { raw_dur }
+                    dev.quarantine_until_ns = now_ns + dur
+                    st.quarantined_events += 1
+                    st.devices.insert(dkey.clone(), move dev)
+                    st.current_state = .Quarantined
+                    let rem_ms = dur / 1_000_000
+                    let dir = directive_for_state(cfg, .Quarantined, if rem_ms < 1000 { 1000i64 } else { rem_ms }, latest_revision)
+                    return StormPushDecision.Quarantined {
+                        directive: dir
+                        code: "update_storm_quarantined"
+                        message: "Runaway sync push loop detected; client writes quarantined for cooldown."
+                    }
+                }
+            }
+            let backoff_ms = cfg.throttle_backoff_ms * (1i64 + dev.violations.to_i64())
+            st.devices.insert(dkey.clone(), move dev)
+            st.current_state = .Throttled
+            let dir = directive_for_state(cfg, .Throttled, backoff_ms, latest_revision)
+            return StormPushDecision.Throttled {
+                directive: dir
+                code: "update_storm_throttled"
+                message: "Update storm protection active; back off before pushing again."
+            }
+        }
+
+        // 3. Allowed: record timestamps and collect any cards currently under oscillation freeze
+        if dev.violations > 0 && dev.push_times_ns.is_empty() {
+            dev.violations = 0
+        }
+        dev.push_times_ns.push(now_ns)
+        st.devices.insert(dkey.clone(), move dev)
+        st.global_push_times_ns.push(now_ns)
+
+        let frozen: Vec<str> = []
+        for cid in card_ids {
+            if st.cards.get_view(cid) is .Some(crec) {
+                if crec.frozen_until_ns > now_ns && !frozen.contains(cid) {
+                    frozen.push(cid.clone())
+                }
+            }
+        }
+        let next_state = compute_global_state(st, now_ns)
+        st.current_state = next_state
+        let dir = directive_for_state(cfg, next_state, 0, latest_revision)
+        StormPushDecision.Allowed {
+            directive: dir
+            frozen_card_ids: move frozen
+        }
+    }
+}
+
+/// Records an accepted non-noop write to a card and detects rapid oscillation/ping-pong loops.
+/// Returns `true` if the card just entered oscillation freeze.
+pub fn UpdateStormController.record_card_write(
+    c: UpdateStormController,
+    device_id: str,
+    card_id: str,
+    content_hash: str,
+    now_ns: i64
+) -> bool {
+    let cid = card_id.trim()
+    if cid.is_empty() { return false }
+    let dkey = norm_device_key(device_id)
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        let cfg = st.config
+        let cutoff = now_ns - cfg.oscillation_window_ns
+        let rec = match st.cards.lookup(cid) {
+            .Some(r) => r
+            .None => CardOscillationRecord {}
+        }
+        let kept: Vec<CardWriteEntry> = []
+        for w in rec.writes {
+            if w.ts_ns >= cutoff {
+                kept.push(w.clone())
+            }
+        }
+        kept.push(CardWriteEntry {
+            ts_ns: now_ns
+            device_id: move dkey
+            content_hash: content_hash.clone()
+        })
+
+        let distinct_hashes: Set<str> = Set.new()
+        let distinct_writers: Set<str> = Set.new()
+        for w in kept {
+            let _ = distinct_hashes.insert(w.content_hash.clone())
+            let _ = distinct_writers.insert(w.device_id.clone())
+        }
+        let just_froze = false
+        if kept.len() >= cfg.oscillation_max_writes && (distinct_hashes.len() >= 2 || distinct_writers.len() >= 2) {
+            if rec.frozen_until_ns <= now_ns {
+                st.oscillation_freezes += 1
+                just_froze = true
+            }
+            rec.frozen_until_ns = now_ns + cfg.oscillation_freeze_ns
+        }
+        rec.writes = move kept
+        st.cards.insert(cid.clone(), move rec)
+        just_froze
+    }
+}
+
+pub fn UpdateStormController.record_noop_write(c: UpdateStormController) {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        st.deduped_noop_writes += 1
+    }
+}
+
+pub fn UpdateStormController.plan_revision_broadcast(
+    c: UpdateStormController,
+    revision: i64,
+    origin_device_id: Option<str>,
+    now_ns: i64
+) -> BroadcastPlan {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        let cfg = st.config
+        let cutoff = now_ns - cfg.coalesce_detect_window_ns
+        st.broadcast_times_ns = prune_timestamps(st.broadcast_times_ns.clone(), cutoff)
+        st.broadcast_times_ns.push(now_ns)
+
+        let prev_state = st.current_state
+        let should_coalesce = st.pending_broadcast is .Some(_)
+            || st.broadcast_times_ns.len() >= cfg.coalesce_burst_threshold
+            || prev_state == .Throttled
+            || prev_state == .Quarantined
+
+        if should_coalesce {
+            let next_flush = match st.pending_broadcast {
+                .Some(pb) => pb.flush_at_ns
+                .None => now_ns + cfg.coalesce_flush_window_ns
+            }
+            // If multiple different origins coalesced, clear origin so every peer gets the latest revision
+            let merged_origin: Option<str> = match st.pending_broadcast {
+                .Some(pb) => {
+                    if pb.origin_device_id == origin_device_id {
+                        origin_device_id.clone()
+                    } else {
+                        .None
+                    }
+                }
+                .None => origin_device_id.clone()
+            }
+            st.pending_broadcast = .Some(PendingBroadcast {
+                revision
+                origin_device_id: move merged_origin
+                flush_at_ns: next_flush
+            })
+            st.coalesced_broadcasts += 1
+            let next_state = compute_global_state(st, now_ns)
+            st.current_state = next_state
+            let advisory: Option<loyaltybase_core.StormDirectiveDto> = if prev_state == .Normal && next_state != .Normal {
+                .Some(directive_for_state(cfg, next_state, 0, revision))
+            } else {
+                .None
+            }
+            return BroadcastPlan.Coalesced { advisory }
+        }
+
+        let next_state = compute_global_state(st, now_ns)
+        st.current_state = next_state
+        BroadcastPlan.Immediate {
+            revision
+            origin_device_id: origin_device_id.clone()
+            storm_state: next_state
+        }
+    }
+}
+
+pub fn UpdateStormController.poll_pending_flush(
+    c: UpdateStormController,
+    latest_revision: i64,
+    now_ns: i64
+) -> StormFlushAction {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        let cfg = st.config
+        let out = StormFlushAction {}
+        if st.pending_broadcast is .Some(pb) && now_ns >= pb.flush_at_ns {
+            let rev = pb.revision
+            let orig = pb.origin_device_id.clone()
+            st.pending_broadcast = .None
+            let next_state = compute_global_state(st, now_ns)
+            out.revision = .Some((rev, move orig, next_state))
+        }
+        // Check hysteresis recovery back to Normal
+        let prev = st.current_state
+        let next = compute_global_state(st, now_ns)
+        st.current_state = next
+        if prev != .Normal && next == .Normal {
+            out.advisory = .Some(directive_for_state(cfg, .Normal, 0, latest_revision))
+        }
+        out
+    }
+}
+
+pub fn UpdateStormController.current_directive(
+    c: UpdateStormController,
+    latest_revision: i64,
+    now_ns: i64
+) -> loyaltybase_core.StormDirectiveDto {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        let state = compute_global_state(st, now_ns)
+        st.current_state = state
+        directive_for_state(st.config, state, 0, latest_revision)
+    }
+}
+
+pub fn UpdateStormController.metrics(c: UpdateStormController, now_ns: i64) -> loyaltybase_core.StormMetricsDto {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        let state = compute_global_state(st, now_ns)
+        st.current_state = state
+        let active_q: u64 = 0
+        for dk in st.devices.keys_view() {
+            if st.devices.get_view(dk) is .Some(rec) && rec.quarantine_until_ns > now_ns {
+                active_q += 1
+            }
+        }
+        let active_f: u64 = 0
+        for ck in st.cards.keys_view() {
+            if st.cards.get_view(ck) is .Some(rec) && rec.frozen_until_ns > now_ns {
+                active_f += 1
+            }
+        }
+        loyaltybase_core.StormMetricsDto {
+            state
+            coalesced_broadcasts: st.coalesced_broadcasts
+            throttled_requests: st.throttled_requests
+            quarantined_clients: active_q
+            oscillation_freezes: st.oscillation_freezes
+            active_frozen_cards: active_f
+            deduped_noop_writes: st.deduped_noop_writes
+            idempotent_batch_hits: st.idempotent_batch_hits
+        }
+    }
+}
+
+pub fn UpdateStormController.clear_quarantine(c: UpdateStormController) {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        st.devices = Map.new()
+        st.cards = Map.new()
+        st.global_push_times_ns = []
+        st.current_state = .Normal
+    }
+}

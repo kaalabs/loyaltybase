@@ -1,0 +1,185 @@
+namespace loyaltybase_app;
+
+priv fn draw_conflict_side_card(
+    key: str,
+    heading: str,
+    card_opt: Option<loyaltybase_core.CardSyncDto>,
+    deleted_label: str,
+    theme: ui.tokens.Theme,
+    mut v: ui.View<Msg>
+) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(color_bg_canvas(theme))
+        border: .Some(color_border_subtle(theme))
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(10.0)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: box_st }) { mut v =>
+        let hs = style_heading(mut v, theme)
+        let bs = style_body(mut v, theme)
+        let ms = style_mono(mut v, theme)
+        let ss = style_secondary(mut v, theme)
+        let ws = style_warn(mut v, theme)
+        v.text("${key}_hdr", heading, hs)
+        match card_opt {
+            .Some(c) => {
+                v.text("${key}_prog", c.program_name, bs)
+                if !c.member_name.trim().is_empty() {
+                    v.text("${key}_mem", "Member: ${c.member_name}", ss)
+                }
+                v.text("${key}_num", "Number: ${c.display_number()}", ms)
+                if c.expiry_display() is .Some(exp) {
+                    v.text("${key}_exp", "Expires: $exp", ss)
+                }
+                let tpl = if c.template == .QrCode { "QR Code" } else { "Barcode" }
+                v.text("${key}_tpl", "Template: $tpl · Rev ${c.revision}", ss)
+                if !c.note.trim().is_empty() {
+                    draw_wrapped_text(mut v, "${key}_note", "Note: ${c.note}", ss)
+                }
+            }
+            .None => {
+                draw_wrapped_text(mut v, "${key}_del", deleted_label, ws)
+            }
+        }
+    }
+}
+
+/// Renders the Duplicate Card & Sync Conflict Triage in-window modal overlay.
+pub fn draw_sync_triage_modal(s: AppState, mut v: ui.View<Msg>) {
+    let theme = s.effective_theme()
+    let backdrop = v.style(ui.Style {
+        bg: .Some(color_backdrop(theme))
+        pad: ui.Insets.xy(40.0, 28.0)
+        overlay: true
+        blocks_input: true
+    })
+    let frame_st = v.style(ui.Style {
+        bg: .Some(color_bg_canvas(theme))
+        border: .Some(color_border_subtle(theme))
+        border_w: 1.0
+        radius: 12.0
+        clip_children: true
+    })
+    let header_st = v.style(ui.Style {
+        bg: .Some(color_bg_sidebar(theme))
+        pad: ui.Insets.xy(18.0, 0.0)
+    })
+    let body_st = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+    let footer_st = v.style(ui.Style {
+        bg: .Some(color_bg_sidebar(theme))
+        pad: ui.Insets.xy(16.0, 12.0)
+    })
+
+    v.col("triage_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseSyncTriage)
+        v.col("triage_frame", ui.Box { w: .Fixed { pt: 700.0 }, h: .Fill, style: frame_st }) { mut v =>
+            v.row("triage_hdr", ui.Box { w: .Fill, h: .Fixed { pt: MAC_TOOLBAR_HEIGHT }, gap: 10.0, align: .Center, style: header_st }) { mut v =>
+                let hs = style_heading(mut v, theme)
+                v.text("triage_title", "Duplicate Card Triage (${s.sync_conflicts.len()})", hs)
+                v.spacer("triage_hdr_sp", .Fill, .Fixed { pt: 1.0 })
+                ui.kit.button(mut v, "triage_close_top", "Close", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, Msg.CloseSyncTriage)
+            }
+            draw_h_divider(mut v, "triage_hdr_div", theme)
+
+            v.scroll("triage_scroll", ui.Box { w: .Fill, h: .Fill, style: body_st }) { mut v =>
+                v.col("triage_list", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                    let ss = style_secondary(mut v, theme)
+                    if s.sync_conflicts.is_empty() {
+                        draw_wrapped_text(mut v, "triage_empty", "All duplicate card conflicts have been resolved.", ss)
+                    } else {
+                        draw_wrapped_text(mut v, "triage_intro", "Choose which version to keep for each conflicting or duplicate loyalty card. Your choice syncs immediately.", ss)
+                        for i in 0..s.sync_conflicts.len() {
+                            let cf = s.sync_conflicts[i]
+                            let pnl = style_panel(mut v, theme)
+                            v.col("cf_card_$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: pnl }) { mut v =>
+                                v.row("cf_top_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    let tone = match cf.kind {
+                                        .StormOscillationFreeze => ui.kit.BadgeTone.Danger
+                                        _ => ui.kit.BadgeTone.Warn
+                                    }
+                                    ui.kit.badge(mut v, "cf_badge_$i", cf.kind.display_label(), tone, theme)
+                                    draw_wrapped_text(mut v, "cf_reason_$i", cf.reason, ss)
+                                }
+
+                                v.row("cf_sides_$i", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                                    draw_conflict_side_card(
+                                        "cf_local_$i",
+                                        "This Device (Client)",
+                                        cf.local_card.clone(),
+                                        "Deleted on this device",
+                                        theme,
+                                        mut v
+                                    )
+                                    draw_conflict_side_card(
+                                        "cf_server_$i",
+                                        "Server",
+                                        cf.server_card.clone(),
+                                        "Deleted on server",
+                                        theme,
+                                        mut v
+                                    )
+                                }
+
+                                v.row("cf_acts_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                                    ui.kit.button(
+                                        mut v,
+                                        "cf_keep_srv_$i",
+                                        "Keep Server",
+                                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                                        theme,
+                                        Msg.ResolveSyncConflict { id: cf.id.clone(), choice: .KeepServer }
+                                    )
+                                    ui.kit.button(
+                                        mut v,
+                                        "cf_keep_cli_$i",
+                                        "Keep Client",
+                                        ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                                        theme,
+                                        Msg.ResolveSyncConflict { id: cf.id.clone(), choice: .KeepClient }
+                                    )
+                                    if cf.local_card is .Some(_) && cf.server_card is .Some(_) {
+                                        ui.kit.button(
+                                            mut v,
+                                            "cf_keep_both_$i",
+                                            "Keep Both",
+                                            ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                                            theme,
+                                            Msg.ResolveSyncConflict { id: cf.id.clone(), choice: .KeepBoth }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !s.sync_conflicts.is_empty() {
+                draw_h_divider(mut v, "triage_foot_div", theme)
+                v.row("triage_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: footer_st }) { mut v =>
+                    if s.sync_conflicts.len() > 1 {
+                        ui.kit.button(
+                            mut v,
+                            "triage_all_srv",
+                            "Keep All Server",
+                            ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                            theme,
+                            Msg.ResolveAllSyncConflicts { choice: .KeepServer }
+                        )
+                        ui.kit.button(
+                            mut v,
+                            "triage_all_cli",
+                            "Keep All Client",
+                            ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                            theme,
+                            Msg.ResolveAllSyncConflicts { choice: .KeepClient }
+                        )
+                    }
+                    v.spacer("triage_foot_sp", .Fill, .Fixed { pt: 1.0 })
+                    ui.kit.button(mut v, "triage_done", "Done", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, Msg.CloseSyncTriage)
+                }
+            }
+        }
+    }
+}

@@ -3,6 +3,8 @@ namespace loyaltybase_app;
 pub const KEYCHAIN_SERVICE: str = "app.loyaltybase.LoyaltyBase"
 pub const GEMINI_KEY_ACCOUNT: str = "gemini-api-key"
 pub const TAILSCALE_AUTHKEY_ACCOUNT: str = "tailscale-auth-key"
+pub const TAILSCALE_CLIENT_TOKEN_ACCOUNT: str = "tailscale-client-device-token"
+pub const TAILSCALE_CLIENT_AUTHKEY_ACCOUNT: str = "tailscale-client-auth-key"
 
 pub fn secret_storage_label() -> str {
     if std.os.macos() { "Keychain" } else { "local secure storage" }
@@ -24,7 +26,7 @@ priv fn load_file_secrets() -> Map<str, str> needs { std.sys.Env, std.sys.Fs } {
     let txt = txt_opt ?? ""
     if txt.trim().is_empty() { return out }
     let cur = std.json.Cursor.new(std.bytes.of_str(txt))
-    for acct in [GEMINI_KEY_ACCOUNT, TAILSCALE_AUTHKEY_ACCOUNT] {
+    for acct in [GEMINI_KEY_ACCOUNT, TAILSCALE_AUTHKEY_ACCOUNT, TAILSCALE_CLIENT_TOKEN_ACCOUNT, TAILSCALE_CLIENT_AUTHKEY_ACCOUNT] {
         let v_opt: Option<str> = try { cur.opt_str(acct)? } catch { std.json.Bad { .. } => .None }
         if v_opt is .Some(v) {
             let t = v.trim()
@@ -44,7 +46,7 @@ priv fn save_file_secrets(secrets: Map<str, str>) -> bool needs { std.sys.Env, s
     let out = std.bytes.Bytes.new()
     out.push_str("{\n")
     let first = true
-    for acct in [GEMINI_KEY_ACCOUNT, TAILSCALE_AUTHKEY_ACCOUNT] {
+    for acct in [GEMINI_KEY_ACCOUNT, TAILSCALE_AUTHKEY_ACCOUNT, TAILSCALE_CLIENT_TOKEN_ACCOUNT, TAILSCALE_CLIENT_AUTHKEY_ACCOUNT] {
         if secrets.lookup(acct) is .Some(v) {
             if !first { out.push_str(",\n") }
             first = false

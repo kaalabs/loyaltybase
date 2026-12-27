@@ -1,0 +1,2022 @@
+namespace loyaltybase_server;
+
+pub const HEADER_TARGET_URL: str = "x-lb-target-url"
+
+@derive(Eq)
+pub enum ClientSyncStatus {
+    Stopped
+    Unpaired
+    StartingTailscale
+    TailscaleLoginRequired { auth_url: str }
+    Pairing
+    Syncing
+    Online { last_synced_ns: i64, revision: i64, storm_state: loyaltybase_core.StormState }
+    StormBackoff { retry_after_ms: i64, storm_state: loyaltybase_core.StormState, message: str }
+    Offline { last_synced_ns: i64, reason: str }
+    DeviceRevoked
+    ServerMismatch
+    HelperMissing { message: str }
+    Failed { message: str }
+}
+
+pub fn ClientSyncStatus.is_online(s: ClientSyncStatus) -> bool {
+    s is .Online { .. }
+}
+
+@derive(Eq)
+pub enum ClientTransport {
+    UnixProxy { socket_path: str, edge_secret: str, server_url: str }
+    LoopbackTest { port: u16, edge_secret: str, owner_login: str, node_id: str }
+    DirectHttps { server_url: str }
+}
+
+@derive(Eq)
+pub struct SyncClientConfig {
+    pub hostname: str = "loyaltybase-client"
+    pub control_url: Option<str> = .None
+    pub auth_key: Option<str> = .None
+    pub use_system_tailscale: bool = false
+    pub resolution_policy: loyaltybase_core.DuplicateResolutionPolicy = .ServerLeads
+    pub state_directory: str
+    pub proxy_socket_path: str
+    pub helper_path: str
+    pub device_name: str = "LoyaltyBase Desktop"
+    pub platform: str = "macos"
+    pub base_env: Vec<str> = []
+}
+
+@derive(Eq)
+pub enum SyncClientError {
+    NotPaired
+    DeviceRevoked
+    ServerMismatch
+    StormBackoff { storm: loyaltybase_core.StormDirectiveDto, message: str }
+    Transport { message: str }
+    Protocol { message: str }
+    Storage { message: str }
+}
+
+@derive(Eq)
+pub struct SyncCycleSummary {
+    pub pulled_upserts: u64 = 0
+    pub pulled_deletes: u64 = 0
+    pub pushed_accepted: u64 = 0
+    pub new_conflicts: u64 = 0
+    pub latest_revision: i64 = 0
+    pub library_changed: bool = false
+    pub storm: loyaltybase_core.StormDirectiveDto = loyaltybase_core.StormDirectiveDto {}
+}
+
+pub struct RawHttpReply {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+pub fn RawHttpReply.header(r: RawHttpReply, name_lower: str) -> Option<str> {
+    let needle = std.text.ascii_lower_str(name_lower)
+    for pair in r.headers {
+        if pair.0 == needle {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_crlf2(buf: [u8]) -> Option<u64> {
+    if buf.len < 4 { return .None }
+    for i in 0..(buf.len - 3) {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn decode_chunked_body(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let pos: u64 = 0
+    while pos < raw.len {
+        let line_end: Option<u64> = .None
+        for i in pos..(if raw.len >= 2 { raw.len - 1 } else { pos }) {
+            if raw[i] == '\r' && raw[i + 1] == '\n' {
+                line_end = .Some(i)
+                break
+            }
+        }
+        let .Some(le) = line_end else { break }
+        let sz_opt: Option<str> = try { .Some(std.text.from_utf8_slice(raw[pos..le])?) } catch { std.Malformed { .. } => .None }
+        let .Some(sz_raw) = move sz_opt else { break }
+        let sz_str = sz_raw.trim()
+        let semi: Option<u64> = try { .Some(sz_str.find(";")?) } catch { NotFound { .. } => .None }
+        let hex_part: str = match semi {
+            .Some(sp) => sz_str[0..sp].trim()
+            .None => sz_str
+        }
+        let chunk_len: u64 = 0
+        for b in std.bytes.of_str(hex_part) {
+            let dig: Option<u64> = if b >= '0' && b <= '9' {
+                .Some((b - '0').to_u64())
+            } else if b >= 'a' && b <= 'f' {
+                .Some((b - 'a' + 10).to_u64())
+            } else if b >= 'A' && b <= 'F' {
+                .Some((b - 'A' + 10).to_u64())
+            } else {
+                .None
+            }
+            let .Some(d) = dig else { break }
+            chunk_len = (chunk_len << 4) | d
+        }
+        pos = le + 2
+        if chunk_len == 0 { break }
+        if pos + chunk_len > raw.len {
+            out.push_bytes(raw[pos..raw.len])
+            break
+        }
+        out.push_bytes(raw[pos..(pos + chunk_len)])
+        pos += chunk_len
+        if pos + 2 <= raw.len && raw[pos] == '\r' && raw[pos + 1] == '\n' {
+            pos += 2
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_raw_http_reply(buf: [u8]) -> RawHttpReply fails { SyncClientError } {
+    let .Some(hdr_end) = find_crlf2(buf) else {
+        fail .Protocol { message: "Incomplete HTTP response headers." }
+    }
+    let head_str = try { std.text.from_utf8_slice(buf[0..hdr_end])? } catch {
+        std.Malformed { .. } => fail .Protocol { message: "Invalid UTF-8 in HTTP response headers." }
+    }
+    let lines = head_str.split("\r\n")
+    if lines.is_empty() {
+        fail .Protocol { message: "Empty HTTP response." }
+    }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 {
+        fail .Protocol { message: "Malformed HTTP status line." }
+    }
+    let status_u64 = try { std.num.parse_u64(parts[1].trim())? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .Protocol { message: "Invalid HTTP status code." }
+    }
+    let status = status_u64.to_u16()
+    let headers: Vec<(str, str)> = []
+    let is_chunked = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let colon: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+        if colon is .Some(ci) {
+            let k = std.text.ascii_lower_str(line[0..ci].trim())
+            let v = line[(ci + 1)..line.len()].trim()
+            if k == "transfer-encoding" && std.text.ascii_lower_str(v).contains("chunked") {
+                is_chunked = true
+            }
+            headers.push((move k, move v))
+        }
+    }
+    let body_start = hdr_end + 4
+    let raw_body = buf[body_start..buf.len]
+    let body: Vec<u8> = if is_chunked {
+        decode_chunked_body(raw_body)
+    } else {
+        let v = Vec.with_capacity<u8>(raw_body.len)
+        for b in raw_body { v.push(b) }
+        v
+    }
+    RawHttpReply { status, headers: move headers, body: move body }
+}
+
+priv fn socket_http_exchange(
+    move fd: std.os.Fd,
+    method: str,
+    path_and_query: str,
+    headers: [(str, str)],
+    body: [u8]
+) -> RawHttpReply needs { std.os.Libc } fails { SyncClientError } {
+    defer std.os.close_quiet(move fd)
+    let req = std.bytes.Bytes.with_capacity(256 + body.len)
+    req.push_str("$method $path_and_query HTTP/1.1\r\n")
+    req.push_str("Host: loyaltybase.local\r\n")
+    req.push_str("Connection: close\r\n")
+    for h in headers {
+        req.push_str("${h.0}: ${h.1}\r\n")
+    }
+    if body.len > 0 || method == "POST" || method == "PUT" {
+        req.push_str("Content-Length: ${body.len}\r\n")
+    }
+    req.push_str("\r\n")
+    if body.len > 0 {
+        req.push_bytes(body)
+    }
+    try { std.os.write_all(fd, req.view_of())? } catch {
+        std.os.Errno { .. } => fail .Transport { message: "Failed writing HTTP request to server." }
+    }
+
+    let resp_buf = std.bytes.Bytes.with_capacity(4096)
+    let scratch: Vec<u8> = Vec.with_capacity(8192)
+    for _ in 0..8192 { scratch.push(0) }
+    while true {
+        let ready = std.os.term_poll(fd.borrow().raw_fd(), std.os.POLLIN, 20_000)
+        if ready <= 0 {
+            if resp_buf.is_empty() {
+                fail .Transport { message: "Timed out waiting for response from server." }
+            }
+            break
+        }
+        let n = try { std.os.read(fd, mut scratch)? } catch {
+            std.os.Errno { .. } => fail .Transport { message: "Failed reading HTTP response from server." }
+        }
+        if n == 0 { break }
+        resp_buf.push_bytes(scratch.view_of()[0..n])
+        if resp_buf.len() > HTTP_MAX_BODY_BYTES + HTTP_MAX_HEADER_BYTES {
+            fail .Protocol { message: "Server response exceeded maximum size." }
+        }
+    }
+    parse_raw_http_reply(resp_buf.view_of())?
+}
+
+pub fn client_http_exchange(
+    transport: ClientTransport,
+    method: str,
+    path_and_query: str,
+    extra_headers: Vec<(str, str)>,
+    body: [u8]
+) -> RawHttpReply needs { std.os.Libc, http.Client } fails { SyncClientError } {
+    match transport {
+        .UnixProxy { socket_path, edge_secret, server_url } => {
+            let fd = try { std.os.unix_connect(socket_path)? } catch {
+                std.os.Errno { .. } => fail .Transport { message: "Tailscale client proxy is not reachable." }
+            }
+            let hdrs: Vec<(str, str)> = [
+                ("X-LB-Edge-Secret", edge_secret.clone()),
+                ("X-LB-Target-URL", server_url.clone()),
+            ]
+            for h in extra_headers { hdrs.push((h.0.clone(), h.1.clone())) }
+            socket_http_exchange(move fd, method, path_and_query, hdrs.view_of(), body)?
+        }
+        .LoopbackTest { port, edge_secret, owner_login, node_id } => {
+            let fd = try { std.os.tcp_connect(0x7F000001u32, port, .None)? } catch {
+                std.os.Errno { .. } => fail .Transport { message: "Loopback test server is not reachable." }
+            }
+            let hdrs: Vec<(str, str)> = [
+                ("X-LB-Edge-Secret", edge_secret.clone()),
+                ("X-LB-TS-User-Login", owner_login.clone()),
+                ("X-LB-TS-Node-ID", node_id.clone()),
+            ]
+            for h in extra_headers { hdrs.push((h.0.clone(), h.1.clone())) }
+            socket_http_exchange(move fd, method, path_and_query, hdrs.view_of(), body)?
+        }
+        .DirectHttps { server_url } => {
+            let trimmed = server_url.trim()
+            while trimmed.ends_with("/") {
+                let v: view str = trimmed[0..(trimmed.len() - 1)]
+                trimmed = v.to_owned()
+            }
+            let url = "$trimmed$path_and_query"
+            let req = match method {
+                "POST" => http.ClientRequest.post(url)
+                "PUT" => http.ClientRequest.put(url)
+                "DELETE" => http.ClientRequest.delete(url)
+                _ => http.ClientRequest.get(url)
+            }
+            req = req.with_max_response_bytes(HTTP_MAX_BODY_BYTES)
+            req = req.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 20_000, idle_ms: 20_000, total_ms: 30_000 })
+            if body.len > 0 {
+                let copy = Vec.with_capacity<u8>(body.len)
+                for b in body { copy.push(b) }
+                req = req.with_bytes_body(move copy)
+            }
+            for h in extra_headers {
+                let req_copy = req.clone()
+                let hr: Result<http.ClientRequest, http.InvalidHeader> = try { Result.Ok(req_copy.with_header(h.0, h.1)?) } catch { e => Result.Err(move e) }
+                if hr is .Ok(next_req) { req = move next_req }
+            }
+            let resp = try { http.Client.execute(req)? } catch {
+                _ => fail .Transport { message: "Could not reach LoyaltyBase server over HTTPS." }
+            }
+            let out_hdrs: Vec<(str, str)> = []
+            for hk in ["x-lb-storm-state", "x-lb-retry-after-ms", "x-lb-recommended-sync-interval-ms", "retry-after", "content-type"] {
+                if resp.header(hk) is .Some(hv) {
+                    out_hdrs.push((hk.clone(), move hv))
+                }
+            }
+            let rb = resp.bytes()
+            let bvec = Vec.with_capacity<u8>(rb.len)
+            for b in rb { bvec.push(b) }
+            RawHttpReply {
+                status: resp.status
+                headers: move out_hdrs
+                body: move bvec
+            }
+        }
+    }
+}
+
+priv fn parse_storm_from_reply(reply: RawHttpReply) -> loyaltybase_core.StormDirectiveDto {
+    let dir = loyaltybase_core.StormDirectiveDto {}
+    let cur = std.json.Cursor.new(reply.body.view_of())
+    let from_json: Option<loyaltybase_core.StormDirectiveDto> = try {
+        let sf = cur.field("storm")?
+        let state_opt: Option<str> = try { sf.opt_str("state")? } catch { std.json.Bad { .. } => Option.None }
+        let state_s = state_opt ?? "normal"
+        let retry_opt: Option<i64> = try { Option.Some(sf.field("retryAfterMs")?.as_i64()?) } catch { std.json.Bad { .. } => Option.None }
+        let retry_ms = retry_opt ?? 0i64
+        let coal_opt: Option<i64> = try { Option.Some(sf.field("coalesceWindowMs")?.as_i64()?) } catch { std.json.Bad { .. } => Option.None }
+        let coal_ms = coal_opt ?? 0i64
+        let rec_opt: Option<i64> = try { Option.Some(sf.field("recommendedMinIntervalMs")?.as_i64()?) } catch { std.json.Bad { .. } => Option.None }
+        let rec_ms = rec_opt ?? 400i64
+        let rev_opt: Option<i64> = try { Option.Some(sf.field("serverRevision")?.as_i64()?) } catch { std.json.Bad { .. } => Option.None }
+        let srv_rev = rev_opt ?? 0i64
+        Option.Some(loyaltybase_core.StormDirectiveDto {
+            state: loyaltybase_core.StormState.from_wire_str(state_s)
+            retry_after_ms: retry_ms
+            coalesce_window_ms: coal_ms
+            recommended_min_interval_ms: rec_ms
+            server_revision: srv_rev
+        })
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    if from_json is .Some(d) {
+        dir = d
+    }
+    if reply.header("x-lb-storm-state") is .Some(ss) {
+        dir.state = loyaltybase_core.StormState.from_wire_str(ss)
+    }
+    if reply.header("x-lb-retry-after-ms") is .Some(rm) {
+        let p: Option<i64> = try { .Some(std.num.parse_i64(rm.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        if p is .Some(v) && v > dir.retry_after_ms { dir.retry_after_ms = v }
+    } else if reply.header("retry-after") is .Some(ra) {
+        let p: Option<i64> = try { .Some(std.num.parse_i64(ra.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        if p is .Some(secs) && secs * 1000 > dir.retry_after_ms { dir.retry_after_ms = secs * 1000 }
+    }
+    if reply.header("x-lb-recommended-sync-interval-ms") is .Some(ri) {
+        let p: Option<i64> = try { .Some(std.num.parse_i64(ri.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        if p is .Some(v) && v > 0 { dir.recommended_min_interval_ms = v }
+    }
+    dir
+}
+
+pub fn claim_pairing_via_transport(
+    transport: ClientTransport,
+    uri: loyaltybase_core.PairingUri,
+    device_name: str,
+    platform: str
+) -> loyaltybase_core.PairClaimResponseDto needs { std.os.Libc, http.Client } fails { SyncClientError } {
+    let payload = loyaltybase_core.encode_pair_claim_request_json(loyaltybase_core.PairClaimRequestDto {
+        code: uri.code.clone()
+        device_name: device_name.clone()
+        platform: platform.clone()
+    })
+    let reply = client_http_exchange(
+        transport,
+        "POST",
+        "/api/v1/pair/claim",
+        [("Content-Type", "application/json")],
+        std.bytes.of_str(payload)
+    )?
+    if reply.status != 200 {
+        fail .Protocol { message: "Pairing rejected by server (HTTP ${reply.status}). Generate a fresh pairing link and try again." }
+    }
+    let resp = try { loyaltybase_core.decode_pair_claim_response_json(reply.body)? } catch {
+        std.json.Bad { .. } => fail .Protocol { message: "Invalid pairing response from server." }
+    }
+    if std.text.ascii_upper_str(resp.server_id.trim()) != std.text.ascii_upper_str(uri.server_id.trim()) {
+        fail .ServerMismatch
+    }
+    resp
+}
+
+priv fn save_conflict_preview_image(
+    store: SharedCardStore,
+    conflict_id: str,
+    ext: str,
+    bytes_opt: Option<Vec<u8>>
+) -> str needs { std.sys.Fs } {
+    let .Some(bytes) = bytes_opt else { return "" }
+    let clean_ext = if ext.trim().is_empty() { "png" } else { std.text.ascii_lower_str(ext.trim()) }
+    let fname = "conflict-$conflict_id.$clean_ext"
+    let path = store.with { mut st => st.image_path(fname) }
+    let ok = try { std.sys.Fs.write_atomic(path, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if ok { fname } else { "" }
+}
+
+priv fn conflict_id_for(local_id: str, server_id: str) -> str {
+    let a = if local_id.is_empty() { "none" } else { local_id.clone() }
+    let b = if server_id.is_empty() { "none" } else { server_id.clone() }
+    "cf-$a-$b"
+}
+
+priv fn card_is_in_conflicts(conflicts: [loyaltybase_core.SyncConflictRecord], card_id: str) -> bool {
+    if card_id.is_empty() { return false }
+    for cf in conflicts {
+        if cf.local_card_id == card_id || cf.server_card_id == card_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn upload_image_to_server(
+    transport: ClientTransport,
+    token: str,
+    sha256: str,
+    ext: str,
+    bytes: [u8]
+) needs { std.os.Libc, http.Client } fails { SyncClientError } {
+    let norm = std.text.ascii_lower_str(sha256.trim())
+    if norm.len() != 64 { return }
+    let reply = client_http_exchange(
+        transport,
+        "PUT",
+        "/api/v1/images/$norm",
+        [
+            ("Authorization", "Bearer $token"),
+            ("X-LB-Image-Extension", ext.clone()),
+            ("Content-Type", content_type_for_image_ext(ext)),
+        ],
+        bytes
+    )?
+    if reply.status == 401 { fail .DeviceRevoked }
+    if reply.status != 200 {
+        fail .Protocol { message: "Image upload failed (HTTP ${reply.status})." }
+    }
+}
+
+priv fn download_image_from_server(
+    transport: ClientTransport,
+    token: str,
+    sha256: str
+) -> Option<Vec<u8>> needs { std.os.Libc, http.Client } fails { SyncClientError } {
+    let norm = std.text.ascii_lower_str(sha256.trim())
+    if norm.len() != 64 { return .None }
+    let reply = client_http_exchange(
+        transport,
+        "GET",
+        "/api/v1/images/$norm",
+        [("Authorization", "Bearer $token")],
+        []
+    )?
+    if reply.status == 401 { fail .DeviceRevoked }
+    if reply.status != 200 { return .None }
+    if loyaltybase_core.sha256_hex_bytes(reply.body) != norm {
+        return .None
+    }
+    .Some(move reply.body)
+}
+
+/// Runs one complete bi-directional sync cycle (Info -> Pull -> Merge/Duplicate Resolution -> Push).
+pub fn run_bidirectional_sync_once(
+    store: SharedCardStore,
+    transport: ClientTransport,
+    token: str,
+    policy: loyaltybase_core.DuplicateResolutionPolicy
+) -> SyncCycleSummary needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } fails { SyncClientError } {
+    let prof_res: Result<Option<loyaltybase_core.ClientSyncProfile>, loyaltybase_core.CardStoreError> = try {
+        Result.Ok(store.with { mut st => st.client_sync_profile()? }?)
+    } catch { e => Result.Err(move e) }
+    let profile = match move prof_res {
+        .Ok(.Some(p)) => p
+        .Ok(.None) => fail .NotPaired
+        .Err(_) => fail .Storage { message: "Could not load client sync profile." }
+    }
+
+    // 1. Verify server info & fingerprint
+    let info_reply = client_http_exchange(
+        transport,
+        "GET",
+        "/api/v1/info",
+        [("Authorization", "Bearer $token")],
+        []
+    )?
+    if info_reply.status == 401 { fail .DeviceRevoked }
+    if info_reply.status != 200 {
+        fail .Transport { message: "Server info failed (HTTP ${info_reply.status})." }
+    }
+    let info = try { loyaltybase_core.decode_server_info_json(info_reply.body)? } catch {
+        std.json.Bad { .. } => fail .Protocol { message: "Invalid /api/v1/info payload." }
+    }
+    if std.text.ascii_upper_str(info.server_id.trim()) != std.text.ascii_upper_str(profile.server_id.trim()) {
+        fail .ServerMismatch
+    }
+    let storm_dir = parse_storm_from_reply(info_reply)
+
+    // 2. Pull incremental delta since last_synced_revision
+    let since = if profile.last_synced_revision < 0 { 0i64 } else { profile.last_synced_revision }
+    let ch_reply = client_http_exchange(
+        transport,
+        "GET",
+        "/api/v1/changes?since=$since",
+        [("Authorization", "Bearer $token")],
+        []
+    )?
+    if ch_reply.status == 401 { fail .DeviceRevoked }
+    if ch_reply.status != 200 {
+        fail .Transport { message: "Sync pull failed (HTTP ${ch_reply.status})." }
+    }
+    let changes = try { loyaltybase_core.decode_changes_json(ch_reply.body)? } catch {
+        std.json.Bad { .. } => fail .Protocol { message: "Invalid /api/v1/changes payload." }
+    }
+    if std.text.ascii_upper_str(changes.server_id.trim()) != std.text.ascii_upper_str(profile.server_id.trim()) {
+        fail .ServerMismatch
+    }
+
+    // 3. Ensure pre-existing local cards are tracked in sync_card_meta
+    let track_res: Result<(), loyaltybase_core.CardStoreError> = try {
+        Result.Ok(store.with { mut st => st.ensure_all_cards_tracked_dirty()? }?)
+    } catch { e => Result.Err(move e) }
+    if track_res is .Err(_) {
+        fail .Storage { message: "Could not initialize local sync metadata." }
+    }
+
+    // 4. Download missing images for remote upserts before taking DB lock
+    let dl_images: Map<str, Vec<u8>> = Map.new()
+    for rc in changes.upserted {
+        let sha = std.text.ascii_lower_str(rc.image_sha256.trim())
+        if sha.len() != 64 || dl_images.contains(sha) { continue }
+        let has_local_res: Result<bool, loyaltybase_core.CardStoreError> = try {
+            Result.Ok(store.with { mut st => st.has_image_sha256(sha)? }?)
+        } catch { e => Result.Err(move e) }
+        let has_local = match has_local_res {
+            .Ok(b) => b
+            .Err(_) => false
+        }
+        if !has_local {
+            if download_image_from_server(transport, token, sha)? is .Some(bytes) {
+                dl_images.insert(move sha, move bytes)
+            }
+        }
+    }
+
+    let summary = SyncCycleSummary {
+        latest_revision: if changes.latest_revision > profile.last_synced_revision { changes.latest_revision } else { profile.last_synced_revision }
+        storm: storm_dir
+    }
+    let now_ns = std.sys.Clock.wall().ns
+
+    // 5. Reconcile pulled remote upserts & tombstones with local state using DuplicateResolutionPolicy
+    let reconcile_res: Result<(), loyaltybase_core.CardStoreError> = try {
+        let local_cards = store.with { mut st => st.all_cards()? }?
+        let metas_list = store.with { mut st => st.sync_card_metas()? }?
+        let conflicts = store.with { mut st => st.pending_sync_conflicts()? }?
+
+        let meta_map: Map<str, loyaltybase_core.SyncCardMeta> = Map.new()
+        for m in metas_list {
+            meta_map.insert(m.card_id.clone(), m.clone())
+        }
+        let local_by_id: Map<str, loyaltybase_core.StoredCard> = Map.new()
+        for lc in local_cards {
+            local_by_id.insert(lc.id.clone(), lc.clone())
+        }
+
+        // 5a. Process pulled upserts
+        for rc in changes.upserted {
+            let r_sha = std.text.ascii_lower_str(rc.image_sha256.trim())
+            let img_opt = dl_images.lookup(r_sha)
+
+            if local_by_id.lookup(rc.id) is .Some(lc) {
+                let lc_dto = lc.sync_dto()
+                let meta_opt = meta_map.lookup(rc.id)
+                let is_dirty = match meta_opt {
+                    .Some(m) => m.local_dirty || (!m.base_content_hash.is_empty() && loyaltybase_core.card_content_hash(lc_dto) != m.base_content_hash)
+                    .None => true
+                }
+                if !is_dirty || loyaltybase_core.cards_have_same_content(lc_dto, rc) {
+                    store.with { mut st => st.apply_remote_card(rc.clone(), img_opt.clone())? }?
+                    summary.pulled_upserts += 1
+                    summary.library_changed = true
+                } else {
+                    // Same-ID concurrent modification conflict
+                    match policy {
+                        .ServerLeads => {
+                            store.with { mut st => st.apply_remote_card(rc.clone(), img_opt.clone())? }?
+                            summary.pulled_upserts += 1
+                            summary.library_changed = true
+                        }
+                        .ClientLeads => {
+                            let next_m = match meta_opt {
+                                .Some(m) => m
+                                .None => loyaltybase_core.SyncCardMeta { card_id: rc.id.clone(), local_dirty: true }
+                            }
+                            next_m.local_dirty = true
+                            next_m.force_push = true
+                            store.with { mut st => st.upsert_sync_card_meta(next_m.clone())? }?
+                            meta_map.insert(rc.id.clone(), move next_m)
+                        }
+                        .UserTriage => {
+                            let cid = conflict_id_for(lc.id, rc.id)
+                            let prev_fname = save_conflict_preview_image(store, cid, rc.image_extension, img_opt)
+                            let rec = loyaltybase_core.SyncConflictRecord {
+                                id: move cid
+                                kind: .SameIdConflict
+                                local_card_id: lc.id.clone()
+                                server_card_id: rc.id.clone()
+                                local_card: .Some(move lc_dto)
+                                server_card: .Some(rc.clone())
+                                server_image_filename: move prev_fname
+                                detected_at_ns: now_ns
+                                reason: "Edited on both this device and the server."
+                            }
+                            store.with { mut st => st.upsert_sync_conflict(rec.clone())? }?
+                            conflicts.push(move rec)
+                            summary.new_conflicts += 1
+                        }
+                    }
+                }
+                continue
+            }
+
+            // Check if locally deleted while server updated it
+            if meta_map.lookup(rc.id) is .Some(dm) && dm.local_deleted {
+                if rc.revision <= dm.base_revision {
+                    continue
+                }
+                match policy {
+                    .ServerLeads => {
+                        store.with { mut st => st.apply_remote_card(rc.clone(), img_opt.clone())? }?
+                        summary.pulled_upserts += 1
+                        summary.library_changed = true
+                    }
+                    .ClientLeads => {
+                        let next_m = dm.clone()
+                        next_m.force_push = true
+                        store.with { mut st => st.upsert_sync_card_meta(next_m.clone())? }?
+                        meta_map.insert(rc.id.clone(), move next_m)
+                    }
+                    .UserTriage => {
+                        let cid = conflict_id_for(rc.id, rc.id)
+                        let prev_fname = save_conflict_preview_image(store, cid, rc.image_extension, img_opt)
+                        let rec = loyaltybase_core.SyncConflictRecord {
+                            id: move cid
+                            kind: .EditDeleteConflict
+                            local_card_id: rc.id.clone()
+                            server_card_id: rc.id.clone()
+                            local_card: .None
+                            server_card: .Some(rc.clone())
+                            server_image_filename: move prev_fname
+                            detected_at_ns: now_ns
+                            reason: "Deleted on this device, but edited on the server."
+                        }
+                        store.with { mut st => st.upsert_sync_conflict(rec.clone())? }?
+                        conflicts.push(move rec)
+                        summary.new_conflicts += 1
+                    }
+                }
+                continue
+            }
+
+            // Check for cross-ID duplicate against any existing local card
+            let dup_local: Option<loyaltybase_core.StoredCard> = .None
+            for lc in local_cards {
+                if lc.id == rc.id { continue }
+                if meta_map.lookup(lc.id) is .Some(lm) {
+                    if lm.triage_keep_both_with.contains(rc.id) { continue }
+                }
+                if loyaltybase_core.cards_are_duplicate_candidates(lc.sync_dto(), rc) {
+                    dup_local = .Some(lc.clone())
+                    break
+                }
+            }
+
+            if dup_local is .Some(lc) {
+                let lc_dto = lc.sync_dto()
+                if loyaltybase_core.cards_have_same_content(lc_dto, rc) {
+                    // Identical duplicate: adopt server card silently and drop local duplicate ID
+                    store.with { mut st =>
+                        st.apply_remote_tombstone(lc.id, 0, 0)?
+                        st.apply_remote_card(rc.clone(), img_opt.clone())?
+                    }?
+                    summary.pulled_upserts += 1
+                    summary.library_changed = true
+                } else {
+                    match policy {
+                        .ServerLeads => {
+                            store.with { mut st =>
+                                st.apply_remote_tombstone(lc.id, 0, 0)?
+                                st.apply_remote_card(rc.clone(), img_opt.clone())?
+                            }?
+                            summary.pulled_upserts += 1
+                            summary.library_changed = true
+                        }
+                        .ClientLeads => {
+                            let next_m = match meta_map.lookup(lc.id) {
+                                .Some(m) => m
+                                .None => loyaltybase_core.SyncCardMeta { card_id: lc.id.clone() }
+                            }
+                            next_m.local_dirty = true
+                            next_m.force_push = true
+                            next_m.replaces_duplicate_id = .Some(rc.id.clone())
+                            store.with { mut st => st.upsert_sync_card_meta(next_m.clone())? }?
+                            meta_map.insert(lc.id.clone(), move next_m)
+                        }
+                        .UserTriage => {
+                            let cid = conflict_id_for(lc.id, rc.id)
+                            let prev_fname = save_conflict_preview_image(store, cid, rc.image_extension, img_opt)
+                            let rec = loyaltybase_core.SyncConflictRecord {
+                                id: move cid
+                                kind: .DuplicateCard
+                                local_card_id: lc.id.clone()
+                                server_card_id: rc.id.clone()
+                                local_card: .Some(move lc_dto)
+                                server_card: .Some(rc.clone())
+                                server_image_filename: move prev_fname
+                                detected_at_ns: now_ns
+                                reason: "Duplicate loyalty card exists on both this device and the server."
+                            }
+                            store.with { mut st => st.upsert_sync_conflict(rec.clone())? }?
+                            conflicts.push(move rec)
+                            summary.new_conflicts += 1
+                        }
+                    }
+                }
+            } else {
+                // Brand new card from server
+                store.with { mut st => st.apply_remote_card(rc.clone(), img_opt.clone())? }?
+                summary.pulled_upserts += 1
+                summary.library_changed = true
+            }
+        }
+
+        // 5b. Process pulled tombstones
+        for tomb in changes.deleted {
+            if local_by_id.lookup(tomb.id) is .Some(lc) {
+                let meta_opt = meta_map.lookup(tomb.id)
+                let is_dirty = match meta_opt {
+                    .Some(m) => m.local_dirty
+                    .None => false
+                }
+                if !is_dirty {
+                    store.with { mut st => st.apply_remote_tombstone(tomb.id, tomb.deleted_at_ns, tomb.revision)? }?
+                    summary.pulled_deletes += 1
+                    summary.library_changed = true
+                } else {
+                    match policy {
+                        .ServerLeads => {
+                            store.with { mut st => st.apply_remote_tombstone(tomb.id, tomb.deleted_at_ns, tomb.revision)? }?
+                            summary.pulled_deletes += 1
+                            summary.library_changed = true
+                        }
+                        .ClientLeads => {
+                            let next_m = match meta_opt {
+                                .Some(m) => m
+                                .None => loyaltybase_core.SyncCardMeta { card_id: tomb.id.clone() }
+                            }
+                            next_m.local_dirty = true
+                            next_m.force_push = true
+                            store.with { mut st => st.upsert_sync_card_meta(next_m.clone())? }?
+                            meta_map.insert(tomb.id.clone(), move next_m)
+                        }
+                        .UserTriage => {
+                            let cid = conflict_id_for(lc.id, tomb.id)
+                            let rec = loyaltybase_core.SyncConflictRecord {
+                                id: move cid
+                                kind: .EditDeleteConflict
+                                local_card_id: lc.id.clone()
+                                server_card_id: tomb.id.clone()
+                                local_card: .Some(lc.sync_dto())
+                                server_card: .None
+                                server_image_filename: ""
+                                detected_at_ns: now_ns
+                                reason: "Edited on this device, but deleted on the server."
+                            }
+                            store.with { mut st => st.upsert_sync_conflict(rec.clone())? }?
+                            conflicts.push(move rec)
+                            summary.new_conflicts += 1
+                        }
+                    }
+                }
+            } else {
+                // Already absent locally; clear any pending local_deleted meta
+                store.with { mut st => st.delete_sync_card_meta(tomb.id)? }?
+            }
+        }
+        Result.Ok(())
+    } catch {
+        ce => Result.Err(move ce)
+    }
+    if reconcile_res is .Err(_) {
+        fail .Storage { message: "Could not reconcile pulled sync changes." }
+    }
+
+    // 6. Collect dirty local upserts & deletes (excluding cards blocked in User Triage) and push!
+    let prep_push_res: Result<(Vec<loyaltybase_core.SyncCardUpsertDto>, Vec<loyaltybase_core.SyncCardDeleteDto>, Vec<(str, str, Vec<u8>)>), loyaltybase_core.CardStoreError> = try {
+        let upserts: Vec<loyaltybase_core.SyncCardUpsertDto> = []
+        let deletes: Vec<loyaltybase_core.SyncCardDeleteDto> = []
+        let images_to_upload: Vec<(str, str, Vec<u8>)> = []
+        let seen_shas: Set<str> = Set.new()
+
+        let active_conflicts = store.with { mut st => st.pending_sync_conflicts()? }?
+        let metas = store.with { mut st => st.sync_card_metas()? }?
+        for m in metas {
+            if card_is_in_conflicts(active_conflicts.view_of(), m.card_id) {
+                continue
+            }
+            if m.local_deleted {
+                deletes.push(loyaltybase_core.SyncCardDeleteDto {
+                    id: m.card_id.clone()
+                    deleted_at_ns: if m.local_deleted_at_ns > 0 { m.local_deleted_at_ns } else { now_ns }
+                    base_revision: m.base_revision
+                    force: m.force_push || policy == .ClientLeads
+                })
+            } else if m.local_dirty {
+                let card_opt = store.with { mut st => st.card_by_id(m.card_id)? }?
+                if card_opt is .Some(card) {
+                    let dto = card.sync_dto()
+                    let sha = std.text.ascii_lower_str(dto.image_sha256.trim())
+                    if sha.len() == 64 && seen_shas.insert(sha.clone()) {
+                        let path = store.with { mut st => st.image_path(card.image_filename) }
+                        let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+                        if raw_opt is .Some(raw) {
+                            images_to_upload.push((move sha, dto.image_extension.clone(), move raw))
+                        }
+                    }
+                    upserts.push(loyaltybase_core.SyncCardUpsertDto {
+                        card: move dto
+                        base_revision: m.base_revision
+                        force: m.force_push || policy == .ClientLeads
+                        replaces_duplicate_id: m.replaces_duplicate_id.clone()
+                        keep_both_with_ids: m.triage_keep_both_with.clone()
+                    })
+                }
+            }
+        }
+        Result.Ok((move upserts, move deletes, move images_to_upload))
+    } catch {
+        ce => Result.Err(move ce)
+    }
+
+    let (upserts, deletes, images_to_upload) = match move prep_push_res {
+        .Ok(t) => t
+        .Err(_) => fail .Storage { message: "Could not prepare outgoing sync batch." }
+    }
+
+    if !upserts.is_empty() || !deletes.is_empty() {
+        for img in images_to_upload {
+            upload_image_to_server(transport, token, img.0, img.1, img.2.view_of())?
+        }
+
+        let batch_id = try { loyaltybase_core.uuid_v4_upper()? } catch { std.os.Errno { .. } => "BATCH-$now_ns" }
+        let push_req = loyaltybase_core.SyncPushRequestDto {
+            client_id: profile.device_id.clone()
+            batch_id: move batch_id
+            base_revision: summary.latest_revision
+            resolution_policy: policy
+            upserts: move upserts
+            deletes: move deletes
+        }
+        let body_json = loyaltybase_core.encode_sync_push_request_json(push_req)
+        let push_reply = client_http_exchange(
+            transport,
+            "POST",
+            "/api/v1/sync/push",
+            [
+                ("Authorization", "Bearer $token"),
+                ("Content-Type", "application/json"),
+            ],
+            std.bytes.of_str(body_json)
+        )?
+        if push_reply.status == 401 { fail .DeviceRevoked }
+        if push_reply.status == 429 {
+            let st_dir = parse_storm_from_reply(push_reply)
+            let msg = if st_dir.state == .Quarantined {
+                "Server temporarily quarantined this client for update storm protection."
+            } else {
+                "Server requested sync backoff (update storm protection)."
+            }
+            fail .StormBackoff { storm: st_dir, message: move msg }
+        }
+        if push_reply.status != 200 {
+            fail .Transport { message: "Sync push failed (HTTP ${push_reply.status})." }
+        }
+        let push_resp = try { loyaltybase_core.decode_sync_push_response_json(push_reply.body)? } catch {
+            std.json.Bad { .. } => fail .Protocol { message: "Invalid /api/v1/sync/push response." }
+        }
+        summary.storm = push_resp.storm
+        if push_resp.latest_revision > summary.latest_revision {
+            summary.latest_revision = push_resp.latest_revision
+        }
+
+        // Download any conflict server images before committing
+        let cf_imgs: Map<str, Vec<u8>> = Map.new()
+        for cf in push_resp.conflicts {
+            if cf.server_card is .Some(sc) {
+                let sha = std.text.ascii_lower_str(sc.image_sha256.trim())
+                if sha.len() == 64 && !cf_imgs.contains(sha) {
+                    if download_image_from_server(transport, token, sha)? is .Some(bytes) {
+                        cf_imgs.insert(move sha, move bytes)
+                    }
+                }
+            }
+        }
+
+        commit_push_response(store, push_resp, cf_imgs, policy, now_ns, mut summary)?
+    }
+
+    // 7. Persist updated client sync cursor
+    save_client_sync_cursor(store, loyaltybase_core.ClientSyncProfile {
+        server_url: profile.server_url.clone()
+        server_id: profile.server_id.clone()
+        device_id: profile.device_id.clone()
+        control_url: profile.control_url.clone()
+        last_synced_revision: summary.latest_revision
+        last_synced_at_ns: now_ns
+    })?
+
+    summary
+}
+
+priv fn commit_push_response(
+    store: SharedCardStore,
+    push_resp: loyaltybase_core.SyncPushResponseDto,
+    cf_imgs: Map<str, Vec<u8>>,
+    policy: loyaltybase_core.DuplicateResolutionPolicy,
+    now_ns: i64,
+    mut summary: SyncCycleSummary
+) needs { std.sys.Fs } fails { SyncClientError } {
+    let commit_res: Result<(), loyaltybase_core.CardStoreError> = try {
+        store.with { mut st =>
+            for acc in push_resp.accepted {
+                let exists_local = st.card_by_id(acc.local_card_id)? is .Some(_)
+                if exists_local {
+                    st.remap_local_card_id(acc.local_card_id, acc.canonical_card_id, acc.revision)?
+                    if acc.local_card_id != acc.canonical_card_id {
+                        summary.library_changed = true
+                    }
+                } else {
+                    st.delete_sync_card_meta(acc.local_card_id)?
+                }
+                summary.pushed_accepted += 1
+            }
+
+            for cf in push_resp.conflicts {
+                let img_opt: Option<Vec<u8>> = if cf.server_card is .Some(sc) {
+                    cf_imgs.lookup(std.text.ascii_lower_str(sc.image_sha256.trim()))
+                } else {
+                    .None
+                }
+                if policy == .ServerLeads && cf.kind != .StormOscillationFreeze {
+                    if cf.server_card is .Some(sc) {
+                        if !cf.local_card_id.is_empty() && cf.local_card_id != sc.id {
+                            st.apply_remote_tombstone(cf.local_card_id, 0, 0)?
+                        }
+                        st.apply_remote_card(sc.clone(), img_opt.clone())?
+                    } else if cf.server_deleted && !cf.local_card_id.is_empty() {
+                        st.apply_remote_tombstone(cf.local_card_id, now_ns, push_resp.latest_revision)?
+                    }
+                    summary.library_changed = true
+                } else {
+                    let local_snap: Option<loyaltybase_core.CardSyncDto> = if !cf.local_card_id.is_empty() {
+                        let c_opt = st.card_by_id(cf.local_card_id)?
+                        match move c_opt {
+                            .Some(c) => .Some(c.sync_dto())
+                            .None => .None
+                        }
+                    } else { .None }
+                    let cid = conflict_id_for(cf.local_card_id, cf.server_card_id)
+                    let prev_fname = if img_opt is .Some(bytes) {
+                        let prev_ext = if cf.server_card is .Some(sc) && !sc.image_extension.trim().is_empty() {
+                            std.text.ascii_lower_str(sc.image_extension.trim())
+                        } else {
+                            "png"
+                        }
+                        let fname = "conflict-$cid.$prev_ext"
+                        let ok = try { std.sys.Fs.write_atomic(st.image_path(fname), bytes)?; true } catch { std.sys.IoError { .. } => false }
+                        if ok { move fname } else { "" }
+                    } else { "" }
+                    st.upsert_sync_conflict(loyaltybase_core.SyncConflictRecord {
+                        id: move cid
+                        kind: cf.kind
+                        local_card_id: cf.local_card_id.clone()
+                        server_card_id: cf.server_card_id.clone()
+                        local_card: move local_snap
+                        server_card: cf.server_card.clone()
+                        server_image_filename: move prev_fname
+                        detected_at_ns: now_ns
+                        reason: cf.reason.clone()
+                    })?
+                    summary.new_conflicts += 1
+                }
+            }
+        }?
+        Result.Ok(())
+    } catch {
+        ce => Result.Err(move ce)
+    }
+    if commit_res is .Err(_) {
+        fail .Storage { message: "Could not commit sync push results." }
+    }
+}
+
+priv fn save_client_sync_cursor(
+    store: SharedCardStore,
+    prof: loyaltybase_core.ClientSyncProfile
+) needs { std.sys.Fs } fails { SyncClientError } {
+    let save_prof: Result<(), loyaltybase_core.CardStoreError> = try {
+        store.with { mut st => st.save_client_sync_profile(prof)? }?
+        Result.Ok(())
+    } catch { ce => Result.Err(move ce) }
+    if save_prof is .Err(_) {
+        fail .Storage { message: "Could not save client sync cursor." }
+    }
+}
+
+/// Applies the user's triage choice for a pending conflict and removes it from the queue.
+/// Returns `true` if the library or pending push state changed.
+pub fn resolve_sync_conflict(
+    store: SharedCardStore,
+    conflict_id: str,
+    choice: loyaltybase_core.ConflictResolutionChoice
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { loyaltybase_core.CardStoreError } {
+    let conflicts = store.with { mut st => st.pending_sync_conflicts()? }?
+    let target_opt: Option<loyaltybase_core.SyncConflictRecord> = .None
+    for c in conflicts {
+        if c.id == conflict_id {
+            target_opt = .Some(c.clone())
+            break
+        }
+    }
+    let .Some(rec) = move target_opt else { return false }
+
+    let preview_bytes: Option<Vec<u8>> = if !rec.server_image_filename.is_empty() {
+        let p = store.with { mut st => st.image_path(rec.server_image_filename) }
+        try { .Some(std.sys.Fs.read(p)?) } catch { std.sys.IoError { .. } => .None }
+    } else {
+        .None
+    }
+    let now_ns = std.sys.Clock.wall().ns
+
+    match choice {
+        .KeepServer => {
+            store.with { mut st =>
+                if rec.server_card is .Some(sc) {
+                    if !rec.local_card_id.is_empty() && rec.local_card_id != sc.id {
+                        st.apply_remote_tombstone(rec.local_card_id, 0, 0)?
+                    }
+                    st.apply_remote_card(sc, preview_bytes.clone())?
+                } else if !rec.local_card_id.is_empty() {
+                    st.apply_remote_tombstone(rec.local_card_id, now_ns, 0)?
+                }
+                st.remove_sync_conflict(rec.id)?
+            }?
+        }
+        .KeepClient => {
+            store.with { mut st =>
+                if rec.local_card is .Some(_) && !rec.local_card_id.is_empty() {
+                    let meta = match st.sync_card_meta_by_id(rec.local_card_id)? {
+                        .Some(m) => m
+                        .None => loyaltybase_core.SyncCardMeta { card_id: rec.local_card_id.clone() }
+                    }
+                    meta.local_dirty = true
+                    meta.local_deleted = false
+                    meta.force_push = true
+                    if !rec.server_card_id.is_empty() && rec.server_card_id != rec.local_card_id {
+                        meta.replaces_duplicate_id = .Some(rec.server_card_id.clone())
+                    }
+                    st.upsert_sync_card_meta(meta)?
+                } else if !rec.server_card_id.is_empty() {
+                    let meta = match st.sync_card_meta_by_id(rec.server_card_id)? {
+                        .Some(m) => m
+                        .None => loyaltybase_core.SyncCardMeta { card_id: rec.server_card_id.clone() }
+                    }
+                    meta.local_dirty = false
+                    meta.local_deleted = true
+                    meta.local_deleted_at_ns = now_ns
+                    meta.force_push = true
+                    st.upsert_sync_card_meta(meta)?
+                }
+                st.remove_sync_conflict(rec.id)?
+            }?
+        }
+        .KeepBoth => {
+            store.with { mut st =>
+                match (rec.local_card.clone(), rec.server_card.clone()) {
+                    (.Some(_lc), .Some(sc)) => {
+                        if rec.local_card_id == sc.id {
+                            // Same-ID conflict where user chose Keep Both: clone local card to a fresh UUID, apply server to original ID
+                            if st.card_by_id(rec.local_card_id)? is .Some(local_stored) {
+                                let img_path = st.image_path(local_stored.image_filename)
+                                let raw_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(img_path)?) } catch { std.sys.IoError { .. } => .None }
+                                if raw_opt is .Some(raw) {
+                                    let prep = loyaltybase_core.PreparedImage {
+                                        data: move raw
+                                        file_extension: local_stored.image_extension()
+                                    }
+                                    let draft = loyaltybase_core.CardDraft {
+                                        program_name: local_stored.program_name
+                                        member_name: local_stored.member_name
+                                        card_number: local_stored.card_number
+                                        expiry_month: local_stored.expiry_month
+                                        expiry_year: local_stored.expiry_year
+                                        note: local_stored.note
+                                        template: local_stored.template
+                                    }
+                                    let (new_id, _) = st.save_with_prepared_image(draft, prep, .None)?
+                                    let new_meta = match st.sync_card_meta_by_id(new_id)? {
+                                        .Some(m) => m
+                                        .None => loyaltybase_core.SyncCardMeta { card_id: new_id.clone() }
+                                    }
+                                    new_meta.local_dirty = true
+                                    if !new_meta.triage_keep_both_with.contains(sc.id) {
+                                        new_meta.triage_keep_both_with.push(sc.id.clone())
+                                    }
+                                    st.upsert_sync_card_meta(new_meta)?
+
+                                    st.apply_remote_card(sc.clone(), preview_bytes.clone())?
+                                    let srv_meta = match st.sync_card_meta_by_id(sc.id)? {
+                                        .Some(m) => m
+                                        .None => loyaltybase_core.SyncCardMeta { card_id: sc.id.clone() }
+                                    }
+                                    if !srv_meta.triage_keep_both_with.contains(new_id) {
+                                        srv_meta.triage_keep_both_with.push(move new_id)
+                                    }
+                                    st.upsert_sync_card_meta(srv_meta)?
+                                }
+                            }
+                        } else {
+                            // Cross-ID duplicate: apply server card locally AND keep local card dirty with keep_both link
+                            st.apply_remote_card(sc.clone(), preview_bytes.clone())?
+                            let srv_meta = match st.sync_card_meta_by_id(sc.id)? {
+                                .Some(m) => m
+                                .None => loyaltybase_core.SyncCardMeta { card_id: sc.id.clone() }
+                            }
+                            if !srv_meta.triage_keep_both_with.contains(rec.local_card_id) {
+                                srv_meta.triage_keep_both_with.push(rec.local_card_id.clone())
+                            }
+                            st.upsert_sync_card_meta(srv_meta)?
+
+                            let loc_meta = match st.sync_card_meta_by_id(rec.local_card_id)? {
+                                .Some(m) => m
+                                .None => loyaltybase_core.SyncCardMeta { card_id: rec.local_card_id.clone() }
+                            }
+                            loc_meta.local_dirty = true
+                            loc_meta.force_push = false
+                            loc_meta.replaces_duplicate_id = .None
+                            if !loc_meta.triage_keep_both_with.contains(sc.id) {
+                                loc_meta.triage_keep_both_with.push(sc.id.clone())
+                            }
+                            st.upsert_sync_card_meta(loc_meta)?
+                        }
+                    }
+                    (.Some(_), .None) => {
+                        // Local edited vs Server deleted: KeepBoth resurrects local card
+                        let loc_meta = match st.sync_card_meta_by_id(rec.local_card_id)? {
+                            .Some(m) => m
+                            .None => loyaltybase_core.SyncCardMeta { card_id: rec.local_card_id.clone() }
+                        }
+                        loc_meta.local_dirty = true
+                        loc_meta.force_push = true
+                        st.upsert_sync_card_meta(loc_meta)?
+                    }
+                    (.None, .Some(sc)) => {
+                        st.apply_remote_card(sc, preview_bytes.clone())?
+                    }
+                    (.None, .None) => ()
+                }
+                st.remove_sync_conflict(rec.id)?
+            }?
+        }
+    }
+
+    if !rec.server_image_filename.is_empty() {
+        let p = store.with { mut st => st.image_path(rec.server_image_filename) }
+        let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.remove(p)?) } catch { e => Result.Err(move e) }
+    }
+    true
+}
+
+// --- Background SyncClientSupervisor (Tailscale client helper + live SSE + bi-directional sync) ---
+
+priv struct ClientSupervisorSharedState {
+    status: ClientSyncStatus
+    last_error: Option<str>
+    policy: loyaltybase_core.DuplicateResolutionPolicy
+    device_token: Option<str>
+    newly_paired_token: Option<str>
+    token_revoked: bool
+    child_pid: u32
+    recommended_interval_ms: i64
+    backoff_until_ns: i64
+}
+
+pub enum ClientSupervisorCommand {
+    Start { config: SyncClientConfig, device_token: Option<str> }
+    Pair { uri: loyaltybase_core.PairingUri }
+    SyncNow
+    UpdatePolicy { policy: loyaltybase_core.DuplicateResolutionPolicy }
+    Unpair
+    Stop
+    Shutdown
+}
+
+pub linear struct SyncClientSupervisor {
+    pub store: SharedCardStore
+    priv state: std.sync.Shared<std.sync.Mutex<ClientSupervisorSharedState>>
+    priv stop_run: std.sync.Shared<std.sync.Atomic<bool>>
+    priv sync_requested: std.sync.Shared<std.sync.Atomic<bool>>
+    priv library_changed: std.sync.Shared<std.sync.Atomic<bool>>
+    priv pending_pair_uri: std.sync.Shared<std.sync.Mutex<Option<loyaltybase_core.PairingUri>>>
+    priv cmd_sink: std.sync.Sink<ClientSupervisorCommand>
+    priv cmd_rx: std.sync.Shared<std.sync.Mutex<Option<std.sync.Channel<ClientSupervisorCommand>>>>
+    priv wake_fd: i32
+}
+
+pub fn SyncClientSupervisor.new(store: SharedCardStore, wake_fd: i32 = -1) -> SyncClientSupervisor {
+    let ch = std.sync.Channel.new<ClientSupervisorCommand>(32)
+    let sink = ch.sink()
+    SyncClientSupervisor {
+        store: store.share()
+        state: std.sync.Shared.new_mutex(ClientSupervisorSharedState {
+            status: .Stopped
+            last_error: .None
+            policy: .ServerLeads
+            device_token: .None
+            newly_paired_token: .None
+            token_revoked: false
+            child_pid: 0
+            recommended_interval_ms: 400
+            backoff_until_ns: 0
+        })
+        stop_run: std.sync.Shared.new_atomic<bool>(false)
+        sync_requested: std.sync.Shared.new_atomic<bool>(false)
+        library_changed: std.sync.Shared.new_atomic<bool>(false)
+        pending_pair_uri: std.sync.Shared.new_mutex(Option.None)
+        cmd_sink: move sink
+        cmd_rx: std.sync.Shared.new_mutex(Option.Some(move ch))
+        wake_fd
+    }
+}
+
+pub fn SyncClientSupervisor.share(sup: SyncClientSupervisor) -> SyncClientSupervisor {
+    SyncClientSupervisor {
+        store: sup.store.share()
+        state: sup.state.share()
+        stop_run: sup.stop_run.share()
+        sync_requested: sup.sync_requested.share()
+        library_changed: sup.library_changed.share()
+        pending_pair_uri: sup.pending_pair_uri.share()
+        cmd_sink: std.sync.Sink.share(sup.cmd_sink)
+        cmd_rx: sup.cmd_rx.share()
+        wake_fd: sup.wake_fd
+    }
+}
+
+pub fn SyncClientSupervisor.release(move sup: SyncClientSupervisor) needs { std.sys.Fs } {
+    let SyncClientSupervisor { store, state, stop_run, sync_requested, library_changed, pending_pair_uri, cmd_sink, cmd_rx, wake_fd: _ } = move sup
+    store.release()
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_atomic(move stop_run)
+    std.sync.Shared.release_atomic(move sync_requested)
+    std.sync.Shared.release_atomic(move library_changed)
+    std.sync.Shared.release_mutex(move pending_pair_uri)
+    std.sync.Sink.release(move cmd_sink)
+    std.sync.Shared.release_mutex_with(move cmd_rx) { move opt =>
+        match move opt {
+            .Some(ch) => std.sync.Channel.release(move ch)
+            .None => ()
+        }
+    }
+}
+
+pub fn SyncClientSupervisor.status(sup: SyncClientSupervisor) -> ClientSyncStatus {
+    std.sync.Shared.with_mutex(sup.state) { mut st => st.status.clone() }
+}
+
+pub fn SyncClientSupervisor.last_error(sup: SyncClientSupervisor) -> Option<str> {
+    std.sync.Shared.with_mutex(sup.state) { mut st => st.last_error.clone() }
+}
+
+pub fn SyncClientSupervisor.take_library_changed_flag(sup: SyncClientSupervisor) -> bool {
+    std.sync.Shared.with(sup.library_changed) { a => a.swap(false, .AcqRel) }
+}
+
+pub fn SyncClientSupervisor.take_newly_paired_token(sup: SyncClientSupervisor) -> Option<str> {
+    std.sync.Shared.with_mutex(sup.state) { mut st => std.mem.replace(mut st.newly_paired_token, .None) }
+}
+
+pub fn SyncClientSupervisor.take_token_revoked_flag(sup: SyncClientSupervisor) -> bool {
+    std.sync.Shared.with_mutex(sup.state) { mut st =>
+        let r = st.token_revoked
+        st.token_revoked = false
+        r
+    }
+}
+
+pub fn SyncClientSupervisor.request_start(sup: SyncClientSupervisor, config: SyncClientConfig, device_token: Option<str>) {
+    std.sync.Shared.with_mutex(sup.state) { mut st =>
+        st.policy = config.resolution_policy
+        st.device_token = device_token.clone()
+    }
+    std.sync.Shared.with(sup.stop_run) { a => a.store(true, .Release) }
+    let _ = sup.cmd_sink.try_send(.Start { config: config.clone(), device_token: device_token.clone() })
+}
+
+pub fn SyncClientSupervisor.request_pair(sup: SyncClientSupervisor, uri: loyaltybase_core.PairingUri) {
+    std.sync.Shared.with_mutex(sup.pending_pair_uri) { mut p => p = .Some(uri.clone()) }
+    std.sync.Shared.with(sup.sync_requested) { a => a.store(true, .Release) }
+    let _ = sup.cmd_sink.try_send(.Pair { uri: uri.clone() })
+}
+
+pub fn SyncClientSupervisor.request_sync_now(sup: SyncClientSupervisor) {
+    std.sync.Shared.with(sup.sync_requested) { a => a.store(true, .Release) }
+    let _ = sup.cmd_sink.try_send(.SyncNow)
+}
+
+pub fn SyncClientSupervisor.set_policy(sup: SyncClientSupervisor, policy: loyaltybase_core.DuplicateResolutionPolicy) {
+    std.sync.Shared.with_mutex(sup.state) { mut st => st.policy = policy }
+    std.sync.Shared.with(sup.sync_requested) { a => a.store(true, .Release) }
+    let _ = sup.cmd_sink.try_send(.UpdatePolicy { policy })
+}
+
+pub fn SyncClientSupervisor.unpair_now(sup: SyncClientSupervisor) needs { std.os.Libc, std.sys.Fs } {
+    let _: Result<(), loyaltybase_core.CardStoreError> = try {
+        Result.Ok(sup.store.with { mut st => st.clear_client_sync_state()? }?)
+    } catch { e => Result.Err(move e) }
+    std.sync.Shared.with_mutex(sup.state) { mut st =>
+        st.device_token = .None
+        st.token_revoked = true
+        st.backoff_until_ns = 0
+    }
+    std.sync.Shared.with(sup.sync_requested) { a => a.store(true, .Release) }
+    set_client_status(sup.state, .Unpaired, .None, sup.wake_fd)
+    let _ = sup.cmd_sink.try_send(.Unpair)
+}
+
+pub fn SyncClientSupervisor.request_unpair(sup: SyncClientSupervisor) {
+    std.sync.Shared.with_mutex(sup.state) { mut st =>
+        st.device_token = .None
+        st.token_revoked = true
+    }
+    std.sync.Shared.with(sup.sync_requested) { a => a.store(true, .Release) }
+    let _ = sup.cmd_sink.try_send(.Unpair)
+}
+
+pub fn SyncClientSupervisor.request_stop(sup: SyncClientSupervisor) {
+    std.sync.Shared.with(sup.stop_run) { a => a.store(true, .Release) }
+    let _ = sup.cmd_sink.try_send(.Stop)
+}
+
+pub fn SyncClientSupervisor.request_shutdown(sup: SyncClientSupervisor) {
+    std.sync.Shared.with(sup.stop_run) { a => a.store(true, .Release) }
+    let _ = sup.cmd_sink.try_send(.Shutdown)
+    std.sync.Sink.close(sup.cmd_sink)
+}
+
+pub fn SyncClientSupervisor.terminate_child_now(sup: SyncClientSupervisor) needs { std.sys.Process } {
+    std.sync.Shared.with(sup.stop_run) { a => a.store(true, .Release) }
+    let pid = std.sync.Shared.with_mutex(sup.state) { mut st => st.child_pid }
+    if pid > 0 {
+        let _: Result<(), std.os.Errno> = try { Result.Ok(std.sys.Process.kill(pid.to_u64(), 15)?) } catch { e => Result.Err(e) }
+    }
+}
+
+priv fn set_client_status(
+    state: std.sync.Shared<std.sync.Mutex<ClientSupervisorSharedState>>,
+    status: ClientSyncStatus,
+    err: Option<str>,
+    wake_fd: i32
+) needs { std.os.Libc } {
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.status = status.clone()
+        st.last_error = err.clone()
+    }
+    if wake_fd >= 0 {
+        let b: Vec<u8> = [1]
+        let _: Result<(), std.os.Errno> = try { Result.Ok(std.os.write_raw_all(wake_fd, b)?) } catch { e => Result.Err(e) }
+    }
+}
+
+priv fn notify_client_wake(wake_fd: i32) needs { std.os.Libc } {
+    if wake_fd >= 0 {
+        let b: Vec<u8> = [1]
+        let _: Result<(), std.os.Errno> = try { Result.Ok(std.os.write_raw_all(wake_fd, b)?) } catch { e => Result.Err(e) }
+    }
+}
+
+priv fn build_client_transport(config: SyncClientConfig, edge_secret: str, server_url: str) -> ClientTransport {
+    if config.use_system_tailscale {
+        .DirectHttps { server_url: server_url.clone() }
+    } else {
+        .UnixProxy {
+            socket_path: config.proxy_socket_path.clone()
+            edge_secret: edge_secret.clone()
+            server_url: server_url.clone()
+        }
+    }
+}
+
+priv fn perform_pending_pair_if_any(
+    sup: SyncClientSupervisor,
+    config: SyncClientConfig,
+    edge_secret: str
+) -> bool needs { std.os.Libc, std.sys.Fs, http.Client } {
+    let uri_opt = std.sync.Shared.with_mutex(sup.pending_pair_uri) { mut p => std.mem.replace(mut p, .None) }
+    let .Some(uri) = move uri_opt else { return false }
+
+    set_client_status(sup.state, .Pairing, .None, sup.wake_fd)
+    let transport = build_client_transport(config, edge_secret, uri.server_url)
+    let claim_res: Result<loyaltybase_core.PairClaimResponseDto, SyncClientError> = try {
+        Result.Ok(claim_pairing_via_transport(transport, uri.clone(), config.device_name, config.platform)?)
+    } catch { e => Result.Err(move e) }
+
+    match move claim_res {
+        .Ok(claimed) => {
+            let prof = loyaltybase_core.ClientSyncProfile {
+                server_url: uri.server_url.clone()
+                server_id: claimed.server_id.clone()
+                device_id: claimed.device_id.clone()
+                control_url: uri.control_url.clone()
+                last_synced_revision: 0
+                last_synced_at_ns: 0
+            }
+            let _: Result<(), loyaltybase_core.CardStoreError> = try {
+                Result.Ok(sup.store.with { mut st =>
+                    st.clear_sync_conflicts()?
+                    st.save_client_sync_profile(prof)?
+                }?)
+            } catch { e => Result.Err(move e) }
+            std.sync.Shared.with_mutex(sup.state) { mut st =>
+                st.device_token = .Some(claimed.device_token.clone())
+                st.newly_paired_token = .Some(claimed.device_token.clone())
+                st.token_revoked = false
+                st.backoff_until_ns = 0
+            }
+            std.sync.Shared.with(sup.sync_requested) { a => a.store(true, .Release) }
+            notify_client_wake(sup.wake_fd)
+            true
+        }
+        .Err(.ServerMismatch) => {
+            set_client_status(sup.state, .ServerMismatch, .Some("Server fingerprint mismatch."), sup.wake_fd)
+            false
+        }
+        .Err(.Protocol { message }) | .Err(.Transport { message }) => {
+            set_client_status(sup.state, .Failed { message: message.clone() }, .Some(move message), sup.wake_fd)
+            false
+        }
+        .Err(_) => {
+            set_client_status(sup.state, .Failed { message: "Pairing failed." }, .Some("Pairing failed."), sup.wake_fd)
+            false
+        }
+    }
+}
+
+priv fn execute_client_sync_turn(
+    sup: SyncClientSupervisor,
+    config: SyncClientConfig,
+    edge_secret: str
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let now_ns = std.sys.Clock.wall().ns
+    let (tok_opt, policy, backoff_until) = std.sync.Shared.with_mutex(sup.state) { mut st =>
+        (st.device_token.clone(), st.policy, st.backoff_until_ns)
+    }
+    if backoff_until > now_ns {
+        return
+    }
+    let .Some(token) = move tok_opt else {
+        set_client_status(sup.state, .Unpaired, .None, sup.wake_fd)
+        return
+    }
+    let prof_res: Result<Option<loyaltybase_core.ClientSyncProfile>, loyaltybase_core.CardStoreError> = try {
+        Result.Ok(sup.store.with { mut st => st.client_sync_profile()? }?)
+    } catch { e => Result.Err(move e) }
+    let profile = match move prof_res {
+        .Ok(.Some(p)) => p
+        _ => {
+            set_client_status(sup.state, .Unpaired, .None, sup.wake_fd)
+            return
+        }
+    }
+
+    set_client_status(sup.state, .Syncing, .None, sup.wake_fd)
+    let transport = build_client_transport(config, edge_secret, profile.server_url)
+    let sync_res: Result<SyncCycleSummary, SyncClientError> = try {
+        Result.Ok(run_bidirectional_sync_once(sup.store, transport, token, policy)?)
+    } catch { e => Result.Err(move e) }
+
+    match move sync_res {
+        .Ok(sum) => {
+            std.sync.Shared.with_mutex(sup.state) { mut st =>
+                st.recommended_interval_ms = if sum.storm.recommended_min_interval_ms < 400 { 400i64 } else { sum.storm.recommended_min_interval_ms }
+                st.backoff_until_ns = 0
+            }
+            if sum.library_changed || sum.new_conflicts > 0 {
+                std.sync.Shared.with(sup.library_changed) { a => a.store(true, .Release) }
+            }
+            set_client_status(
+                sup.state,
+                .Online { last_synced_ns: std.sys.Clock.wall().ns, revision: sum.latest_revision, storm_state: sum.storm.state },
+                .None,
+                sup.wake_fd
+            )
+        }
+        .Err(.DeviceRevoked) => {
+            let _: Result<(), loyaltybase_core.CardStoreError> = try {
+                Result.Ok(sup.store.with { mut st => st.clear_client_sync_state()? }?)
+            } catch { e => Result.Err(move e) }
+            std.sync.Shared.with_mutex(sup.state) { mut st =>
+                st.device_token = .None
+                st.token_revoked = true
+            }
+            set_client_status(sup.state, .DeviceRevoked, .Some("This device was revoked by the LoyaltyBase server."), sup.wake_fd)
+        }
+        .Err(.ServerMismatch) => {
+            set_client_status(sup.state, .ServerMismatch, .Some("Connected server ID does not match paired server."), sup.wake_fd)
+        }
+        .Err(.StormBackoff { storm, message }) => {
+            let wait_ms = if storm.retry_after_ms < 1_000 { 2_000i64 } else { storm.retry_after_ms }
+            std.sync.Shared.with_mutex(sup.state) { mut st =>
+                st.backoff_until_ns = std.sys.Clock.wall().ns + wait_ms * 1_000_000
+                st.recommended_interval_ms = if storm.recommended_min_interval_ms > wait_ms { storm.recommended_min_interval_ms } else { wait_ms }
+            }
+            set_client_status(sup.state, .StormBackoff { retry_after_ms: wait_ms, storm_state: storm.state, message: message.clone() }, .Some(move message), sup.wake_fd)
+        }
+        .Err(.NotPaired) => {
+            set_client_status(sup.state, .Unpaired, .None, sup.wake_fd)
+        }
+        .Err(.Transport { message }) | .Err(.Protocol { message }) | .Err(.Storage { message }) => {
+            set_client_status(sup.state, .Offline { last_synced_ns: profile.last_synced_at_ns, reason: message.clone() }, .Some(move message), sup.wake_fd)
+        }
+    }
+}
+
+priv struct SseSessionTarget {
+    edge_secret: str
+    server_url: str
+    token: str
+    device_id: str
+}
+
+priv fn poll_sse_session_until_interrupt(
+    sup: SyncClientSupervisor,
+    config: SyncClientConfig,
+    target: SseSessionTarget
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    if config.use_system_tailscale {
+        // Direct HTTPS mode polls periodically & immediately on local sync requests
+        let steps: u64 = 0
+        while !is_flag_set(sup.stop_run) && steps < 40 {
+            if (std.sync.Shared.with(sup.sync_requested) { a => a.swap(false, .AcqRel) }) {
+                return
+            }
+            let _ = std.os.term_poll(-1, 0, 250)
+            steps += 1
+        }
+        return
+    }
+
+    let fd_res: Result<std.os.Fd, std.os.Errno> = try { Result.Ok(std.os.unix_connect(config.proxy_socket_path)?) } catch { e => Result.Err(e) }
+    let .Ok(fd) = move fd_res else { return }
+    defer std.os.close_quiet(move fd)
+
+    let req = "GET /api/v1/events HTTP/1.1\r\nHost: loyaltybase.local\r\nConnection: close\r\nAccept: text/event-stream\r\nX-LB-Edge-Secret: ${target.edge_secret}\r\nX-LB-Target-URL: ${target.server_url}\r\nAuthorization: Bearer ${target.token}\r\n\r\n"
+    let wrote = try { std.os.write_all(fd, std.bytes.of_str(req))?; true } catch { std.os.Errno { .. } => false }
+    if !wrote { return }
+
+    let buf = std.bytes.Bytes.new()
+    let scratch: Vec<u8> = Vec.with_capacity(4096)
+    for _ in 0..4096 { scratch.push(0) }
+    let headers_done = false
+    let current_event = ""
+
+    while !is_flag_set(sup.stop_run) {
+        if (std.sync.Shared.with(sup.sync_requested) { a => a.swap(false, .AcqRel) }) {
+            let _ = perform_pending_pair_if_any(sup, config, target.edge_secret)
+            execute_client_sync_turn(sup, config, target.edge_secret)
+            // Check if token was cleared/unpaired
+            let still_has_tok = std.sync.Shared.with_mutex(sup.state) { mut st => st.device_token is .Some(_) }
+            if !still_has_tok { return }
+        }
+        let now_ns = std.sys.Clock.wall().ns
+        let bo_expired = std.sync.Shared.with_mutex(sup.state) { mut st => st.backoff_until_ns > 0 && now_ns >= st.backoff_until_ns }
+        if bo_expired {
+            std.sync.Shared.with_mutex(sup.state) { mut st => st.backoff_until_ns = 0 }
+            execute_client_sync_turn(sup, config, target.edge_secret)
+        }
+
+        let ready = std.os.term_poll(fd.borrow().raw_fd(), std.os.POLLIN, 250)
+        if ready == 0 { continue }
+        if ready < 0 { return }
+
+        let n = try { std.os.read(fd, mut scratch)? } catch { std.os.Errno { .. } => 0u64 }
+        if n == 0 { return }
+        buf.push_bytes(scratch.view_of()[0..n])
+
+        if !headers_done {
+            if find_crlf2(buf.view_of()) is .Some(hend) {
+                let head_opt: Option<str> = try { .Some(std.text.from_utf8_slice(buf.view_of()[0..hend])?) } catch { std.Malformed { .. } => .None }
+                let .Some(head_s) = move head_opt else { return }
+                if head_s.contains(" 401 ") {
+                    let _: Result<(), loyaltybase_core.CardStoreError> = try {
+                        Result.Ok(sup.store.with { mut st => st.clear_client_sync_state()? }?)
+                    } catch { e => Result.Err(move e) }
+                    std.sync.Shared.with_mutex(sup.state) { mut st =>
+                        st.device_token = .None
+                        st.token_revoked = true
+                    }
+                    set_client_status(sup.state, .DeviceRevoked, .Some("This device was revoked by the LoyaltyBase server."), sup.wake_fd)
+                    return
+                }
+                if !head_s.contains(" 200 ") { return }
+                let rem = buf.view_of()[(hend + 4)..buf.len()]
+                let rem_copy = Vec.with_capacity<u8>(rem.len)
+                for b in rem { rem_copy.push(b) }
+                buf.clear()
+                buf.push_bytes(rem_copy.view_of())
+                headers_done = true
+            } else {
+                continue
+            }
+        }
+
+        // Parse SSE lines
+        while true {
+            let txt_opt: Option<str> = try { .Some(std.text.from_utf8_slice(buf.view_of())?) } catch { std.Malformed { .. } => .None }
+            let .Some(txt) = move txt_opt else { break }
+            let nl: Option<u64> = try { .Some(txt.find("\n")?) } catch { NotFound { .. } => .None }
+            let .Some(pos) = nl else { break }
+            let line = txt[0..pos].trim()
+            let rem = txt[(pos + 1)..txt.len()]
+            buf.clear()
+            buf.push_str(rem)
+
+            if line.is_empty() {
+                current_event = ""
+                continue
+            }
+            if line.starts_with("event:") {
+                current_event = line[6..line.len()].trim()
+                if current_event == "revoked" {
+                    let _: Result<(), loyaltybase_core.CardStoreError> = try {
+                        Result.Ok(sup.store.with { mut st => st.clear_client_sync_state()? }?)
+                    } catch { e => Result.Err(move e) }
+                    std.sync.Shared.with_mutex(sup.state) { mut st =>
+                        st.device_token = .None
+                        st.token_revoked = true
+                    }
+                    set_client_status(sup.state, .DeviceRevoked, .Some("This device was revoked by the LoyaltyBase server."), sup.wake_fd)
+                    return
+                }
+            } else if line.starts_with("data:") {
+                let data_str = line[5..line.len()].trim()
+                if current_event == "revision" {
+                    let ev_opt: Option<loyaltybase_core.RevisionEventDto> = try {
+                        .Some(loyaltybase_core.decode_revision_event_json(std.bytes.of_str(data_str))?)
+                    } catch { std.json.Bad { .. } => .None }
+                    if ev_opt is .Some(ev) {
+                        let is_self = match ev.origin_device_id {
+                            .Some(orig) => std.text.ascii_upper_str(orig.trim()) == std.text.ascii_upper_str(target.device_id.trim())
+                            .None => false
+                        }
+                        let prof_r: Result<Option<loyaltybase_core.ClientSyncProfile>, loyaltybase_core.CardStoreError> = try {
+                            Result.Ok(sup.store.with { mut st => st.client_sync_profile()? }?)
+                        } catch { e => Result.Err(move e) }
+                        let cur_rev = match move prof_r {
+                            .Ok(.Some(p)) => p.last_synced_revision
+                            _ => 0i64
+                        }
+                        if !is_self && ev.revision > cur_rev {
+                            execute_client_sync_turn(sup, config, target.edge_secret)
+                        }
+                    }
+                } else if current_event == "storm" {
+                    let dir = loyaltybase_core.decode_storm_directive_json(std.bytes.of_str(data_str))
+                    std.sync.Shared.with_mutex(sup.state) { mut st =>
+                        if dir.recommended_min_interval_ms > 0 {
+                            st.recommended_interval_ms = dir.recommended_min_interval_ms
+                        }
+                        if dir.retry_after_ms > 0 {
+                            st.backoff_until_ns = std.sys.Clock.wall().ns + dir.retry_after_ms * 1_000_000
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_client_sync_session_loop(
+    sup: SyncClientSupervisor,
+    config: SyncClientConfig,
+    edge_secret: str
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client } {
+    while !is_flag_set(sup.stop_run) {
+        let _ = perform_pending_pair_if_any(sup, config, edge_secret)
+
+        let tok_opt = std.sync.Shared.with_mutex(sup.state) { mut st => st.device_token.clone() }
+        let prof_res: Result<Option<loyaltybase_core.ClientSyncProfile>, loyaltybase_core.CardStoreError> = try {
+            Result.Ok(sup.store.with { mut st => st.client_sync_profile()? }?)
+        } catch { e => Result.Err(move e) }
+        let prof_opt: Option<loyaltybase_core.ClientSyncProfile> = match move prof_res {
+            .Ok(o) => move o
+            .Err(_) => .None
+        }
+
+        match (move tok_opt, move prof_opt) {
+            (.Some(token), .Some(prof)) => {
+                execute_client_sync_turn(sup, config, edge_secret)
+                if is_flag_set(sup.stop_run) { break }
+                let still_has = std.sync.Shared.with_mutex(sup.state) { mut st => st.device_token is .Some(_) }
+                if still_has {
+                    poll_sse_session_until_interrupt(sup, config, SseSessionTarget {
+                        edge_secret: edge_secret.clone()
+                        server_url: prof.server_url
+                        token: move token
+                        device_id: prof.device_id
+                    })
+                }
+                if !is_flag_set(sup.stop_run) {
+                    let _ = try { std.tasks.sleep(std.time.millis(500))? } catch { std.tasks.Cancelled { .. } => break }
+                }
+            }
+            _ => {
+                let cur_st = sup.status()
+                if !(cur_st is .Unpaired) && !(cur_st is .DeviceRevoked) && !(cur_st is .Failed { .. }) && !(cur_st is .ServerMismatch) {
+                    set_client_status(sup.state, .Unpaired, .None, sup.wake_fd)
+                }
+                let _ = try { std.tasks.sleep(std.time.millis(250))? } catch { std.tasks.Cancelled { .. } => break }
+            }
+        }
+    }
+}
+
+priv fn run_configured_client(
+    sup: SyncClientSupervisor,
+    config: SyncClientConfig
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, PosixServerFfi, http.Client } {
+    std.sync.Shared.with(sup.stop_run) { a => a.store(false, .Release) }
+
+    if config.use_system_tailscale {
+        run_client_sync_session_loop(sup, config, "")
+        return
+    }
+
+    let exists = try { std.sys.Fs.exists(config.helper_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        let msg = "Tailscale edge helper not found at ${config.helper_path}."
+        set_client_status(sup.state, .HelperMissing { message: msg.clone() }, .Some(move msg), sup.wake_fd)
+        return
+    }
+
+    set_client_status(sup.state, .StartingTailscale, .None, sup.wake_fd)
+    let _: Result<(), std.sys.IoError> = try { Result.Ok(std.sys.Fs.make_dir_all(config.state_directory)?) } catch { e => Result.Err(move e) }
+    let _ = chmod_path(config.state_directory, 0o700)
+
+    let edge_secret = try { generate_random_token(32)? } catch {
+        RandomTokenError.GenerationFailed => {
+            set_client_status(sup.state, .Failed { message: "Could not generate client proxy secret." }, .Some("Could not generate client proxy secret."), sup.wake_fd)
+            return
+        }
+    }
+
+    let args: Vec<str> = [
+        "--mode", "client",
+        "--proxy-unix", config.proxy_socket_path.clone(),
+        "--state-dir", config.state_directory.clone(),
+        "--hostname", sanitized_hostname(config.hostname),
+    ]
+    if config.control_url is .Some(ctrl) {
+        let ct = ctrl.trim()
+        if !ct.is_empty() {
+            args.push("--control-url")
+            args.push(move ct)
+        }
+    }
+    let cmd = std.sys.Command {
+        program: config.helper_path.clone()
+        args: move args
+        cwd: ""
+        env: .Some(build_helper_env(config.base_env, edge_secret, config.auth_key))
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+    }
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch { e => Result.Err(move e) }
+
+    let child = match move child_res {
+        .Ok(c) => c
+        .Err(_) => {
+            set_client_status(sup.state, .Failed { message: "Failed to spawn Tailscale client helper." }, .Some("Failed to spawn Tailscale client helper."), sup.wake_fd)
+            return
+        }
+    }
+    std.sync.Shared.with_mutex(sup.state) { mut st => st.child_pid = child.pid() }
+
+    let helper_ready = std.sync.Shared.new_atomic<bool>(false)
+    let sync_stop = std.sync.Shared.new_atomic<bool>(false)
+    let line_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let exited = false
+
+    // Wait for Tailscale client helper to emit `running`, while handling `needs_login`
+    while !is_flag_set(sup.stop_run) && !is_flag_set(helper_ready) {
+        let n = try { child.read_stdout_within(mut line_buf, 100_000_000)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n > 0 {
+            while true {
+                let view_opt: Option<str> = try { .Some(std.text.from_utf8_slice(line_buf.view_of())?) } catch { std.Malformed { .. } => .None }
+                let .Some(view_s) = move view_opt else { break }
+                let nl: Option<u64> = try { .Some(view_s.find("\n")?) } catch { NotFound { .. } => .None }
+                let .Some(pos) = nl else { break }
+                let line_str = view_s[0..pos]
+                let rem_str = view_s[(pos + 1)..view_s.len()]
+                line_buf.clear()
+                line_buf.push_str(rem_str)
+
+                if EdgeHelperEvent.parse_line(line_str) is .Some(ev) {
+                    if ev.event == "starting" {
+                        set_client_status(sup.state, .StartingTailscale, .None, sup.wake_fd)
+                    } else if ev.event == "needs_login" {
+                        if ev.auth_url is .Some(au) {
+                            set_client_status(sup.state, .TailscaleLoginRequired { auth_url: move au }, .None, sup.wake_fd)
+                        }
+                    } else if ev.event == "running" {
+                        std.sync.Shared.with(helper_ready) { a => a.store(true, .Release) }
+                        break
+                    } else if ev.event == "error" {
+                        let msg = ev.message ?? "Tailscale client helper reported an error."
+                        set_client_status(sup.state, .Failed { message: msg.clone() }, .Some(move msg), sup.wake_fd)
+                    }
+                }
+            }
+        }
+        let _ = try { child.read_stderr_within(mut err_buf, 0)? } catch { std.sys.IoError { .. } => 0u64 }
+        let done: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => Option.None }
+        if done is .Some(_) {
+            exited = true
+            break
+        }
+    }
+
+    if is_flag_set(helper_ready) && !is_flag_set(sup.stop_run) {
+        // Run bi-directional sync & SSE session while monitoring the tsnet helper child
+        let sup_worker = sup.share()
+        let cfg_worker = config.clone()
+        let sec_worker = edge_secret.clone()
+        let worker_slot = std.sync.Shared.new_mutex(Option.Some((move sup_worker, move cfg_worker, move sec_worker)))
+        scope {
+            let sync_task = fork {
+                let ws = worker_slot.share()
+                let opt = std.sync.Shared.with_mutex(ws) { mut s => std.mem.replace(mut s, .None) }
+                std.sync.Shared.release_mutex_with(move ws) { move s =>
+                    match move s {
+                        .Some((sp, _, _)) => sp.release()
+                        .None => ()
+                    }
+                }
+                match move opt {
+                    .Some((sp, cfg, sec)) => {
+                        run_client_sync_session_loop(sp, cfg, sec)
+                        sp.release()
+                    }
+                    .None => ()
+                }
+            }
+
+            while !is_flag_set(sup.stop_run) {
+                let _ = try { child.read_stdout_within(mut line_buf, 200_000_000)? } catch { std.sys.IoError { .. } => 0u64 }
+                let _ = try { child.read_stderr_within(mut err_buf, 0)? } catch { std.sys.IoError { .. } => 0u64 }
+                let done: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => Option.None }
+                if done is .Some(_) {
+                    exited = true
+                    std.sync.Shared.with(sup.stop_run) { a => a.store(true, .Release) }
+                    break
+                }
+            }
+            std.tasks.Task.join_ok(move sync_task)
+        }
+        std.sync.Shared.release_mutex_with(move worker_slot) { move s =>
+            match move s {
+                .Some((sp, _, _)) => sp.release()
+                .None => ()
+            }
+        }
+    }
+
+    std.sync.Shared.release_atomic(move helper_ready)
+    std.sync.Shared.release_atomic(move sync_stop)
+    child.close_stdin()
+    if !exited {
+        let _w: Option<std.sys.Exit> = try { child.wait_within(500_000_000)? } catch { std.sys.IoError { .. } => Option.None }
+        child.abort()
+    } else {
+        let _: Result<std.sys.Exit, std.sys.IoError> = try { Result.Ok(child.close_exit()?) } catch { e => Result.Err(move e) }
+    }
+    std.sync.Shared.with_mutex(sup.state) { mut st => st.child_pid = 0 }
+}
+
+pub fn SyncClientSupervisor.run_loop(sup: SyncClientSupervisor) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, PosixServerFfi, http.Client } {
+    let rx_opt = std.sync.Shared.with_mutex(sup.cmd_rx) { mut slot => std.mem.replace(mut slot, .None) }
+    let .Some(cmd_rx) = move rx_opt else { return }
+    defer std.sync.Channel.release(move cmd_rx)
+
+    while true {
+        let cmd_res: Result<ClientSupervisorCommand, std.sync.ChannelClosed> = try { Result.Ok(cmd_rx.recv()?) } catch { e => Result.Err(e) }
+        let .Ok(cmd) = move cmd_res else { break }
+        match move cmd {
+            .Start { config, device_token } => {
+                std.sync.Shared.with_mutex(sup.state) { mut st =>
+                    st.policy = config.resolution_policy
+                    st.device_token = device_token.clone()
+                }
+                run_configured_client(sup, config)
+                if is_flag_set(sup.stop_run) {
+                    set_client_status(sup.state, .Stopped, .None, sup.wake_fd)
+                }
+            }
+            .Unpair => {
+                let _: Result<(), loyaltybase_core.CardStoreError> = try {
+                    Result.Ok(sup.store.with { mut st => st.clear_client_sync_state()? }?)
+                } catch { e => Result.Err(move e) }
+                set_client_status(sup.state, .Unpaired, .None, sup.wake_fd)
+            }
+            .Stop => {
+                set_client_status(sup.state, .Stopped, .None, sup.wake_fd)
+            }
+            .Shutdown => {
+                set_client_status(sup.state, .Stopped, .None, sup.wake_fd)
+                break
+            }
+            .Pair { .. } | .SyncNow | .UpdatePolicy { .. } => ()
+        }
+    }
+}
+
+pub fn run_client_supervisor_slot(
+    move slot_ref: std.sync.Shared<std.sync.Mutex<Option<SyncClientSupervisor>>>
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, PosixServerFfi, http.Client } {
+    let opt = std.sync.Shared.with_mutex(slot_ref) { mut slot => std.mem.replace(mut slot, .None) }
+    std.sync.Shared.release_mutex_with(move slot_ref) { move slot =>
+        match move slot {
+            .Some(s) => s.release()
+            .None => ()
+        }
+    }
+    match move opt {
+        .Some(s) => {
+            s.run_loop()
+            s.release()
+        }
+        .None => ()
+    }
+}
+
+pub fn release_client_supervisor_slot(
+    move slot_ref: std.sync.Shared<std.sync.Mutex<Option<SyncClientSupervisor>>>
+) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move slot_ref) { move slot =>
+        match move slot {
+            .Some(s) => s.release()
+            .None => ()
+        }
+    }
+}
+
+pub fn SyncClientSupervisor.logout(sup: SyncClientSupervisor, config: SyncClientConfig) needs { std.sys.Fs, std.sys.Process } fails { EdgeSupervisorError } {
+    sup.request_stop()
+    let exists = try { std.sys.Fs.exists(config.helper_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        fail .HelperNotFound { path: config.helper_path.clone() }
+    }
+    let args: Vec<str> = [
+        "--logout",
+        "--state-dir", config.state_directory.clone(),
+        "--hostname", sanitized_hostname(config.hostname),
+    ]
+    if config.control_url is .Some(ctrl) {
+        let ct = ctrl.trim()
+        if !ct.is_empty() {
+            args.push("--control-url")
+            args.push(move ct)
+        }
+    }
+    let cmd = std.sys.Command {
+        program: config.helper_path.clone()
+        args: move args
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .MergeStdout
+        timeout_ns: 15_000_000_000
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail .LogoutFailed { message: "Could not launch helper for logout." }
+    }
+    match out.status {
+        .Code { code } if code == 0 => ()
+        .Code { code } => {
+            let trimmed = out.stdout.trim()
+            fail .LogoutFailed { message: if trimmed.is_empty() { "Exit code $code" } else { trimmed } }
+        }
+        .Signal { number } => fail .LogoutFailed { message: "Killed by signal $number" }
+        .Unknown => fail .LogoutFailed { message: "Unknown exit status" }
+    }
+}

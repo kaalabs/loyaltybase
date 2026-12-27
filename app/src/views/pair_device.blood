@@ -22,7 +22,7 @@ pub fn draw_pair_device_window(s: AppState, mut v: ui.View<Msg>) {
         // Unified Top Header Bar (clears native macOS traffic lights)
         v.row("pair_hdr", ui.Box { w: .Fill, h: .Fixed { pt: MAC_TOOLBAR_HEIGHT }, gap: 8.0, align: .Center, style: header_st }) { mut v =>
             let hs = style_heading(mut v, theme)
-            v.text("pair_title", "Pair iOS Device", hs)
+            v.text("pair_title", "Pair Device", hs)
         }
         draw_h_divider(mut v, "pair_hdr_div", theme)
 
@@ -40,7 +40,7 @@ pub fn draw_pair_device_window(s: AppState, mut v: ui.View<Msg>) {
                 draw_wrapped_text(mut v, "p_err", err, ws)
                 ui.kit.button(mut v, "p_close_err", "Close", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.ClosePairDevice)
             } else if !pr.uri_string.is_empty() {
-                draw_wrapped_text(mut v, "p_desc", "Scan this QR code from the LoyaltyBase iOS app. Each code works once and expires after 5 minutes.", ss)
+                draw_wrapped_text(mut v, "p_desc", "Scan this QR code from LoyaltyBase on iOS, or copy the pairing link for another desktop in Tailscale Client mode. Each code works once and expires after 5 minutes.", ss)
 
                 if pr.remaining_secs > 0 {
                     if pr.qr_img is .Some(img_id) {
@@ -70,6 +70,8 @@ pub fn draw_pair_device_window(s: AppState, mut v: ui.View<Msg>) {
                 v.spacer("p_grow", .Fixed { pt: 1.0 }, .Fill)
                 v.row("p_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                     ui.kit.button(mut v, "p_new", "New Code", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.PairGenerateNew)
+                    let copy_lbl = if pr.copied_link { "Copied Link!" } else { "Copy Pairing Link" }
+                    ui.kit.button(mut v, "p_copy", copy_lbl, ui.kit.ButtonStyle { kind: .Primary, disabled: pr.remaining_secs <= 0 }, theme, Msg.PairCopyLink)
                     v.spacer("p_sp", .Fill, .Fixed { pt: 1.0 })
                     ui.kit.button(mut v, "p_close", "Close", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.ClosePairDevice)
                 }

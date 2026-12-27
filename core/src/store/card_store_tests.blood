@@ -170,3 +170,81 @@ test "card store automatically migrates legacy swiftdata store with backup" {
         assert cards[0].image_byte_count > 0
     }
 }
+
+test "card store v5 sync blobs, client profile, dirty tracking, and conflict queue" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lb-v5sync")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let store = CardStore.open(tmp.path())?
+        defer store.close()
+
+        // Image blob upload + sha256 verification
+        let png = sample_png_prepared()
+        let sha = sha256_hex_bytes(png.data)
+        let (stored_sha, ext, bcount) = store.store_image_blob(sha, "png", png.data)?
+        assert stored_sha == sha && ext == "png" && bcount == png.data.len().to_i64()
+        assert store.has_image_sha256(sha)?
+
+        // Remote card apply does NOT mark local_dirty
+        let remote = CardSyncDto {
+            id: "REMOTE-1"
+            program_name: "Jumbo"
+            member_name: "Alex"
+            card_number: "2629999000012"
+            expiry_month: .None
+            expiry_year: .None
+            note: "From server"
+            template: .Barcode
+            image_sha256: sha.clone()
+            image_extension: "png"
+            image_byte_count: bcount
+            created_at_ns: 1_700_000_000_000_000_000
+            updated_at_ns: 1_700_000_000_000_000_000
+            revision: 3
+            sort_order: .Some(0)
+        }
+        store.apply_remote_card(remote.clone(), .Some(png.data.clone()))?
+        let m1 = store.sync_card_meta_by_id("REMOTE-1")?
+        assert m1 is .Some(_)
+        if m1 is .Some(meta) {
+            assert !meta.local_dirty
+            assert meta.base_revision == 3
+        }
+
+        // User edit DOES mark local_dirty
+        let _ = store.save_keeping_existing_image(sample_draft("Jumbo Extra", "Alex", "2629999000012"), "REMOTE-1", true)?
+        let m2 = store.sync_card_meta_by_id("REMOTE-1")?
+        assert m2 is .Some(_)
+        if m2 is .Some(meta) {
+            assert meta.local_dirty
+        }
+
+        // Client profile + conflict queue persistence
+        let prof = ClientSyncProfile {
+            server_url: "https://server.tail.ts.net"
+            server_id: "11111111-2222-4333-8444-555555555555"
+            device_id: "DEV-DESKTOP-1"
+            control_url: .None
+            last_synced_revision: 3
+            last_synced_at_ns: 1_700_000_000_000_000_000
+        }
+        store.save_client_sync_profile(prof.clone())?
+        assert store.client_sync_profile()? == .Some(prof)
+
+        store.upsert_sync_conflict(SyncConflictRecord {
+            id: "cf-1"
+            kind: .DuplicateCard
+            local_card_id: "LOCAL-1"
+            server_card_id: "REMOTE-1"
+            local_card: .Some(remote.clone())
+            server_card: .Some(remote)
+            server_image_filename: ""
+            detected_at_ns: 1_700_000_000_000_000_000
+            reason: "Duplicate card"
+        })?
+        assert store.pending_sync_conflicts()?.len() == 1
+        store.remove_sync_conflict("cf-1")?
+        assert store.pending_sync_conflicts()?.is_empty()
+    }
+}

@@ -207,8 +207,10 @@ pub linear struct EdgeSupervisor {
     pub store: SharedCardStore
     pub pairing: PairingManager
     pub broadcaster: SyncEventBroadcaster
+    pub storm: UpdateStormController
     priv state: std.sync.Shared<std.sync.Mutex<SupervisorSharedState>>
     priv stop_run: std.sync.Shared<std.sync.Atomic<bool>>
+    priv remote_mutation_flag: std.sync.Shared<std.sync.Atomic<bool>>
     priv cmd_sink: std.sync.Sink<SupervisorCommand>
     priv cmd_rx: std.sync.Shared<std.sync.Mutex<Option<std.sync.Channel<SupervisorCommand>>>>
     priv wake_fd: i32
@@ -226,6 +228,7 @@ pub fn EdgeSupervisor.new(
         store: store.share()
         pairing: pairing.share()
         broadcaster: broadcaster.share()
+        storm: UpdateStormController.new()
         state: std.sync.Shared.new_mutex(SupervisorSharedState {
             status: .Stopped
             last_error: .None
@@ -233,6 +236,7 @@ pub fn EdgeSupervisor.new(
             child_pid: 0
         })
         stop_run: std.sync.Shared.new_atomic<bool>(false)
+        remote_mutation_flag: std.sync.Shared.new_atomic<bool>(false)
         cmd_sink: move sink
         cmd_rx: std.sync.Shared.new_mutex(Option.Some(move ch))
         wake_fd
@@ -244,8 +248,10 @@ pub fn EdgeSupervisor.share(sup: EdgeSupervisor) -> EdgeSupervisor {
         store: sup.store.share()
         pairing: sup.pairing.share()
         broadcaster: sup.broadcaster.share()
+        storm: sup.storm.share()
         state: sup.state.share()
         stop_run: sup.stop_run.share()
+        remote_mutation_flag: sup.remote_mutation_flag.share()
         cmd_sink: std.sync.Sink.share(sup.cmd_sink)
         cmd_rx: sup.cmd_rx.share()
         wake_fd: sup.wake_fd
@@ -253,12 +259,14 @@ pub fn EdgeSupervisor.share(sup: EdgeSupervisor) -> EdgeSupervisor {
 }
 
 pub fn EdgeSupervisor.release(move sup: EdgeSupervisor) needs { std.sys.Fs } {
-    let EdgeSupervisor { store, pairing, broadcaster, state, stop_run, cmd_sink, cmd_rx, wake_fd: _ } = move sup
+    let EdgeSupervisor { store, pairing, broadcaster, storm, state, stop_run, remote_mutation_flag, cmd_sink, cmd_rx, wake_fd: _ } = move sup
     store.release()
     pairing.release()
     broadcaster.release()
+    storm.release()
     std.sync.Shared.release_mutex(move state)
     std.sync.Shared.release_atomic(move stop_run)
+    std.sync.Shared.release_atomic(move remote_mutation_flag)
     std.sync.Sink.release(move cmd_sink)
     std.sync.Shared.release_mutex_with(move cmd_rx) { move opt =>
         match move opt {
@@ -266,6 +274,23 @@ pub fn EdgeSupervisor.release(move sup: EdgeSupervisor) needs { std.sys.Fs } {
             .None => ()
         }
     }
+}
+
+pub fn EdgeSupervisor.take_remote_mutation_flag(sup: EdgeSupervisor) -> bool {
+    std.sync.Shared.with(sup.remote_mutation_flag) { a => a.swap(false, .AcqRel) }
+}
+
+pub fn EdgeSupervisor.notify_local_revision(sup: EdgeSupervisor, revision: i64) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    dispatch_storm_revision_broadcast(sup.storm, sup.broadcaster, revision, .None, now_ns)
+}
+
+pub fn EdgeSupervisor.storm_metrics(sup: EdgeSupervisor) -> loyaltybase_core.StormMetricsDto needs { std.sys.Clock } {
+    sup.storm.metrics(std.sys.Clock.wall().ns)
+}
+
+pub fn EdgeSupervisor.clear_storm_quarantine(sup: EdgeSupervisor) {
+    sup.storm.clear_quarantine()
 }
 
 pub fn EdgeSupervisor.status(sup: EdgeSupervisor) -> EdgeStatus {
@@ -367,12 +392,16 @@ priv fn run_configured_edge(sup: EdgeSupervisor, config: EdgeConfiguration) need
         }
         let srv_cfg = ServerConfiguration.new(edge_secret, config.server_version)
         let bound_pair = try {
-            SharedHttpServer.bind(
+            SharedHttpServer.bind_full(
                 .UnixSocket { path: config.socket_path.clone() },
                 sup.store,
                 sup.pairing,
                 sup.broadcaster,
-                srv_cfg
+                sup.storm,
+                srv_cfg,
+                Option.None,
+                sup.remote_mutation_flag,
+                sup.wake_fd
             )?
         } catch {
             HttpServerError.AlreadyRunning | HttpServerError.InvalidSocketPath { .. } | HttpServerError.SocketSetupFailed { .. } => {

@@ -1,8 +1,15 @@
 namespace loyaltybase_server;
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum SyncStreamEvent {
-    Revision { revision: i64 }
+    Revision {
+        revision: i64
+        origin_device_id: Option<str> = .None
+        storm_state: loyaltybase_core.StormState = .Normal
+    }
+    StormAdvisory {
+        directive: loyaltybase_core.StormDirectiveDto
+    }
     Revoked
 }
 
@@ -80,10 +87,51 @@ pub fn SyncEventBroadcaster.unsubscribe(b: SyncEventBroadcaster, sub_id: u64) {
 }
 
 pub fn SyncEventBroadcaster.broadcast(b: SyncEventBroadcaster, revision: i64) {
+    b.broadcast_with_origin(revision, .None, .Normal)
+}
+
+pub fn SyncEventBroadcaster.broadcast_with_origin(
+    b: SyncEventBroadcaster,
+    revision: i64,
+    origin_device_id: Option<str>,
+    storm_state: loyaltybase_core.StormState = .Normal
+) {
+    let origin_upper: Option<str> = match origin_device_id {
+        .Some(o) if !o.trim().is_empty() => .Some(std.text.ascii_upper_str(o.trim()))
+        _ => .None
+    }
     std.sync.Shared.with_mutex(b.state) { mut st =>
         let old = std.mem.replace(mut st.subscribers, Vec.new_linear<SubscriberEntry>())
         old.drain_with { move entry =>
-            let res = entry.sink.try_send(SyncStreamEvent.Revision { revision })
+            // Origin-aware echo suppression: do not bounce a client's own push right back to it over SSE.
+            let is_origin = match (origin_upper, entry.device_id) {
+                (.Some(ou), .Some(did)) => std.text.ascii_upper_str(did.trim()) == ou
+                _ => false
+            }
+            if is_origin {
+                st.subscribers.push_linear(move entry)
+                return
+            }
+            let res = entry.sink.try_send(SyncStreamEvent.Revision {
+                revision
+                origin_device_id: origin_device_id.clone()
+                storm_state
+            })
+            if res is .Err(.Closed { .. }) {
+                let SubscriberEntry { id: _, device_id: _, sink } = move entry
+                std.sync.Sink.release(move sink)
+            } else {
+                st.subscribers.push_linear(move entry)
+            }
+        }
+    }
+}
+
+pub fn SyncEventBroadcaster.broadcast_storm(b: SyncEventBroadcaster, directive: loyaltybase_core.StormDirectiveDto) {
+    std.sync.Shared.with_mutex(b.state) { mut st =>
+        let old = std.mem.replace(mut st.subscribers, Vec.new_linear<SubscriberEntry>())
+        old.drain_with { move entry =>
+            let res = entry.sink.try_send(SyncStreamEvent.StormAdvisory { directive })
             if res is .Err(.Closed { .. }) {
                 let SubscriberEntry { id: _, device_id: _, sink } = move entry
                 std.sync.Sink.release(move sink)

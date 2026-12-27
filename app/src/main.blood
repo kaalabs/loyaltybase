@@ -106,7 +106,7 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
             }
             theme
         }
-        sh.window_with(.PairDevice, "Pair iOS Device", spec)
+        sh.window_with(.PairDevice, "Pair Device", spec)
         sh.on_close(Msg.WindowClosed { id: .PairDevice })
         sh.every("pair_tick", std.time.seconds(1), Msg.PairTick)
     }
@@ -186,6 +186,92 @@ priv fn try_owner_login(store: loyaltybase_server.SharedCardStore) -> Option<str
     match move res {
         .Ok(opt) => move opt
         .Err(_) => .None
+    }
+}
+
+priv fn try_client_profile(store: loyaltybase_server.SharedCardStore) -> Option<loyaltybase_core.ClientSyncProfile> needs { std.sys.Fs } {
+    let res: Result<Option<loyaltybase_core.ClientSyncProfile>, loyaltybase_core.CardStoreError> = try {
+        Result.Ok(store.with { mut st => st.client_sync_profile()? }?)
+    } catch { e => Result.Err(move e) }
+    match move res {
+        .Ok(opt) => move opt
+        .Err(_) => .None
+    }
+}
+
+priv fn try_sync_conflicts(store: loyaltybase_server.SharedCardStore) -> Vec<loyaltybase_core.SyncConflictRecord> needs { std.sys.Fs } {
+    let res: Result<Vec<loyaltybase_core.SyncConflictRecord>, loyaltybase_core.CardStoreError> = try {
+        Result.Ok(store.with { mut st => st.pending_sync_conflicts()? }?)
+    } catch { e => Result.Err(move e) }
+    match move res {
+        .Ok(v) => move v
+        .Err(_) => []
+    }
+}
+
+priv fn copy_text_to_clipboard(text: str) -> bool needs { std.sys.Process } {
+    if text.is_empty() { return false }
+    let prog = if std.os.macos() { "pbcopy" } else { "wl-copy" }
+    let args: Vec<str> = []
+    let cmd = std.sys.Command {
+        program: prog
+        args: move args
+        cwd: ""
+        env: .None
+        stdout: .Null
+        stderr: .Null
+        timeout_ns: 3_000_000_000
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Null
+        stderr: .Null
+        own_group: false
+        reset_sigpipe: true
+    }
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try { Result.Ok(std.sys.spawn_io(cmd, opts)?) } catch { e => Result.Err(move e) }
+    match move child_res {
+        .Ok(child) => {
+            let _: Result<(), std.sys.IoError> = try { Result.Ok(child.write_all(std.bytes.of_str(text))?) } catch { e => Result.Err(move e) }
+            child.close_stdin()
+            let _: Option<std.sys.Exit> = try { child.wait_within(2_000_000_000)? } catch { std.sys.IoError { .. } => .None }
+            let _: Result<std.sys.Exit, std.sys.IoError> = try { Result.Ok(child.close_exit()?) } catch { e => Result.Err(move e) }
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn build_client_config(
+    prefs: AppPreferences,
+    app_dir: str,
+    helper_path: str,
+    auth_key: Option<str>
+) -> loyaltybase_server.SyncClientConfig needs { std.sys.Env, std.sys.Process } {
+    let state_dir = std.path.join(app_dir, "tailscale-client-state")
+    let pref_sock = std.path.join(std.path.join(app_dir, "run"), "client-proxy.sock")
+    let pid = std.sys.Process.pid()
+    let sock_path = if pref_sock.len() < 100 { pref_sock } else { "/tmp/loyaltybase-cli-$pid.sock" }
+    let ctrl: Option<str> = if prefs.client_control_url.trim().is_empty() {
+        .None
+    } else {
+        .Some(prefs.client_control_url.trim())
+    }
+    let host_label = prefs.client_hostname.trim()
+    let dev_name = if host_label.is_empty() { "LoyaltyBase Desktop" } else { host_label }
+    let plat = if std.os.macos() { "macos" } else { "linux" }
+    loyaltybase_server.SyncClientConfig {
+        hostname: prefs.client_hostname.clone()
+        control_url: move ctrl
+        auth_key: auth_key.clone()
+        use_system_tailscale: prefs.client_use_system_tailscale
+        resolution_policy: prefs.client_duplicate_resolution
+        state_directory: move state_dir
+        proxy_socket_path: move sock_path
+        helper_path: helper_path.clone()
+        device_name: move dev_name
+        platform: plat
+        base_env: loyaltybase_server.capture_current_env()
     }
 }
 
@@ -936,6 +1022,49 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
             s.settings.pending_revoke_name = ""
             .None
         }
+        .SettingsClientPairingInputChanged { change } => {
+            s.settings.client_pairing_field.apply_change(change)
+            s.settings.client_pairing_error = .None
+            .None
+        }
+        .SettingsClientHostnameChanged { change } => {
+            s.settings.client_hostname_field.apply_change(change)
+            .None
+        }
+        .SettingsClientControlUrlChanged { change } => {
+            s.settings.client_control_url_field.apply_change(change)
+            .None
+        }
+        .SettingsClientAuthKeyChanged { change } => {
+            s.settings.client_auth_key_field.apply_change(change)
+            s.settings.client_auth_key_status = .None
+            .None
+        }
+        .SettingsClientRequestUnpair => {
+            s.settings.confirm_unpair_client = true
+            .None
+        }
+        .SettingsClientCancelUnpair => {
+            s.settings.confirm_unpair_client = false
+            .None
+        }
+        .SettingsClientRequestSignOut => {
+            s.settings.confirm_client_sign_out = true
+            .None
+        }
+        .SettingsClientCancelSignOut => {
+            s.settings.confirm_client_sign_out = false
+            .None
+        }
+        .OpenSyncTriage => {
+            s.main_open = true
+            s.triage_open = true
+            .None
+        }
+        .CloseSyncTriage => {
+            s.triage_open = false
+            .None
+        }
         .CloseSettings => {
             s.settings.open = false
             .None
@@ -1331,6 +1460,11 @@ pub fn main() -> u8 {
         let sup_slot = std.sync.Shared.new_mutex(Option.Some(sup.share()))
         defer loyaltybase_server.release_supervisor_slot(move sup_slot)
 
+        let client_sup = loyaltybase_server.SyncClientSupervisor.new(store, wake_write_raw)
+        defer client_sup.release()
+        let client_sup_slot = std.sync.Shared.new_mutex(Option.Some(client_sup.share()))
+        defer loyaltybase_server.release_client_supervisor_slot(move client_sup_slot)
+
         let job_ch = std.sync.Channel.new<JobRequest>(32)
         let job_sink = job_ch.sink()
         defer std.sync.Sink.release(move job_sink)
@@ -1365,6 +1499,8 @@ pub fn main() -> u8 {
         let init_cards = try_all_cards(store) ?? []
         let init_devices = try_paired_devices(store) ?? []
         let init_owner = try_owner_login(store)
+        let init_client_prof = try_client_profile(store)
+        let init_conflicts = try_sync_conflicts(store)
         let init_sel: Vec<str> = if !init_cards.is_empty() { [init_cards[0].id.clone()] } else { [] }
         let init_detail_id = if !init_cards.is_empty() { init_cards[0].id.clone() } else { "" }
 
@@ -1401,6 +1537,8 @@ pub fn main() -> u8 {
             detail_card_id: move init_detail_id
             paired_devices: move init_devices
             owner_login: move init_owner
+            client_profile: move init_client_prof
+            sync_conflicts: move init_conflicts
             editor: EditorWindowState.new_empty()
             camera: CameraWindowState {}
             settings: SettingsWindowState {}
@@ -1414,6 +1552,10 @@ pub fn main() -> u8 {
                 let s = sup_slot.share()
                 loyaltybase_server.run_supervisor_slot(move s)
             }
+            let client_sup_task = fork {
+                let cs = client_sup_slot.share()
+                loyaltybase_server.run_client_supervisor_slot(move cs)
+            }
             let job_task = fork {
                 let js = job_slot.share()
                 run_job_worker_slot(move js)
@@ -1423,10 +1565,21 @@ pub fn main() -> u8 {
                 run_update_worker_slot(move us)
             }
 
-            if remote_build && state.prefs.remote_access_enabled {
-                let ak = keychain_read(TAILSCALE_AUTHKEY_ACCOUNT)
-                let cfg = build_edge_config(state.prefs, app_dir, helper_path, ak)
-                sup.request_start(cfg)
+            if remote_build {
+                match state.prefs.remote_access_mode {
+                    .Server => {
+                        let ak = keychain_read(TAILSCALE_AUTHKEY_ACCOUNT)
+                        let cfg = build_edge_config(state.prefs, app_dir, helper_path, ak)
+                        sup.request_start(cfg)
+                    }
+                    .Client => {
+                        let ak = keychain_read(TAILSCALE_CLIENT_AUTHKEY_ACCOUNT)
+                        let tok = keychain_read(TAILSCALE_CLIENT_TOKEN_ACCOUNT)
+                        let cfg = build_client_config(state.prefs, app_dir, helper_path, ak)
+                        client_sup.request_start(cfg, tok)
+                    }
+                    .Off => ()
+                }
             }
             sync_status_bar(state, wake_write_raw)
 
@@ -1435,7 +1588,7 @@ pub fn main() -> u8 {
             loyaltybase_platform.start_observing_appearance(wake_write_raw)
             defer loyaltybase_platform.stop_observing_appearance()
             state.system_is_dark = loyaltybase_platform.system_is_dark_mode()
-            if remote_build && state.prefs.remote_access_enabled {
+            if remote_build && state.prefs.remote_access_mode == .Server {
                 runner.set_quit_policy(.Explicit)
             } else {
                 runner.set_quit_policy(.LastWindowClosed)
@@ -1498,7 +1651,11 @@ pub fn main() -> u8 {
                                             Result.Ok(store.with { mut st => st.reorder_cards(next_ids)? }?)
                                         } catch { e => Result.Err(move e) }
                                         if rev_res is .Ok(.Some(rev)) {
-                                            broadcaster.broadcast(rev)
+                                            if s.prefs.remote_access_mode == .Server {
+                                                sup.notify_local_revision(rev)
+                                            } else if s.prefs.remote_access_mode == .Client {
+                                                client_sup.request_sync_now()
+                                            }
                                             if try_all_cards(store) is .Some(cs) {
                                                 s.cards = move cs
                                             }
@@ -1514,7 +1671,11 @@ pub fn main() -> u8 {
                                 Result.Ok(store.with { mut st => st.delete_cards(ids)? }?)
                             } catch { e => Result.Err(move e) }
                             if rev_res is .Ok(.Some(rev)) {
-                                broadcaster.broadcast(rev)
+                                if s.prefs.remote_access_mode == .Server {
+                                    sup.notify_local_revision(rev)
+                                } else if s.prefs.remote_access_mode == .Client {
+                                    client_sup.request_sync_now()
+                                }
                                 if try_all_cards(store) is .Some(cs) {
                                     s.cards = move cs
                                     s.selected_ids = if !s.cards.is_empty() { [s.cards[0].id.clone()] } else { [] }
@@ -1800,7 +1961,11 @@ pub fn main() -> u8 {
                             }
                             match move save_res {
                                 .Ok((saved_id, rev)) => {
-                                    broadcaster.broadcast(rev)
+                                    if s.prefs.remote_access_mode == .Server {
+                                        sup.notify_local_revision(rev)
+                                    } else if s.prefs.remote_access_mode == .Client {
+                                        client_sup.request_sync_now()
+                                    }
                                     retire_editor_modal_images(mut s)
                                     s.editor.open = false
                                     if try_all_cards(store) is .Some(cs) {
@@ -1921,11 +2086,18 @@ pub fn main() -> u8 {
                             s.settings.hostname_field = make_field(s.prefs.remote_access_hostname)
                             s.settings.control_url_field = make_field(s.prefs.remote_access_control_url)
                             s.settings.auth_key_field = make_field(keychain_read(TAILSCALE_AUTHKEY_ACCOUNT) ?? "")
+                            s.settings.client_hostname_field = make_field(s.prefs.client_hostname)
+                            s.settings.client_control_url_field = make_field(s.prefs.client_control_url)
+                            s.settings.client_auth_key_field = make_field(keychain_read(TAILSCALE_CLIENT_AUTHKEY_ACCOUNT) ?? "")
+                            s.settings.client_pairing_error = .None
                             let now_s = std.sys.Clock.wall().ns / 1_000_000_000
                             s.updater.last_check_display = loyaltybase_core.format_relative_check_time(s.prefs.last_update_check_unix_secs, now_s)
                             if try_paired_devices(store) is .Some(ds) {
                                 s.paired_devices = move ds
                             }
+                            s.storm_metrics = sup.storm_metrics()
+                            s.client_profile = try_client_profile(store)
+                            s.sync_conflicts = try_sync_conflicts(store)
                         }
                         .SettingsSelectTheme { mode } => {
                             s.prefs.theme_mode = mode
@@ -1959,18 +2131,170 @@ pub fn main() -> u8 {
                             save_preferences(s.app_dir, s.prefs)
                         }
                         .SettingsToggleRemoteAccess => {
-                            s.prefs.remote_access_enabled = !s.prefs.remote_access_enabled
-                            if s.prefs.remote_access_enabled && !s.prefs.has_explicit_menu_bar_pref {
+                            let next_mode: RemoteAccessMode = if s.prefs.remote_access_mode == .Server { .Off } else { .Server }
+                            cmds.send(Msg.SettingsSelectRemoteMode { mode: next_mode })
+                        }
+                        .SettingsSelectRemoteMode { mode } => {
+                            if s.prefs.remote_access_mode == mode { return }
+                            let prev = s.prefs.remote_access_mode
+                            s.prefs.remote_access_mode = mode
+                            s.prefs.remote_access_enabled = mode == .Server
+                            if mode == .Server && !s.prefs.has_explicit_menu_bar_pref {
                                 s.prefs.show_menu_bar_extra = true
                             }
                             save_preferences(s.app_dir, s.prefs)
-                            if s.prefs.remote_access_enabled {
-                                let ak = keychain_read(TAILSCALE_AUTHKEY_ACCOUNT)
-                                sup.request_start(build_edge_config(s.prefs, s.app_dir, helper_path, ak))
-                            } else {
+                            if prev == .Server {
                                 sup.request_stop()
+                            } else if prev == .Client {
+                                client_sup.request_stop()
                             }
+                            match mode {
+                                .Off => ()
+                                .Server => {
+                                    let ak = keychain_read(TAILSCALE_AUTHKEY_ACCOUNT)
+                                    sup.request_start(build_edge_config(s.prefs, s.app_dir, helper_path, ak))
+                                }
+                                .Client => {
+                                    let ak = keychain_read(TAILSCALE_CLIENT_AUTHKEY_ACCOUNT)
+                                    let tok = keychain_read(TAILSCALE_CLIENT_TOKEN_ACCOUNT)
+                                    client_sup.request_start(build_client_config(s.prefs, s.app_dir, helper_path, ak), tok)
+                                }
+                            }
+                            s.client_profile = try_client_profile(store)
+                            s.sync_conflicts = try_sync_conflicts(store)
                             sync_status_bar(s, wake_write_raw)
+                        }
+                        .SettingsSelectDuplicateResolution { policy } => {
+                            s.prefs.client_duplicate_resolution = policy
+                            save_preferences(s.app_dir, s.prefs)
+                            client_sup.set_policy(policy)
+                        }
+                        .SettingsClientPairConnect => {
+                            let raw_link = s.settings.client_pairing_field.value.trim()
+                            let parsed_res: Result<loyaltybase_core.PairingUri, loyaltybase_core.PairingUriError> = try {
+                                Result.Ok(loyaltybase_core.PairingUri.parse(raw_link)?)
+                            } catch { e => Result.Err(e) }
+                            match move parsed_res {
+                                .Err(_) => {
+                                    s.settings.client_pairing_error = .Some("Enter a valid loyaltybase://pair?… link copied from your LoyaltyBase Server.")
+                                }
+                                .Ok(uri) => {
+                                    s.settings.client_pairing_error = .None
+                                    if uri.control_url is .Some(ctrl) {
+                                        s.prefs.client_control_url = ctrl.clone()
+                                        s.settings.client_control_url_field = make_field(ctrl)
+                                        save_preferences(s.app_dir, s.prefs)
+                                    }
+                                    if s.prefs.remote_access_mode != .Client {
+                                        s.prefs.remote_access_mode = .Client
+                                        s.prefs.remote_access_enabled = false
+                                        save_preferences(s.app_dir, s.prefs)
+                                        sup.request_stop()
+                                    }
+                                    let ak = keychain_read(TAILSCALE_CLIENT_AUTHKEY_ACCOUNT)
+                                    let cur_st = client_sup.status()
+                                    if cur_st is .Stopped || cur_st is .Failed { .. } {
+                                        client_sup.request_start(build_client_config(s.prefs, s.app_dir, helper_path, ak), .None)
+                                    }
+                                    client_sup.request_pair(uri)
+                                }
+                            }
+                        }
+                        .SettingsClientSyncNow => {
+                            client_sup.request_sync_now()
+                        }
+                        .SettingsClientConfirmUnpair => {
+                            s.settings.confirm_unpair_client = false
+                            let _ = keychain_save(TAILSCALE_CLIENT_TOKEN_ACCOUNT, "")
+                            client_sup.unpair_now()
+                            s.client_profile = .None
+                            s.sync_conflicts = []
+                            s.triage_open = false
+                            s.settings.client_pairing_field = make_field("")
+                        }
+                        .SettingsClientSaveAuthKey => {
+                            let err = keychain_save(TAILSCALE_CLIENT_AUTHKEY_ACCOUNT, s.settings.client_auth_key_field.value)
+                            s.settings.client_auth_key_status = match move err {
+                                .Some(e) => .Some(move e)
+                                .None => .Some(if s.settings.client_auth_key_field.value.trim().is_empty() { "Auth key removed." } else { "Auth key saved to ${secret_storage_label()}." })
+                            }
+                        }
+                        .SettingsClientToggleSystemTailscale => {
+                            s.prefs.client_use_system_tailscale = !s.prefs.client_use_system_tailscale
+                            save_preferences(s.app_dir, s.prefs)
+                            if s.prefs.remote_access_mode == .Client {
+                                let ak = keychain_read(TAILSCALE_CLIENT_AUTHKEY_ACCOUNT)
+                                let tok = keychain_read(TAILSCALE_CLIENT_TOKEN_ACCOUNT)
+                                client_sup.request_start(build_client_config(s.prefs, s.app_dir, helper_path, ak), tok)
+                            }
+                        }
+                        .SettingsClientApplyConnection => {
+                            let h = s.settings.client_hostname_field.value.trim()
+                            s.prefs.client_hostname = if h.is_empty() { "loyaltybase-client" } else { h }
+                            s.prefs.client_control_url = s.settings.client_control_url_field.value.trim()
+                            save_preferences(s.app_dir, s.prefs)
+                            if s.prefs.remote_access_mode == .Client {
+                                let ak = keychain_read(TAILSCALE_CLIENT_AUTHKEY_ACCOUNT)
+                                let tok = keychain_read(TAILSCALE_CLIENT_TOKEN_ACCOUNT)
+                                client_sup.request_start(build_client_config(s.prefs, s.app_dir, helper_path, ak), tok)
+                            }
+                        }
+                        .SettingsClientConfirmSignOut => {
+                            s.settings.confirm_client_sign_out = false
+                            let ak = keychain_read(TAILSCALE_CLIENT_AUTHKEY_ACCOUNT)
+                            let cfg = build_client_config(s.prefs, s.app_dir, helper_path, ak)
+                            let _: Result<(), loyaltybase_server.EdgeSupervisorError> = try { Result.Ok(client_sup.logout(cfg)?) } catch { e => Result.Err(move e) }
+                            let _ = keychain_save(TAILSCALE_CLIENT_AUTHKEY_ACCOUNT, "")
+                            s.prefs.remote_access_mode = .Off
+                            s.prefs.remote_access_enabled = false
+                            save_preferences(s.app_dir, s.prefs)
+                            sync_status_bar(s, wake_write_raw)
+                        }
+                        .SettingsClearStormQuarantine => {
+                            sup.clear_storm_quarantine()
+                            s.storm_metrics = sup.storm_metrics()
+                        }
+                        .ResolveSyncConflict { id, choice } => {
+                            let res: Result<bool, loyaltybase_core.CardStoreError> = try {
+                                Result.Ok(loyaltybase_server.resolve_sync_conflict(store, id, choice)?)
+                            } catch { e => Result.Err(move e) }
+                            if res is .Ok(true) {
+                                if try_all_cards(store) is .Some(cs) {
+                                    s.cards = move cs
+                                    s.thumb_imgs = Map.new()
+                                    s.thumbs_dirty = true
+                                    s.detail_dirty = true
+                                }
+                                s.sync_conflicts = try_sync_conflicts(store)
+                                if s.sync_conflicts.is_empty() {
+                                    s.triage_open = false
+                                }
+                                client_sup.request_sync_now()
+                            }
+                        }
+                        .ResolveAllSyncConflicts { choice } => {
+                            let ids: Vec<str> = []
+                            for cf in s.sync_conflicts { ids.push(cf.id.clone()) }
+                            let any_changed = false
+                            for cid in ids {
+                                let res: Result<bool, loyaltybase_core.CardStoreError> = try {
+                                    Result.Ok(loyaltybase_server.resolve_sync_conflict(store, cid, choice)?)
+                                } catch { e => Result.Err(move e) }
+                                if res is .Ok(true) { any_changed = true }
+                            }
+                            if any_changed {
+                                if try_all_cards(store) is .Some(cs) {
+                                    s.cards = move cs
+                                    s.thumb_imgs = Map.new()
+                                    s.thumbs_dirty = true
+                                    s.detail_dirty = true
+                                }
+                                s.sync_conflicts = try_sync_conflicts(store)
+                                if s.sync_conflicts.is_empty() {
+                                    s.triage_open = false
+                                }
+                                client_sup.request_sync_now()
+                            }
                         }
                         .SettingsToggleMenuBar => {
                             s.prefs.show_menu_bar_extra = !s.prefs.show_menu_bar_extra
@@ -2008,6 +2332,7 @@ pub fn main() -> u8 {
                             let _: Result<(), loyaltybase_server.EdgeSupervisorError> = try { Result.Ok(sup.logout(cfg)?) } catch { e => Result.Err(move e) }
                             let _ = keychain_save(TAILSCALE_AUTHKEY_ACCOUNT, "")
                             s.prefs.remote_access_enabled = false
+                            s.prefs.remote_access_mode = .Off
                             save_preferences(s.app_dir, s.prefs)
                             s.owner_login = .None
                             sync_status_bar(s, wake_write_raw)
@@ -2032,6 +2357,7 @@ pub fn main() -> u8 {
                             s.pairing.open = true
                             s.pairing.claimed_device_name = .None
                             s.pairing.error = .None
+                            s.pairing.copied_link = false
                             let pair_uri_res: Result<(loyaltybase_server.PairingSession, loyaltybase_core.PairingUri), loyaltybase_server.EdgeSupervisorError> = try { Result.Ok(sup.create_pairing_uri()?) } catch { e => Result.Err(move e) }
                             match move pair_uri_res {
                                 .Ok((sess, uri)) => {
@@ -2044,8 +2370,13 @@ pub fn main() -> u8 {
                                     s.pairing.qr_dirty = true
                                 }
                                 .Err(_) => {
-                                    s.pairing.error = .Some("Start Remote Access and sign in to Tailscale before pairing an iOS device.")
+                                    s.pairing.error = .Some("Start Tailscale Server mode and sign in to Tailscale before pairing a device.")
                                 }
+                            }
+                        }
+                        .PairCopyLink => {
+                            if !s.pairing.uri_string.is_empty() {
+                                s.pairing.copied_link = copy_text_to_clipboard(s.pairing.uri_string)
                             }
                         }
                         .ClosePairDevice => {
@@ -2309,7 +2640,7 @@ pub fn main() -> u8 {
                                 }
                             }
 
-                            // 2. Refresh EdgeSupervisor status
+                            // 2. Refresh EdgeSupervisor status, storm metrics & remote client mutations
                             let next_es = sup.status()
                             if next_es != s.edge_status {
                                 s.edge_status = move next_es
@@ -2318,6 +2649,53 @@ pub fn main() -> u8 {
                                     s.paired_devices = move ds
                                 }
                                 sync_status_bar(s, wake_write_raw)
+                            }
+                            s.storm_metrics = sup.storm_metrics()
+                            if sup.take_remote_mutation_flag() {
+                                if try_all_cards(store) is .Some(cs) {
+                                    s.cards = move cs
+                                    s.thumb_imgs = Map.new()
+                                    s.thumbs_dirty = true
+                                    s.detail_dirty = true
+                                    if s.selected_ids.is_empty() && !s.cards.is_empty() {
+                                        s.selected_ids = [s.cards[0].id.clone()]
+                                        s.detail_card_id = s.cards[0].id.clone()
+                                    }
+                                }
+                                if try_paired_devices(store) is .Some(ds) {
+                                    s.paired_devices = move ds
+                                }
+                            }
+
+                            // 2b. Refresh SyncClientSupervisor status, newly paired token & pulled changes
+                            if client_sup.take_newly_paired_token() is .Some(new_tok) {
+                                let _ = keychain_save(TAILSCALE_CLIENT_TOKEN_ACCOUNT, new_tok)
+                                s.settings.client_pairing_field = make_field("")
+                                s.settings.client_pairing_error = .None
+                            }
+                            if client_sup.take_token_revoked_flag() {
+                                let _ = keychain_save(TAILSCALE_CLIENT_TOKEN_ACCOUNT, "")
+                            }
+                            let next_cs = client_sup.status()
+                            if next_cs != s.client_status {
+                                s.client_status = move next_cs
+                                s.client_error = client_sup.last_error()
+                                s.client_profile = try_client_profile(store)
+                                s.sync_conflicts = try_sync_conflicts(store)
+                            }
+                            if client_sup.take_library_changed_flag() {
+                                if try_all_cards(store) is .Some(cs) {
+                                    s.cards = move cs
+                                    s.thumb_imgs = Map.new()
+                                    s.thumbs_dirty = true
+                                    s.detail_dirty = true
+                                    if s.selected_ids.is_empty() && !s.cards.is_empty() {
+                                        s.selected_ids = [s.cards[0].id.clone()]
+                                        s.detail_card_id = s.cards[0].id.clone()
+                                    }
+                                }
+                                s.client_profile = try_client_profile(store)
+                                s.sync_conflicts = try_sync_conflicts(store)
                             }
 
                             // 3. Drain background AI job events
@@ -2564,7 +2942,7 @@ pub fn main() -> u8 {
                     }
                 }
                 sync_window_textures(mut runner, mut state, store)
-                if remote_build && state.prefs.remote_access_enabled {
+                if remote_build && state.prefs.remote_access_mode == .Server {
                     runner.set_quit_policy(.Explicit)
                 } else {
                     runner.set_quit_policy(.LastWindowClosed)
@@ -2574,11 +2952,14 @@ pub fn main() -> u8 {
             loyaltybase_platform.camera_stop()
             sup.terminate_child_now()
             sup.request_shutdown()
+            client_sup.terminate_child_now()
+            client_sup.request_shutdown()
             let _ = job_sink.try_send(.Shutdown)
             std.sync.Sink.close(job_sink)
             let _ = upd_sink.try_send(.Shutdown)
             std.sync.Sink.close(upd_sink)
             std.tasks.Task.join_ok(move sup_task)
+            std.tasks.Task.join_ok(move client_sup_task)
             std.tasks.Task.join_ok(move job_task)
             std.tasks.Task.join_ok(move upd_task)
         }

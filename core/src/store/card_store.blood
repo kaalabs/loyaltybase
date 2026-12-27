@@ -1,6 +1,6 @@
 namespace loyaltybase_core
 
-pub const CARD_STORE_SCHEMA_VERSION: i64 = 4
+pub const CARD_STORE_SCHEMA_VERSION: i64 = 5
 pub const CARD_STORE_MAX_BACKUPS: u64 = 5
 
 priv const APPLE_REF_EPOCH_SECONDS: f64 = 978_307_200.0
@@ -308,10 +308,57 @@ priv fn create_blood_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails
             owner_tailscale_login TEXT
         )
         """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS image_blobs (
+            sha256 TEXT PRIMARY KEY NOT NULL,
+            filename TEXT NOT NULL,
+            extension TEXT NOT NULL,
+            byte_count INTEGER NOT NULL,
+            created_at_ns INTEGER NOT NULL
+        )
+        """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS client_sync_state (
+            key TEXT PRIMARY KEY NOT NULL,
+            server_url TEXT NOT NULL DEFAULT '',
+            server_id TEXT NOT NULL DEFAULT '',
+            device_id TEXT NOT NULL DEFAULT '',
+            control_url TEXT NOT NULL DEFAULT '',
+            last_synced_revision INTEGER NOT NULL DEFAULT 0,
+            last_synced_at_ns INTEGER NOT NULL DEFAULT 0
+        )
+        """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS sync_card_meta (
+            card_id TEXT PRIMARY KEY NOT NULL,
+            base_revision INTEGER NOT NULL DEFAULT 0,
+            base_content_hash TEXT NOT NULL DEFAULT '',
+            local_dirty INTEGER NOT NULL DEFAULT 0,
+            local_deleted INTEGER NOT NULL DEFAULT 0,
+            local_deleted_at_ns INTEGER NOT NULL DEFAULT 0,
+            force_push INTEGER NOT NULL DEFAULT 0,
+            replaces_duplicate_id TEXT NOT NULL DEFAULT '',
+            triage_keep_both_with TEXT NOT NULL DEFAULT ''
+        )
+        """)?
+    let _ = db.exec("""
+        CREATE TABLE IF NOT EXISTS sync_conflicts (
+            id TEXT PRIMARY KEY NOT NULL,
+            kind TEXT NOT NULL,
+            local_card_id TEXT NOT NULL,
+            server_card_id TEXT NOT NULL,
+            local_card_json TEXT NOT NULL DEFAULT '',
+            server_card_json TEXT NOT NULL DEFAULT '',
+            server_image_filename TEXT NOT NULL DEFAULT '',
+            detected_at_ns INTEGER NOT NULL,
+            reason TEXT NOT NULL DEFAULT ''
+        )
+        """)?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_cards_revision ON cards(revision)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_cards_sha256 ON cards(image_sha256)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_deleted_cards_revision ON deleted_cards(revision)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_paired_devices_token_hash ON paired_devices(token_hash)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_sync_meta_dirty ON sync_card_meta(local_dirty, local_deleted)")?
 }
 
 priv fn read_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -902,14 +949,25 @@ pub fn CardStore.image_data_for_sha256(mut s: CardStore, hash: str) -> Option<(V
     let rs = try {
         s.db.query_params("SELECT image_filename FROM cards WHERE image_sha256 = ?1 LIMIT 1", [val_text(norm.clone())])?
     } catch { e => fail map_db_err(e) }
-    let .Some(row) = rs.get(0) else { return .None }
-    let fname = cell_str(row, 0)
-    let path = s.image_path(fname)
-    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
-    if sha256_hex_bytes(data) != norm {
+    if rs.get(0) is .Some(row) {
+        let fname = cell_str(row, 0)
+        let path = s.image_path(fname)
+        let data_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+        if data_opt is .Some(data) && sha256_hex_bytes(data) == norm {
+            return .Some((move data, file_extension_for_image_filename(fname)))
+        }
+    }
+    let brs = try {
+        s.db.query_params("SELECT filename, extension FROM image_blobs WHERE sha256 = ?1 LIMIT 1", [val_text(norm.clone())])?
+    } catch { e => fail map_db_err(e) }
+    let .Some(brow) = brs.get(0) else { return .None }
+    let bfname = cell_str(brow, 0)
+    let bext = cell_str(brow, 1)
+    let bdata = try { std.sys.Fs.read(s.image_path(bfname))? } catch { std.sys.IoError { .. } => return .None }
+    if sha256_hex_bytes(bdata) != norm {
         return .None
     }
-    .Some((move data, file_extension_for_image_filename(fname)))
+    .Some((move bdata, if bext.is_empty() { file_extension_for_image_filename(bfname) } else { move bext }))
 }
 
 pub fn CardStore.register_paired_device(
@@ -1077,6 +1135,7 @@ pub fn CardStore.save_with_temp_image(mut s: CardStore, draft: CardDraft, temp_i
                     ]
                 )?
                 let _ = s.db.exec_params("DELETE FROM deleted_cards WHERE id = ?1", [val_text(id.clone())])?
+                mark_sync_meta_dirty_in_tx(mut s.db, id)?
             } catch { e => fail map_db_err(e) }
             Result.Ok(())
         } catch {
@@ -1114,6 +1173,7 @@ pub fn CardStore.save_with_temp_image(mut s: CardStore, draft: CardDraft, temp_i
                 ]
             )?
             let _ = s.db.exec_params("DELETE FROM deleted_cards WHERE id = ?1", [val_text(card_id.clone())])?
+            mark_sync_meta_dirty_in_tx(mut s.db, card_id)?
         } catch { e => fail map_db_err(e) }
         Result.Ok(())
     } catch {
@@ -1171,6 +1231,7 @@ pub fn CardStore.save_keeping_existing_image(mut s: CardStore, draft: CardDraft,
             ]
         )?
         let _ = s.db.exec_params("DELETE FROM deleted_cards WHERE id = ?1", [val_text(id.clone())])?
+        mark_sync_meta_dirty_in_tx(mut s.db, id)?
     } catch { e => fail map_db_err(e) }
     (id.clone(), next_rev)
 }
@@ -1212,8 +1273,9 @@ pub fn CardStore.reorder_cards(mut s: CardStore, ordered_ids: [str]) -> Option<i
             if c.sort_order != .Some(target_order) {
                 let _ = s.db.exec_params(
                     "UPDATE cards SET sort_order=?1, updated_at_ns=?2, revision=?3 WHERE id=?4",
-                    [bsqlite.OwnedVal.Int(target_order), bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(next_rev), val_text(c.id)]
+                    [bsqlite.OwnedVal.Int(target_order), bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(next_rev), val_text(c.id.clone())]
                 )?
+                mark_sync_meta_dirty_in_tx(mut s.db, c.id)?
             }
         }
         let _ = s.db.exec("COMMIT")?
@@ -1242,8 +1304,9 @@ pub fn CardStore.delete_cards(mut s: CardStore, ids: [str]) -> Option<i64> needs
             let _ = s.db.exec_params("DELETE FROM cards WHERE id = ?1", [val_text(c.id.clone())])?
             let _ = s.db.exec_params(
                 "INSERT OR REPLACE INTO deleted_cards (id, deleted_at_ns, revision) VALUES (?1, ?2, ?3)",
-                [val_text(c.id), bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(next_rev)]
+                [val_text(c.id.clone()), bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(next_rev)]
             )?
+            mark_sync_meta_deleted_in_tx(mut s.db, c.id, now_ns)?
         }
         let _ = s.db.exec("COMMIT")?
     } catch { e => fail map_db_err(e) }
@@ -1252,4 +1315,799 @@ pub fn CardStore.delete_cards(mut s: CardStore, ids: [str]) -> Option<i64> needs
         remove_file_quiet(s.image_path(c.image_filename))
     }
     .Some(next_rev)
+}
+
+// --- Bi-Directional Sync Storage Helpers (Server & Client) ---
+
+priv fn sanitize_image_ext(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "tif" | "tiff" | "heic" => low
+        _ => "png"
+    }
+}
+
+priv fn join_csv_ids(ids: [str]) -> str {
+    let out = ""
+    for i in 0..ids.len {
+        let t = ids[i].trim()
+        if t.is_empty() { continue }
+        if !out.is_empty() { out.push(",") }
+        out.push(t)
+    }
+    out
+}
+
+priv fn split_csv_ids(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() { return out }
+    for p in raw.split(",") {
+        let t = p.trim()
+        if !t.is_empty() { out.push(move t) }
+    }
+    out
+}
+
+priv fn mark_sync_meta_dirty_in_tx(mut db: bsqlite.Database, card_id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        """
+        INSERT INTO sync_card_meta (card_id, base_revision, base_content_hash, local_dirty, local_deleted, local_deleted_at_ns, force_push, replaces_duplicate_id, triage_keep_both_with)
+        VALUES (?1, 0, '', 1, 0, 0, 0, '', '')
+        ON CONFLICT(card_id) DO UPDATE SET local_dirty = 1, local_deleted = 0, local_deleted_at_ns = 0
+        """,
+        [val_text(card_id)]
+    )?
+}
+
+priv fn mark_sync_meta_deleted_in_tx(mut db: bsqlite.Database, card_id: str, now_ns: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params("SELECT base_revision FROM sync_card_meta WHERE card_id = ?1 LIMIT 1", [val_text(card_id.clone())])?
+    let base_rev = if rs.get(0) is .Some(r) { cell_i64(r, 0) } else { 0i64 }
+    if base_rev > 0 {
+        let _ = db.exec_params(
+            "UPDATE sync_card_meta SET local_dirty = 0, local_deleted = 1, local_deleted_at_ns = ?1, force_push = 0 WHERE card_id = ?2",
+            [bsqlite.OwnedVal.Int(now_ns), val_text(card_id)]
+        )?
+    } else {
+        // Card was never synced to server; delete its sync_card_meta entry outright
+        let _ = db.exec_params("DELETE FROM sync_card_meta WHERE card_id = ?1", [val_text(card_id)])?
+    }
+}
+
+pub fn CardStore.has_image_sha256(mut s: CardStore, hash: str) -> bool needs { std.sys.Fs } fails { CardStoreError } {
+    s.image_data_for_sha256(hash)? is .Some(_)
+}
+
+pub fn CardStore.store_image_blob(mut s: CardStore, expected_sha256: str, raw_ext: str, data: [u8]) -> (str, str, i64) needs { std.sys.Fs, std.sys.Clock } fails { CardStoreError } {
+    let norm = std.text.ascii_lower_str(expected_sha256.trim())
+    if norm.len() != 64 || !std.enc.is_lower_hex(norm) {
+        fail .InvalidDraft { message: "Invalid image SHA-256 digest." }
+    }
+    let actual = sha256_hex_bytes(data)
+    if actual != norm {
+        fail .InvalidDraft { message: "Uploaded image SHA-256 mismatch." }
+    }
+    let ext = sanitize_image_ext(raw_ext)
+    let filename = "blob-$norm.$ext"
+    let dest = s.image_path(filename)
+    let bcount = data.len.to_i64()
+    let now_ns = std.sys.Clock.wall().ns
+    try { std.sys.Fs.write_atomic(dest, data)? } catch { e => fail map_io_err(e) }
+    try {
+        let _ = s.db.exec_params(
+            "INSERT OR REPLACE INTO image_blobs (sha256, filename, extension, byte_count, created_at_ns) VALUES (?1,?2,?3,?4,?5)",
+            [val_text(norm.clone()), val_text(filename), val_text(ext.clone()), bsqlite.OwnedVal.Int(bcount), bsqlite.OwnedVal.Int(now_ns)]
+        )?
+    } catch { e => fail map_db_err(e) }
+    (move norm, move ext, bcount)
+}
+
+pub fn CardStore.tombstone_by_id(mut s: CardStore, id: str) -> Option<TombstoneSyncDto> needs { std.sys.Fs } fails { CardStoreError } {
+    let rs = try {
+        s.db.query_params("SELECT id, deleted_at_ns, revision FROM deleted_cards WHERE id = ?1 LIMIT 1", [val_text(id)])?
+    } catch { e => fail map_db_err(e) }
+    if rs.get(0) is .Some(row) {
+        .Some(TombstoneSyncDto {
+            id: cell_str(row, 0)
+            deleted_at_ns: cell_i64(row, 1)
+            revision: cell_i64(row, 2)
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn materialize_image_for_card(mut s: CardStore, card_id: str, sha256: str, fallback_ext: str) -> Option<(str, str, i64)> needs { std.sys.Fs } fails { CardStoreError } {
+    let norm = std.text.ascii_lower_str(sha256.trim())
+    if norm.is_empty() { return .None }
+    let .Some((bytes, found_ext)) = s.image_data_for_sha256(norm)? else { return .None }
+    let ext = sanitize_image_ext(if found_ext.is_empty() { fallback_ext } else { found_ext })
+    let fname = "sync-$card_id-${norm[0..8]}.$ext"
+    let dest = s.image_path(fname)
+    let bcount = bytes.len().to_i64()
+    try { std.sys.Fs.write_atomic(dest, bytes)? } catch { e => fail map_io_err(e) }
+    .Some((move fname, move norm, bcount))
+}
+
+@derive(Eq)
+pub enum ServerUpsertOutcome {
+    Accepted { local_card_id: str, canonical_card_id: str, revision: i64, was_noop: bool }
+    Conflict { conflict: SyncPushConflictDto }
+    MissingImage { sha256: str }
+}
+
+@derive(Eq)
+pub enum ServerDeleteOutcome {
+    Accepted { card_id: str, revision: i64, was_noop: bool }
+    Conflict { conflict: SyncPushConflictDto }
+}
+
+/// Applies a single client card upsert on the server with content-hash no-op dedup,
+/// same-ID conflict detection, cross-ID duplicate detection, and storm-freeze enforcement.
+pub fn CardStore.apply_client_upsert(
+    mut s: CardStore,
+    upsert: SyncCardUpsertDto,
+    policy: DuplicateResolutionPolicy,
+    is_storm_frozen: bool
+) -> ServerUpsertOutcome needs { std.sys.Fs, std.sys.Clock } fails { CardStoreError } {
+    let incoming = upsert.card
+    let local_id = incoming.id.trim()
+    if local_id.is_empty() {
+        fail .InvalidDraft { message: "Card ID is required." }
+    }
+    let draft = CardDraft {
+        program_name: incoming.program_name.clone()
+        member_name: incoming.member_name.clone()
+        card_number: incoming.card_number.clone()
+        expiry_month: incoming.expiry_month
+        expiry_year: incoming.expiry_year
+        note: incoming.note.clone()
+        template: incoming.template
+    }
+    if validate_draft(draft, true).message is .Some(msg) {
+        fail .InvalidDraft { message: move msg }
+    }
+
+    let target_id = if upsert.replaces_duplicate_id is .Some(rid) && !rid.trim().is_empty() {
+        rid.trim()
+    } else {
+        local_id.clone()
+    }
+
+    // 1. Check if the target card already exists on server
+    if s.card_by_id(target_id)? is .Some(existing) {
+        let existing_dto = existing.sync_dto()
+        if cards_have_same_content(existing_dto, incoming) {
+            // Convergent no-op! Never bump revision or broadcast an echo!
+            return .Accepted {
+                local_card_id: move local_id
+                canonical_card_id: existing.id
+                revision: existing.revision
+                was_noop: true
+            }
+        }
+        // If card is storm-frozen due to oscillation between clients, always refuse overwrite and escalate!
+        if is_storm_frozen {
+            return .Conflict {
+                conflict: SyncPushConflictDto {
+                    kind: .StormOscillationFreeze
+                    local_card_id: move local_id
+                    server_card_id: existing.id.clone()
+                    server_card: .Some(move existing_dto)
+                    server_deleted: false
+                    reason: "Rapid conflicting updates detected on this card; frozen under server arbitration."
+                }
+            }
+        }
+        let server_changed = existing.revision > upsert.base_revision && !upsert.force
+        if server_changed && policy != .ClientLeads {
+            let conflict_kind = if target_id != local_id { SyncConflictKind.DuplicateCard } else { SyncConflictKind.SameIdConflict }
+            let reason = if policy == .ServerLeads {
+                "Server version is newer (Server Leads)."
+            } else {
+                "Card was modified on both this device and the server."
+            }
+            return .Conflict {
+                conflict: SyncPushConflictDto {
+                    kind: conflict_kind
+                    local_card_id: move local_id
+                    server_card_id: existing.id.clone()
+                    server_card: .Some(move existing_dto)
+                    server_deleted: false
+                    reason: move reason
+                }
+            }
+        }
+
+        // Apply update onto existing card
+        let next_fname = existing.image_filename.clone()
+        let next_sha = existing.image_sha256.clone()
+        let next_bcount = existing.image_byte_count
+        let inc_sha = std.text.ascii_lower_str(incoming.image_sha256.trim())
+        if !inc_sha.is_empty() && inc_sha != std.text.ascii_lower_str(existing.image_sha256.trim()) {
+            let .Some((mf, ms, mb)) = materialize_image_for_card(mut s, existing.id, inc_sha, incoming.image_extension)? else {
+                return .MissingImage { sha256: move inc_sha }
+            }
+            next_fname = move mf
+            next_sha = move ms
+            next_bcount = mb
+        }
+        let now_ns = std.sys.Clock.wall().ns
+        let next_rev = bump_revision(mut s)?
+        try {
+            let _ = s.db.exec_params(
+                "UPDATE cards SET program_name=?1, member_name=?2, card_number=?3, expiry_month=?4, expiry_year=?5, note=?6, template=?7, image_filename=?8, image_sha256=?9, image_byte_count=?10, updated_at_ns=?11, revision=?12, sort_order=?13 WHERE id=?14",
+                [
+                    val_text(incoming.program_name.trim()), val_text(incoming.member_name.trim()), val_text(incoming.card_number.trim()),
+                    val_opt_int(incoming.expiry_month), val_opt_int(incoming.expiry_year), val_text(incoming.note.trim()),
+                    val_text(incoming.template.raw_value()), val_text(next_fname.clone()), val_text(next_sha),
+                    bsqlite.OwnedVal.Int(next_bcount), bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(next_rev),
+                    val_opt_int(incoming.sort_order), val_text(existing.id.clone()),
+                ]
+            )?
+            let _ = s.db.exec_params("DELETE FROM deleted_cards WHERE id = ?1", [val_text(existing.id.clone())])?
+        } catch { e => fail map_db_err(e) }
+        if existing.image_filename != next_fname {
+            remove_file_quiet(s.image_path(existing.image_filename))
+        }
+        return .Accepted {
+            local_card_id: move local_id
+            canonical_card_id: existing.id
+            revision: next_rev
+            was_noop: false
+        }
+    }
+
+    // 2. Check if target card was deleted on server after client's base_revision
+    if s.tombstone_by_id(target_id)? is .Some(tomb) {
+        if is_storm_frozen {
+            return .Conflict {
+                conflict: SyncPushConflictDto {
+                    kind: .StormOscillationFreeze
+                    local_card_id: move local_id
+                    server_card_id: target_id
+                    server_card: .None
+                    server_deleted: true
+                    reason: "Card is temporarily frozen under server storm arbitration."
+                }
+            }
+        }
+        if tomb.revision > upsert.base_revision && !upsert.force && policy != .ClientLeads {
+            return .Conflict {
+                conflict: SyncPushConflictDto {
+                    kind: .EditDeleteConflict
+                    local_card_id: move local_id
+                    server_card_id: target_id
+                    server_card: .None
+                    server_deleted: true
+                    reason: "Card was deleted on the server after your last sync."
+                }
+            }
+        }
+    }
+
+    // 3. Check for cross-ID duplicate cards already on server (unless client explicitly marked KeepBoth with that ID)
+    let all = s.all_cards()?
+    for srv_card in all {
+        let srv_dto = srv_card.sync_dto()
+        if upsert.keep_both_with_ids.contains(srv_card.id) {
+            continue
+        }
+        if cards_are_duplicate_candidates(incoming, srv_dto) {
+            if cards_have_same_content(incoming, srv_dto) {
+                return .Accepted {
+                    local_card_id: move local_id
+                    canonical_card_id: srv_card.id.clone()
+                    revision: srv_card.revision
+                    was_noop: true
+                }
+            }
+            if is_storm_frozen {
+                return .Conflict {
+                    conflict: SyncPushConflictDto {
+                        kind: .StormOscillationFreeze
+                        local_card_id: move local_id
+                        server_card_id: srv_card.id.clone()
+                        server_card: .Some(move srv_dto)
+                        server_deleted: false
+                        reason: "Duplicate card frozen under server storm arbitration."
+                    }
+                }
+            }
+            if policy == .ClientLeads || upsert.force {
+                // Client leads: overwrite the existing server duplicate card in place and return its canonical ID
+                let next_fname = srv_card.image_filename.clone()
+                let next_sha = srv_card.image_sha256.clone()
+                let next_bcount = srv_card.image_byte_count
+                let inc_sha = std.text.ascii_lower_str(incoming.image_sha256.trim())
+                if !inc_sha.is_empty() && inc_sha != std.text.ascii_lower_str(srv_card.image_sha256.trim()) {
+                    let .Some((mf, ms, mb)) = materialize_image_for_card(mut s, srv_card.id, inc_sha, incoming.image_extension)? else {
+                        return .MissingImage { sha256: move inc_sha }
+                    }
+                    next_fname = move mf
+                    next_sha = move ms
+                    next_bcount = mb
+                }
+                let now_ns = std.sys.Clock.wall().ns
+                let next_rev = bump_revision(mut s)?
+                try {
+                    let _ = s.db.exec_params(
+                        "UPDATE cards SET program_name=?1, member_name=?2, card_number=?3, expiry_month=?4, expiry_year=?5, note=?6, template=?7, image_filename=?8, image_sha256=?9, image_byte_count=?10, updated_at_ns=?11, revision=?12, sort_order=?13 WHERE id=?14",
+                        [
+                            val_text(incoming.program_name.trim()), val_text(incoming.member_name.trim()), val_text(incoming.card_number.trim()),
+                            val_opt_int(incoming.expiry_month), val_opt_int(incoming.expiry_year), val_text(incoming.note.trim()),
+                            val_text(incoming.template.raw_value()), val_text(next_fname.clone()), val_text(next_sha),
+                            bsqlite.OwnedVal.Int(next_bcount), bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(next_rev),
+                            val_opt_int(incoming.sort_order), val_text(srv_card.id.clone()),
+                        ]
+                    )?
+                } catch { e => fail map_db_err(e) }
+                if srv_card.image_filename != next_fname {
+                    remove_file_quiet(s.image_path(srv_card.image_filename))
+                }
+                return .Accepted {
+                    local_card_id: move local_id
+                    canonical_card_id: srv_card.id.clone()
+                    revision: next_rev
+                    was_noop: false
+                }
+            }
+            // ServerLeads or UserTriage: return duplicate conflict with server's card
+            return .Conflict {
+                conflict: SyncPushConflictDto {
+                    kind: .DuplicateCard
+                    local_card_id: move local_id
+                    server_card_id: srv_card.id.clone()
+                    server_card: .Some(move srv_dto)
+                    server_deleted: false
+                    reason: "A duplicate card with the same number already exists on the server."
+                }
+            }
+        }
+    }
+
+    // 4. Brand-new card insert on server
+    let inc_sha = std.text.ascii_lower_str(incoming.image_sha256.trim())
+    let .Some((fname, norm_sha, bcount)) = materialize_image_for_card(mut s, target_id, inc_sha, incoming.image_extension)? else {
+        return .MissingImage { sha256: move inc_sha }
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let created_ns = if incoming.created_at_ns > 0 { incoming.created_at_ns } else { now_ns }
+    let sort_order = match incoming.sort_order {
+        .Some(so) => Option.Some(so)
+        .None => next_custom_sort_order(mut s)?
+    }
+    let next_rev = bump_revision(mut s)?
+    try {
+        let _ = s.db.exec_params(
+            "INSERT INTO cards (id, program_name, member_name, card_number, expiry_month, expiry_year, note, template, image_filename, created_at_ns, updated_at_ns, revision, image_sha256, image_byte_count, sort_order) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            [
+                val_text(target_id.clone()), val_text(incoming.program_name.trim()), val_text(incoming.member_name.trim()),
+                val_text(incoming.card_number.trim()), val_opt_int(incoming.expiry_month), val_opt_int(incoming.expiry_year),
+                val_text(incoming.note.trim()), val_text(incoming.template.raw_value()), val_text(fname),
+                bsqlite.OwnedVal.Int(created_ns), bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(next_rev),
+                val_text(norm_sha), bsqlite.OwnedVal.Int(bcount), val_opt_int(sort_order),
+            ]
+        )?
+        let _ = s.db.exec_params("DELETE FROM deleted_cards WHERE id = ?1", [val_text(target_id.clone())])?
+    } catch { e => fail map_db_err(e) }
+    .Accepted {
+        local_card_id: move local_id
+        canonical_card_id: move target_id
+        revision: next_rev
+        was_noop: false
+    }
+}
+
+pub fn CardStore.apply_client_delete(
+    mut s: CardStore,
+    del: SyncCardDeleteDto,
+    policy: DuplicateResolutionPolicy,
+    is_storm_frozen: bool
+) -> ServerDeleteOutcome needs { std.sys.Fs, std.sys.Clock } fails { CardStoreError } {
+    let cid = del.id.trim()
+    if cid.is_empty() {
+        return .Accepted { card_id: "", revision: s.latest_revision()?, was_noop: true }
+    }
+    let .Some(existing) = s.card_by_id(cid)? else {
+        // Already deleted -> convergent no-op!
+        let rev = match s.tombstone_by_id(cid)? {
+            .Some(t) => t.revision
+            .None => s.latest_revision()?
+        }
+        return .Accepted { card_id: move cid, revision: rev, was_noop: true }
+    }
+    if is_storm_frozen {
+        return .Conflict {
+            conflict: SyncPushConflictDto {
+                kind: .StormOscillationFreeze
+                local_card_id: cid.clone()
+                server_card_id: existing.id.clone()
+                server_card: .Some(existing.sync_dto())
+                server_deleted: false
+                reason: "Card delete frozen under server storm arbitration."
+            }
+        }
+    }
+    if existing.revision > del.base_revision && !del.force && policy != .ClientLeads {
+        return .Conflict {
+            conflict: SyncPushConflictDto {
+                kind: .EditDeleteConflict
+                local_card_id: cid.clone()
+                server_card_id: existing.id.clone()
+                server_card: .Some(existing.sync_dto())
+                server_deleted: false
+                reason: "Card was updated on the server after your last sync."
+            }
+        }
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let next_rev = bump_revision(mut s)?
+    try {
+        let _ = s.db.exec("BEGIN IMMEDIATE")?
+        let _ = s.db.exec_params("DELETE FROM cards WHERE id = ?1", [val_text(existing.id.clone())])?
+        let _ = s.db.exec_params(
+            "INSERT OR REPLACE INTO deleted_cards (id, deleted_at_ns, revision) VALUES (?1, ?2, ?3)",
+            [val_text(existing.id.clone()), bsqlite.OwnedVal.Int(now_ns), bsqlite.OwnedVal.Int(next_rev)]
+        )?
+        let _ = s.db.exec("COMMIT")?
+    } catch { e => fail map_db_err(e) }
+    remove_file_quiet(s.image_path(existing.image_filename))
+    .Accepted { card_id: move cid, revision: next_rev, was_noop: false }
+}
+
+// --- Client-Side Sync State, Metadata, Remote Apply & Triage Queue ---
+
+pub fn CardStore.client_sync_profile(mut s: CardStore) -> Option<ClientSyncProfile> needs { std.sys.Fs } fails { CardStoreError } {
+    let rs = try {
+        s.db.query("SELECT server_url, server_id, device_id, control_url, last_synced_revision, last_synced_at_ns FROM client_sync_state WHERE key = 'primary' LIMIT 1")?
+    } catch { e => fail map_db_err(e) }
+    let .Some(row) = rs.get(0) else { return .None }
+    let srv_url = cell_str(row, 0).trim()
+    let srv_id = cell_str(row, 1).trim()
+    let dev_id = cell_str(row, 2).trim()
+    if srv_url.is_empty() || srv_id.is_empty() || dev_id.is_empty() {
+        return .None
+    }
+    let ctrl_raw = cell_str(row, 3).trim()
+    let control_url: Option<str> = if ctrl_raw.is_empty() { .None } else { .Some(move ctrl_raw) }
+    .Some(ClientSyncProfile {
+        server_url: move srv_url
+        server_id: move srv_id
+        device_id: move dev_id
+        control_url: move control_url
+        last_synced_revision: cell_i64(row, 4)
+        last_synced_at_ns: cell_i64(row, 5)
+    })
+}
+
+pub fn CardStore.save_client_sync_profile(mut s: CardStore, profile: ClientSyncProfile) needs { std.sys.Fs } fails { CardStoreError } {
+    let ctrl = match profile.control_url {
+        .Some(c) => c.trim()
+        .None => ""
+    }
+    try {
+        let _ = s.db.exec_params(
+            "INSERT OR REPLACE INTO client_sync_state (key, server_url, server_id, device_id, control_url, last_synced_revision, last_synced_at_ns) VALUES ('primary', ?1, ?2, ?3, ?4, ?5, ?6)",
+            [
+                val_text(profile.server_url.trim()),
+                val_text(profile.server_id.trim()),
+                val_text(profile.device_id.trim()),
+                val_text(ctrl),
+                bsqlite.OwnedVal.Int(profile.last_synced_revision),
+                bsqlite.OwnedVal.Int(profile.last_synced_at_ns),
+            ]
+        )?
+    } catch { e => fail map_db_err(e) }
+}
+
+pub fn CardStore.clear_client_sync_state(mut s: CardStore) needs { std.sys.Fs } fails { CardStoreError } {
+    try {
+        let _ = s.db.exec("DELETE FROM client_sync_state")?
+        let _ = s.db.exec("DELETE FROM sync_card_meta")?
+        let _ = s.db.exec("DELETE FROM sync_conflicts")?
+    } catch { e => fail map_db_err(e) }
+}
+
+priv fn sync_meta_from_row(row: view bsqlite.OutRow) -> SyncCardMeta {
+    let rep_raw = cell_str(row, 7).trim()
+    SyncCardMeta {
+        card_id: cell_str(row, 0)
+        base_revision: cell_i64(row, 1)
+        base_content_hash: cell_str(row, 2)
+        local_dirty: cell_i64(row, 3) != 0
+        local_deleted: cell_i64(row, 4) != 0
+        local_deleted_at_ns: cell_i64(row, 5)
+        force_push: cell_i64(row, 6) != 0
+        replaces_duplicate_id: if rep_raw.is_empty() { .None } else { .Some(move rep_raw) }
+        triage_keep_both_with: split_csv_ids(cell_str(row, 8))
+    }
+}
+
+pub fn CardStore.sync_card_metas(mut s: CardStore) -> Vec<SyncCardMeta> needs { std.sys.Fs } fails { CardStoreError } {
+    let rs = try {
+        s.db.query("SELECT card_id, base_revision, base_content_hash, local_dirty, local_deleted, local_deleted_at_ns, force_push, replaces_duplicate_id, triage_keep_both_with FROM sync_card_meta")?
+    } catch { e => fail map_db_err(e) }
+    let out = Vec.with_capacity<SyncCardMeta>(rs.len())
+    for i in 0..rs.len() {
+        if rs.get(i) is .Some(row) {
+            out.push(sync_meta_from_row(row))
+        }
+    }
+    out
+}
+
+pub fn CardStore.sync_card_meta_by_id(mut s: CardStore, card_id: str) -> Option<SyncCardMeta> needs { std.sys.Fs } fails { CardStoreError } {
+    let rs = try {
+        s.db.query_params(
+            "SELECT card_id, base_revision, base_content_hash, local_dirty, local_deleted, local_deleted_at_ns, force_push, replaces_duplicate_id, triage_keep_both_with FROM sync_card_meta WHERE card_id = ?1 LIMIT 1",
+            [val_text(card_id)]
+        )?
+    } catch { e => fail map_db_err(e) }
+    if rs.get(0) is .Some(row) { .Some(sync_meta_from_row(row)) } else { .None }
+}
+
+pub fn CardStore.upsert_sync_card_meta(mut s: CardStore, meta: SyncCardMeta) needs { std.sys.Fs } fails { CardStoreError } {
+    let rep = match meta.replaces_duplicate_id {
+        .Some(r) => r.trim()
+        .None => ""
+    }
+    let kb = join_csv_ids(meta.triage_keep_both_with.view_of())
+    try {
+        let _ = s.db.exec_params(
+            "INSERT OR REPLACE INTO sync_card_meta (card_id, base_revision, base_content_hash, local_dirty, local_deleted, local_deleted_at_ns, force_push, replaces_duplicate_id, triage_keep_both_with) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            [
+                val_text(meta.card_id),
+                bsqlite.OwnedVal.Int(meta.base_revision),
+                val_text(meta.base_content_hash),
+                bsqlite.OwnedVal.Int(if meta.local_dirty { 1i64 } else { 0i64 }),
+                bsqlite.OwnedVal.Int(if meta.local_deleted { 1i64 } else { 0i64 }),
+                bsqlite.OwnedVal.Int(meta.local_deleted_at_ns),
+                bsqlite.OwnedVal.Int(if meta.force_push { 1i64 } else { 0i64 }),
+                val_text(rep),
+                val_text(kb),
+            ]
+        )?
+    } catch { e => fail map_db_err(e) }
+}
+
+pub fn CardStore.delete_sync_card_meta(mut s: CardStore, card_id: str) needs { std.sys.Fs } fails { CardStoreError } {
+    try {
+        let _ = s.db.exec_params("DELETE FROM sync_card_meta WHERE card_id = ?1", [val_text(card_id)])?
+    } catch { e => fail map_db_err(e) }
+}
+
+/// Ensures every existing local card without a sync_card_meta row is marked dirty (base_revision=0)
+/// so initial bi-directional sync will reconcile/push pre-existing local cards.
+pub fn CardStore.ensure_all_cards_tracked_dirty(mut s: CardStore) needs { std.sys.Fs } fails { CardStoreError } {
+    let all = s.all_cards()?
+    for c in all {
+        if s.sync_card_meta_by_id(c.id)? is .None {
+            s.upsert_sync_card_meta(SyncCardMeta {
+                card_id: c.id.clone()
+                base_revision: 0
+                base_content_hash: ""
+                local_dirty: true
+                local_deleted: false
+                local_deleted_at_ns: 0
+                force_push: false
+                replaces_duplicate_id: .None
+                triage_keep_both_with: []
+            })?
+        }
+    }
+}
+
+/// Applies a remote card pulled from the server WITHOUT marking local_dirty.
+pub fn CardStore.apply_remote_card(mut s: CardStore, remote: CardSyncDto, image_bytes_opt: Option<Vec<u8>>) needs { std.sys.Fs } fails { CardStoreError } {
+    let existing = s.card_by_id(remote.id)?
+    let ext = sanitize_image_ext(remote.image_extension)
+    let norm_sha = std.text.ascii_lower_str(remote.image_sha256.trim())
+    let fname: str = match existing {
+        .Some(ex) if std.text.ascii_lower_str(ex.image_sha256.trim()) == norm_sha && !ex.image_filename.is_empty() => ex.image_filename.clone()
+        _ => {
+            let short: str = if norm_sha.len() >= 8 { norm_sha[0..8] } else { "img" }
+            "remote-${remote.id}-$short.$ext"
+        }
+    }
+    let bcount = remote.image_byte_count
+    if image_bytes_opt is .Some(bytes) {
+        let dest = s.image_path(fname)
+        try { std.sys.Fs.write_atomic(dest, bytes)? } catch { e => fail map_io_err(e) }
+        bcount = bytes.len().to_i64()
+    } else if existing is .None && !norm_sha.is_empty() {
+        // Reuse existing local image if another card or blob already has this sha256
+        if s.image_data_for_sha256(norm_sha)? is .Some((existing_bytes, _)) {
+            let dest = s.image_path(fname)
+            try { std.sys.Fs.write_atomic(dest, existing_bytes)? } catch { e => fail map_io_err(e) }
+            bcount = existing_bytes.len().to_i64()
+        }
+    }
+
+    let hash = card_content_hash(remote)
+    let keep_both: Vec<str> = match s.sync_card_meta_by_id(remote.id)? {
+        .Some(m) => m.triage_keep_both_with
+        .None => []
+    }
+    try {
+        let _ = s.db.exec_params(
+            """
+            INSERT OR REPLACE INTO cards (id, program_name, member_name, card_number, expiry_month, expiry_year, note, template, image_filename, created_at_ns, updated_at_ns, revision, image_sha256, image_byte_count, sort_order)
+            VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+            """,
+            [
+                val_text(remote.id.clone()), val_text(remote.program_name), val_text(remote.member_name),
+                val_text(remote.card_number), val_opt_int(remote.expiry_month), val_opt_int(remote.expiry_year),
+                val_text(remote.note), val_text(remote.template.raw_value()), val_text(fname.clone()),
+                bsqlite.OwnedVal.Int(remote.created_at_ns), bsqlite.OwnedVal.Int(remote.updated_at_ns),
+                bsqlite.OwnedVal.Int(remote.revision), val_text(norm_sha), bsqlite.OwnedVal.Int(bcount),
+                val_opt_int(remote.sort_order),
+            ]
+        )?
+        let _ = s.db.exec_params("DELETE FROM deleted_cards WHERE id = ?1", [val_text(remote.id.clone())])?
+    } catch { e => fail map_db_err(e) }
+
+    if existing is .Some(ex) && ex.image_filename != fname {
+        remove_file_quiet(s.image_path(ex.image_filename))
+    }
+
+    s.upsert_sync_card_meta(SyncCardMeta {
+        card_id: remote.id.clone()
+        base_revision: remote.revision
+        base_content_hash: move hash
+        local_dirty: false
+        local_deleted: false
+        local_deleted_at_ns: 0
+        force_push: false
+        replaces_duplicate_id: .None
+        triage_keep_both_with: move keep_both
+    })?
+}
+
+/// Applies a remote deletion (or removes a local duplicate superseded by server) WITHOUT setting local_deleted.
+pub fn CardStore.apply_remote_tombstone(mut s: CardStore, card_id: str, deleted_at_ns: i64, revision: i64) needs { std.sys.Fs } fails { CardStoreError } {
+    let existing = s.card_by_id(card_id)?
+    try {
+        let _ = s.db.exec_params("DELETE FROM cards WHERE id = ?1", [val_text(card_id.clone())])?
+        if deleted_at_ns > 0 {
+            let _ = s.db.exec_params(
+                "INSERT OR REPLACE INTO deleted_cards (id, deleted_at_ns, revision) VALUES (?1, ?2, ?3)",
+                [val_text(card_id.clone()), bsqlite.OwnedVal.Int(deleted_at_ns), bsqlite.OwnedVal.Int(revision)]
+            )?
+        }
+        let _ = s.db.exec_params("DELETE FROM sync_card_meta WHERE card_id = ?1", [val_text(card_id.clone())])?
+    } catch { e => fail map_db_err(e) }
+    if existing is .Some(ex) {
+        remove_file_quiet(s.image_path(ex.image_filename))
+    }
+}
+
+/// Consolidates a local card ID onto the server's canonical card ID (after ClientLeads duplicate resolution).
+pub fn CardStore.remap_local_card_id(mut s: CardStore, old_id: str, new_id: str, synced_revision: i64) needs { std.sys.Fs } fails { CardStoreError } {
+    let .Some(card) = s.card_by_id(old_id)? else { return }
+    let hash = card_content_hash(card.sync_dto())
+    if old_id == new_id {
+        try {
+            let _ = s.db.exec_params("UPDATE cards SET revision = ?1 WHERE id = ?2", [bsqlite.OwnedVal.Int(synced_revision), val_text(old_id.clone())])?
+        } catch { e => fail map_db_err(e) }
+        let keep_both: Vec<str> = match s.sync_card_meta_by_id(old_id)? {
+            .Some(m) => m.triage_keep_both_with
+            .None => []
+        }
+        s.upsert_sync_card_meta(SyncCardMeta {
+            card_id: old_id.clone()
+            base_revision: synced_revision
+            base_content_hash: move hash
+            local_dirty: false
+            local_deleted: false
+            local_deleted_at_ns: 0
+            force_push: false
+            replaces_duplicate_id: .None
+            triage_keep_both_with: move keep_both
+        })?
+        return
+    }
+    let existing_new = s.card_by_id(new_id)?
+    try {
+        let _ = s.db.exec("BEGIN IMMEDIATE")?
+        let _ = s.db.exec_params("DELETE FROM cards WHERE id = ?1 OR id = ?2", [val_text(old_id.clone()), val_text(new_id.clone())])?
+        let _ = s.db.exec_params(
+            "INSERT INTO cards (id, program_name, member_name, card_number, expiry_month, expiry_year, note, template, image_filename, created_at_ns, updated_at_ns, revision, image_sha256, image_byte_count, sort_order) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            [
+                val_text(new_id.clone()), val_text(card.program_name), val_text(card.member_name), val_text(card.card_number),
+                val_opt_int(card.expiry_month), val_opt_int(card.expiry_year), val_text(card.note), val_text(card.template.raw_value()),
+                val_text(card.image_filename.clone()), bsqlite.OwnedVal.Int(card.created_at_ns), bsqlite.OwnedVal.Int(card.updated_at_ns),
+                bsqlite.OwnedVal.Int(synced_revision), val_text(card.image_sha256), bsqlite.OwnedVal.Int(card.image_byte_count),
+                val_opt_int(card.sort_order),
+            ]
+        )?
+        let _ = s.db.exec_params("DELETE FROM sync_card_meta WHERE card_id = ?1", [val_text(old_id)])?
+        let _ = s.db.exec("COMMIT")?
+    } catch { e => fail map_db_err(e) }
+    if existing_new is .Some(ex) && ex.image_filename != card.image_filename {
+        remove_file_quiet(s.image_path(ex.image_filename))
+    }
+    s.upsert_sync_card_meta(SyncCardMeta {
+        card_id: new_id.clone()
+        base_revision: synced_revision
+        base_content_hash: move hash
+        local_dirty: false
+        local_deleted: false
+        local_deleted_at_ns: 0
+        force_push: false
+        replaces_duplicate_id: .None
+        triage_keep_both_with: []
+    })?
+}
+
+pub fn CardStore.pending_sync_conflicts(mut s: CardStore) -> Vec<SyncConflictRecord> needs { std.sys.Fs } fails { CardStoreError } {
+    let rs = try {
+        s.db.query("SELECT id, kind, local_card_id, server_card_id, local_card_json, server_card_json, server_image_filename, detected_at_ns, reason FROM sync_conflicts ORDER BY detected_at_ns ASC, id ASC")?
+    } catch { e => fail map_db_err(e) }
+    let out = Vec.with_capacity<SyncConflictRecord>(rs.len())
+    for i in 0..rs.len() {
+        let .Some(row) = rs.get(i) else { continue }
+        let lj = cell_str(row, 4)
+        let sj = cell_str(row, 5)
+        let local_card: Option<CardSyncDto> = if lj.trim().is_empty() {
+            .None
+        } else {
+            try { Option.Some(decode_card_sync_json(std.bytes.of_str(lj))?) } catch { std.json.Bad { .. } => Option.None }
+        }
+        let server_card: Option<CardSyncDto> = if sj.trim().is_empty() {
+            .None
+        } else {
+            try { Option.Some(decode_card_sync_json(std.bytes.of_str(sj))?) } catch { std.json.Bad { .. } => Option.None }
+        }
+        out.push(SyncConflictRecord {
+            id: cell_str(row, 0)
+            kind: SyncConflictKind.from_wire_str(cell_str(row, 1))
+            local_card_id: cell_str(row, 2)
+            server_card_id: cell_str(row, 3)
+            local_card: move local_card
+            server_card: move server_card
+            server_image_filename: cell_str(row, 6)
+            detected_at_ns: cell_i64(row, 7)
+            reason: cell_str(row, 8)
+        })
+    }
+    out
+}
+
+pub fn CardStore.upsert_sync_conflict(mut s: CardStore, rec: SyncConflictRecord) needs { std.sys.Fs } fails { CardStoreError } {
+    let lj = match rec.local_card {
+        .Some(c) => encode_card_sync_json(c)
+        .None => ""
+    }
+    let sj = match rec.server_card {
+        .Some(c) => encode_card_sync_json(c)
+        .None => ""
+    }
+    try {
+        let _ = s.db.exec_params(
+            "INSERT OR REPLACE INTO sync_conflicts (id, kind, local_card_id, server_card_id, local_card_json, server_card_json, server_image_filename, detected_at_ns, reason) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            [
+                val_text(rec.id),
+                val_text(rec.kind.to_wire_str()),
+                val_text(rec.local_card_id),
+                val_text(rec.server_card_id),
+                val_text(lj),
+                val_text(sj),
+                val_text(rec.server_image_filename),
+                bsqlite.OwnedVal.Int(rec.detected_at_ns),
+                val_text(rec.reason),
+            ]
+        )?
+    } catch { e => fail map_db_err(e) }
+}
+
+pub fn CardStore.remove_sync_conflict(mut s: CardStore, id: str) needs { std.sys.Fs } fails { CardStoreError } {
+    try {
+        let _ = s.db.exec_params("DELETE FROM sync_conflicts WHERE id = ?1", [val_text(id)])?
+    } catch { e => fail map_db_err(e) }
+}
+
+pub fn CardStore.clear_sync_conflicts(mut s: CardStore) needs { std.sys.Fs } fails { CardStoreError } {
+    try {
+        let _ = s.db.exec("DELETE FROM sync_conflicts")?
+    } catch { e => fail map_db_err(e) }
 }

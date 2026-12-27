@@ -92,6 +92,48 @@ pub fn UpdateAutomation.from_segment_index(idx: u64) -> UpdateAutomation {
     }
 }
 
+@derive(Copy, Eq)
+pub enum RemoteAccessMode {
+    Off
+    Server
+    Client
+}
+
+pub fn RemoteAccessMode.to_pref_str(m: RemoteAccessMode) -> str {
+    match m {
+        .Off => "off"
+        .Server => "server"
+        .Client => "client"
+    }
+}
+
+pub fn RemoteAccessMode.from_pref_str(raw: str) -> RemoteAccessMode {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "server" {
+        .Server
+    } else if low == "client" {
+        .Client
+    } else {
+        .Off
+    }
+}
+
+pub fn RemoteAccessMode.segment_index(m: RemoteAccessMode) -> u64 {
+    match m {
+        .Off => 0
+        .Server => 1
+        .Client => 2
+    }
+}
+
+pub fn RemoteAccessMode.from_segment_index(idx: u64) -> RemoteAccessMode {
+    match idx {
+        1 => .Server
+        2 => .Client
+        _ => .Off
+    }
+}
+
 @derive(Eq)
 pub struct AppPreferences {
     pub theme_mode: ThemeMode = .System
@@ -101,8 +143,13 @@ pub struct AppPreferences {
     pub gemini_image_model_id: str = "gemini-nano-banana-3"
     pub gemini_use_decision_ranking: bool = true
     pub remote_access_enabled: bool = false
+    pub remote_access_mode: RemoteAccessMode = .Off
     pub remote_access_hostname: str = "loyaltybase"
     pub remote_access_control_url: str = ""
+    pub client_duplicate_resolution: loyaltybase_core.DuplicateResolutionPolicy = .ServerLeads
+    pub client_hostname: str = "loyaltybase-client"
+    pub client_control_url: str = ""
+    pub client_use_system_tailscale: bool = false
     pub show_menu_bar_extra: bool = false
     pub has_explicit_menu_bar_pref: bool = false
     pub update_automation: UpdateAutomation = .Download
@@ -120,8 +167,13 @@ pub fn AppPreferences.default() -> AppPreferences {
         gemini_image_model_id: loyaltybase_core.GEMINI_DEFAULT_IMAGE_MODEL_ID
         gemini_use_decision_ranking: true
         remote_access_enabled: false
+        remote_access_mode: .Off
         remote_access_hostname: "loyaltybase"
         remote_access_control_url: ""
+        client_duplicate_resolution: .ServerLeads
+        client_hostname: "loyaltybase-client"
+        client_control_url: ""
+        client_use_system_tailscale: false
         show_menu_bar_extra: false
         has_explicit_menu_bar_pref: false
         update_automation: .Download
@@ -167,8 +219,13 @@ pub fn encode_preferences_json(p: AppPreferences) -> str {
     out.push_str("  \"geminiImageModelID\": "); push_jstr(mut out, p.gemini_image_model_id); out.push_str(",\n")
     out.push_str("  \"geminiUseDecisionRanking\": "); out.push_str(if p.gemini_use_decision_ranking { "true" } else { "false" }); out.push_str(",\n")
     out.push_str("  \"remoteAccessEnabled\": "); out.push_str(if p.remote_access_enabled { "true" } else { "false" }); out.push_str(",\n")
+    out.push_str("  \"remoteAccessMode\": "); push_jstr(mut out, p.remote_access_mode.to_pref_str()); out.push_str(",\n")
     out.push_str("  \"remoteAccessHostname\": "); push_jstr(mut out, p.remote_access_hostname); out.push_str(",\n")
     out.push_str("  \"remoteAccessControlURL\": "); push_jstr(mut out, p.remote_access_control_url); out.push_str(",\n")
+    out.push_str("  \"clientDuplicateResolution\": "); push_jstr(mut out, p.client_duplicate_resolution.to_wire_str()); out.push_str(",\n")
+    out.push_str("  \"clientHostname\": "); push_jstr(mut out, p.client_hostname); out.push_str(",\n")
+    out.push_str("  \"clientControlURL\": "); push_jstr(mut out, p.client_control_url); out.push_str(",\n")
+    out.push_str("  \"clientUseSystemTailscale\": "); out.push_str(if p.client_use_system_tailscale { "true" } else { "false" }); out.push_str(",\n")
     out.push_str("  \"showMenuBarExtra\": "); out.push_str(if p.show_menu_bar_extra { "true" } else { "false" }); out.push_str(",\n")
     out.push_str("  \"hasExplicitMenuBarPref\": "); out.push_str(if p.has_explicit_menu_bar_pref { "true" } else { "false" }); out.push_str(",\n")
     out.push_str("  \"updateAutomation\": "); push_jstr(mut out, p.update_automation.to_pref_str()); out.push_str(",\n")
@@ -210,6 +267,12 @@ pub fn decode_preferences_json(raw: str) -> AppPreferences {
     if rem_opt is .Some(v) {
         p.remote_access_enabled = v
     }
+    let mode_opt: Option<str> = try { cur.opt_str("remoteAccessMode")? } catch { std.json.Bad { .. } => .None }
+    if mode_opt is .Some(v) {
+        p.remote_access_mode = RemoteAccessMode.from_pref_str(v)
+    } else if p.remote_access_enabled {
+        p.remote_access_mode = .Server
+    }
     let host_opt: Option<str> = try { cur.opt_str("remoteAccessHostname")? } catch { std.json.Bad { .. } => .None }
     if host_opt is .Some(v) {
         let t = v.trim()
@@ -218,6 +281,23 @@ pub fn decode_preferences_json(raw: str) -> AppPreferences {
     let ctrl_opt: Option<str> = try { cur.opt_str("remoteAccessControlURL")? } catch { std.json.Bad { .. } => .None }
     if ctrl_opt is .Some(v) {
         p.remote_access_control_url = v.trim()
+    }
+    let dup_opt: Option<str> = try { cur.opt_str("clientDuplicateResolution")? } catch { std.json.Bad { .. } => .None }
+    if dup_opt is .Some(v) {
+        p.client_duplicate_resolution = loyaltybase_core.DuplicateResolutionPolicy.from_wire_str(v)
+    }
+    let chost_opt: Option<str> = try { cur.opt_str("clientHostname")? } catch { std.json.Bad { .. } => .None }
+    if chost_opt is .Some(v) {
+        let t = v.trim()
+        p.client_hostname = if t.is_empty() { "loyaltybase-client" } else { t }
+    }
+    let cctrl_opt: Option<str> = try { cur.opt_str("clientControlURL")? } catch { std.json.Bad { .. } => .None }
+    if cctrl_opt is .Some(v) {
+        p.client_control_url = v.trim()
+    }
+    let csys_opt: Option<bool> = try { cur.opt_bool("clientUseSystemTailscale")? } catch { std.json.Bad { .. } => .None }
+    if csys_opt is .Some(v) {
+        p.client_use_system_tailscale = v
     }
     let mb_opt: Option<bool> = try { cur.opt_bool("showMenuBarExtra")? } catch { std.json.Bad { .. } => .None }
     if mb_opt is .Some(v) {
@@ -274,6 +354,7 @@ pub fn load_preferences(base_dir: str) -> AppPreferences needs { std.sys.Fs, loy
     }
     if ud.remote_access_enabled is .Some(en) {
         p.remote_access_enabled = en
+        if en { p.remote_access_mode = .Server }
     }
     if ud.remote_access_hostname is .Some(h) {
         let t = h.trim()

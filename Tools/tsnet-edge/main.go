@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +29,7 @@ import (
 
 const (
 	headerEdgeSecret     = "X-LB-Edge-Secret"
+	headerTargetURL      = "X-LB-Target-URL"
 	headerTSUserLogin    = "X-LB-TS-User-Login"
 	headerTSUserID       = "X-LB-TS-User-ID"
 	headerTSNodeID       = "X-LB-TS-Node-ID"
@@ -132,6 +135,54 @@ func newEdgeProxyHandler(upstreamUnixPath, edgeSecret string, lookup whoIsFunc) 
 	})
 }
 
+func newClientProxyHandler(edgeSecret string, transport http.RoundTripper, allowInsecureHTTP bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		supplied := strings.TrimSpace(r.Header.Get(headerEdgeSecret))
+		if edgeSecret == "" || subtle.ConstantTimeCompare([]byte(supplied), []byte(edgeSecret)) != 1 {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":"forbidden","message":"Invalid edge proxy secret."}}`))
+			return
+		}
+
+		rawTarget := strings.TrimSpace(r.Header.Get(headerTargetURL))
+		targetURL, err := url.Parse(rawTarget)
+		schemeValid := err == nil && (strings.EqualFold(targetURL.Scheme, "https") || (allowInsecureHTTP && strings.EqualFold(targetURL.Scheme, "http")))
+		if !schemeValid || strings.TrimSpace(targetURL.Host) == "" {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"invalid_target_url","message":"X-LB-Target-URL must be a valid https:// server URL."}}`))
+			return
+		}
+
+		proxy := &httputil.ReverseProxy{
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.Out.URL.Scheme = targetURL.Scheme
+				pr.Out.URL.Host = targetURL.Host
+				pr.Out.Host = targetURL.Host
+				pr.Out.Header.Del(headerEdgeSecret)
+				pr.Out.Header.Del(headerTargetURL)
+			},
+			Transport:     transport,
+			FlushInterval: -1, // Immediate flushing for SSE (/api/v1/events).
+			ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, perr error) {
+				if errors.Is(perr, context.Canceled) {
+					return
+				}
+				fmt.Fprintf(os.Stderr, "client proxy error: %v\n", perr)
+				rw.Header().Set("Content-Type", "application/json; charset=utf-8")
+				rw.WriteHeader(http.StatusBadGateway)
+				_, _ = rw.Write([]byte(`{"error":{"code":"remote_unreachable","message":"Unable to reach LoyaltyBase server over Tailscale."}}`))
+			},
+		}
+
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+		}
+		proxy.ServeHTTP(w, r)
+	})
+}
+
 func peerIdentityFromWhoIs(resp *apitype.WhoIsResponse) (peerIdentity, error) {
 	if resp == nil || resp.Node == nil {
 		return peerIdentity{}, errors.New("empty WhoIs response")
@@ -179,7 +230,9 @@ func ownerLoginFromStatus(st *ipnstate.Status, fqdn string) string {
 
 func main() {
 	var (
-		upstreamUnix = flag.String("upstream-unix", "", "Path to LoyaltyBase local Unix domain socket")
+		mode         = flag.String("mode", "server", "Operating mode: server or client")
+		upstreamUnix = flag.String("upstream-unix", "", "Path to LoyaltyBase local Unix domain socket (server mode)")
+		proxyUnix    = flag.String("proxy-unix", "", "Path to local Unix domain socket for outbound tailnet proxy (client mode)")
 		stateDir     = flag.String("state-dir", "", "Directory for persistent Tailscale node state")
 		hostname     = flag.String("hostname", "loyaltybase", "Tailnet device hostname")
 		controlURL   = flag.String("control-url", "", "Optional custom control server URL (e.g. Headscale)")
@@ -188,13 +241,22 @@ func main() {
 	flag.Parse()
 
 	emitter := newEventEmitter(os.Stdout)
+	normMode := strings.ToLower(strings.TrimSpace(*mode))
+	if normMode != "server" && normMode != "client" {
+		emitter.emit(statusEvent{Event: "error", Message: "--mode must be 'server' or 'client'"})
+		os.Exit(2)
+	}
 
 	if strings.TrimSpace(*stateDir) == "" {
 		emitter.emit(statusEvent{Event: "error", Message: "--state-dir is required"})
 		os.Exit(2)
 	}
-	if !*logout && strings.TrimSpace(*upstreamUnix) == "" {
-		emitter.emit(statusEvent{Event: "error", Message: "--upstream-unix is required"})
+	if !*logout && normMode == "server" && strings.TrimSpace(*upstreamUnix) == "" {
+		emitter.emit(statusEvent{Event: "error", Message: "--upstream-unix is required in server mode"})
+		os.Exit(2)
+	}
+	if !*logout && normMode == "client" && strings.TrimSpace(*proxyUnix) == "" {
+		emitter.emit(statusEvent{Event: "error", Message: "--proxy-unix is required in client mode"})
 		os.Exit(2)
 	}
 
@@ -328,6 +390,55 @@ func main() {
 	var ips []string
 	for _, ip := range status.TailscaleIPs {
 		ips = append(ips, ip.String())
+	}
+
+	if normMode == "client" {
+		sockPath := strings.TrimSpace(*proxyUnix)
+		if dir := filepath.Dir(sockPath); dir != "" && dir != "." {
+			_ = os.MkdirAll(dir, 0o700)
+		}
+		_ = os.Remove(sockPath)
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			emitter.emit(statusEvent{Event: "error", Message: fmt.Sprintf("Failed to bind client proxy socket: %v", err)})
+			os.Exit(1)
+		}
+		defer func() {
+			_ = ln.Close()
+			_ = os.Remove(sockPath)
+		}()
+		if err := os.Chmod(sockPath, 0o600); err != nil {
+			emitter.emit(statusEvent{Event: "error", Message: fmt.Sprintf("Failed to set client proxy socket permissions: %v", err)})
+			os.Exit(1)
+		}
+
+		tsClient := srv.HTTPClient()
+		handler := newClientProxyHandler(edgeSecret, tsClient.Transport, false)
+		httpServer := &http.Server{
+			Handler:           handler,
+			ReadHeaderTimeout: 10 * time.Second,
+			// WriteTimeout is intentionally 0 so long-lived SSE (/api/v1/events) streams stay open.
+		}
+		go func() {
+			<-ctx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = httpServer.Shutdown(shutdownCtx)
+		}()
+
+		emitter.emit(statusEvent{
+			Event:        "running",
+			FQDN:         fqdn,
+			OwnerLogin:   ownerLogin,
+			HTTPSEnabled: false,
+			TailscaleIPs: ips,
+		})
+
+		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			emitter.emit(statusEvent{Event: "error", Message: fmt.Sprintf("Client proxy server error: %v", err)})
+			os.Exit(1)
+		}
+		return
 	}
 
 	if len(domains) == 0 {

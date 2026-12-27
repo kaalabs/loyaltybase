@@ -9,7 +9,163 @@ pub fn sync_default_capabilities() -> Vec<str> {
 }
 
 pub fn sync_read_write_capabilities() -> Vec<str> {
-    ["cards.read", "cards.write"]
+    ["cards.read", "cards.write", "sync.bidirectional", "sync.storm_control"]
+}
+
+@derive(Copy, Eq)
+pub enum DuplicateResolutionPolicy {
+    ServerLeads
+    ClientLeads
+    UserTriage
+}
+
+pub fn DuplicateResolutionPolicy.to_wire_str(p: DuplicateResolutionPolicy) -> str {
+    match p {
+        .ServerLeads => "server_leads"
+        .ClientLeads => "client_leads"
+        .UserTriage => "user_triage"
+    }
+}
+
+pub fn DuplicateResolutionPolicy.from_wire_str(raw: str) -> DuplicateResolutionPolicy {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "client_leads" || low == "client" {
+        .ClientLeads
+    } else if low == "user_triage" || low == "triage" || low == "manual" {
+        .UserTriage
+    } else {
+        .ServerLeads
+    }
+}
+
+pub fn DuplicateResolutionPolicy.segment_index(p: DuplicateResolutionPolicy) -> u64 {
+    match p {
+        .ServerLeads => 0
+        .ClientLeads => 1
+        .UserTriage => 2
+    }
+}
+
+pub fn DuplicateResolutionPolicy.from_segment_index(idx: u64) -> DuplicateResolutionPolicy {
+    match idx {
+        1 => .ClientLeads
+        2 => .UserTriage
+        _ => .ServerLeads
+    }
+}
+
+pub fn DuplicateResolutionPolicy.display_name(p: DuplicateResolutionPolicy) -> str {
+    match p {
+        .ServerLeads => "Server Leads"
+        .ClientLeads => "Client Leads"
+        .UserTriage => "User Triage"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum StormState {
+    Normal
+    Coalescing
+    Throttled
+    Quarantined
+}
+
+pub fn StormState.to_wire_str(s: StormState) -> str {
+    match s {
+        .Normal => "normal"
+        .Coalescing => "coalescing"
+        .Throttled => "throttled"
+        .Quarantined => "quarantined"
+    }
+}
+
+pub fn StormState.from_wire_str(raw: str) -> StormState {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "coalescing" {
+        .Coalescing
+    } else if low == "throttled" {
+        .Throttled
+    } else if low == "quarantined" {
+        .Quarantined
+    } else {
+        .Normal
+    }
+}
+
+pub fn StormState.display_name(s: StormState) -> str {
+    match s {
+        .Normal => "Normal"
+        .Coalescing => "Coalescing Bursts"
+        .Throttled => "Throttling Storm"
+        .Quarantined => "Client Quarantined"
+    }
+}
+
+@derive(Copy, Eq)
+pub struct StormDirectiveDto {
+    pub state: StormState = .Normal
+    pub retry_after_ms: i64 = 0
+    pub coalesce_window_ms: i64 = 0
+    pub recommended_min_interval_ms: i64 = 400
+    pub server_revision: i64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct StormMetricsDto {
+    pub state: StormState = .Normal
+    pub coalesced_broadcasts: u64 = 0
+    pub throttled_requests: u64 = 0
+    pub quarantined_clients: u64 = 0
+    pub oscillation_freezes: u64 = 0
+    pub active_frozen_cards: u64 = 0
+    pub deduped_noop_writes: u64 = 0
+    pub idempotent_batch_hits: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum SyncConflictKind {
+    SameIdConflict
+    DuplicateCard
+    EditDeleteConflict
+    StormOscillationFreeze
+}
+
+pub fn SyncConflictKind.to_wire_str(k: SyncConflictKind) -> str {
+    match k {
+        .SameIdConflict => "same_id_conflict"
+        .DuplicateCard => "duplicate_card"
+        .EditDeleteConflict => "edit_delete_conflict"
+        .StormOscillationFreeze => "storm_oscillation_freeze"
+    }
+}
+
+pub fn SyncConflictKind.from_wire_str(raw: str) -> SyncConflictKind {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "duplicate_card" {
+        .DuplicateCard
+    } else if low == "edit_delete_conflict" {
+        .EditDeleteConflict
+    } else if low == "storm_oscillation_freeze" {
+        .StormOscillationFreeze
+    } else {
+        .SameIdConflict
+    }
+}
+
+pub fn SyncConflictKind.display_label(k: SyncConflictKind) -> str {
+    match k {
+        .SameIdConflict => "Concurrent Edit"
+        .DuplicateCard => "Duplicate Card"
+        .EditDeleteConflict => "Edit vs Delete"
+        .StormOscillationFreeze => "Storm Arbitration"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ConflictResolutionChoice {
+    KeepServer
+    KeepClient
+    KeepBoth
 }
 
 pub fn sha256_hex_bytes(data: [u8]) -> str {
@@ -167,9 +323,178 @@ pub fn PairedDeviceSummaryDto.is_revoked(d: PairedDeviceSummaryDto) -> bool {
     d.revoked_at_ns is .Some(_)
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct RevisionEventDto {
     pub revision: i64
+    pub origin_device_id: Option<str> = .None
+    pub storm_state: StormState = .Normal
+}
+
+@derive(Eq)
+pub struct SyncCardUpsertDto {
+    pub card: CardSyncDto
+    pub base_revision: i64 = 0
+    pub force: bool = false
+    pub replaces_duplicate_id: Option<str> = .None
+    pub keep_both_with_ids: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct SyncCardDeleteDto {
+    pub id: str
+    pub deleted_at_ns: i64
+    pub base_revision: i64 = 0
+    pub force: bool = false
+}
+
+@derive(Eq)
+pub struct SyncPushRequestDto {
+    pub client_id: str
+    pub batch_id: str
+    pub base_revision: i64 = 0
+    pub resolution_policy: DuplicateResolutionPolicy = .ServerLeads
+    pub upserts: Vec<SyncCardUpsertDto> = []
+    pub deletes: Vec<SyncCardDeleteDto> = []
+}
+
+@derive(Eq)
+pub struct SyncPushAcceptedDto {
+    pub local_card_id: str
+    pub canonical_card_id: str
+    pub revision: i64
+    pub was_noop: bool = false
+}
+
+@derive(Eq)
+pub struct SyncPushConflictDto {
+    pub kind: SyncConflictKind
+    pub local_card_id: str
+    pub server_card_id: str
+    pub server_card: Option<CardSyncDto> = .None
+    pub server_deleted: bool = false
+    pub reason: str = ""
+}
+
+@derive(Eq)
+pub struct SyncPushResponseDto {
+    pub server_id: str
+    pub latest_revision: i64
+    pub accepted: Vec<SyncPushAcceptedDto> = []
+    pub conflicts: Vec<SyncPushConflictDto> = []
+    pub missing_images: Vec<str> = []
+    pub storm: StormDirectiveDto = StormDirectiveDto {}
+}
+
+@derive(Eq)
+pub struct ClientSyncProfile {
+    pub server_url: str
+    pub server_id: str
+    pub device_id: str
+    pub control_url: Option<str> = .None
+    pub last_synced_revision: i64 = 0
+    pub last_synced_at_ns: i64 = 0
+}
+
+@derive(Eq)
+pub struct SyncCardMeta {
+    pub card_id: str
+    pub base_revision: i64 = 0
+    pub base_content_hash: str = ""
+    pub local_dirty: bool = false
+    pub local_deleted: bool = false
+    pub local_deleted_at_ns: i64 = 0
+    pub force_push: bool = false
+    pub replaces_duplicate_id: Option<str> = .None
+    pub triage_keep_both_with: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct SyncConflictRecord {
+    pub id: str
+    pub kind: SyncConflictKind
+    pub local_card_id: str
+    pub server_card_id: str
+    pub local_card: Option<CardSyncDto> = .None
+    pub server_card: Option<CardSyncDto> = .None
+    pub server_image_filename: str = ""
+    pub detected_at_ns: i64 = 0
+    pub reason: str = ""
+}
+
+// --- Canonical Content Hash & Duplicate Card Matching ---
+
+pub fn normalize_program_for_match(raw: str) -> str {
+    let trimmed = raw.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    let out = std.bytes.Bytes.with_capacity(lower.len())
+    let prev_space = false
+    for b in std.bytes.of_str(lower) {
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if !prev_space && !out.is_empty() {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let s = out.to_str() ?? ""
+    s.trim()
+}
+
+pub fn normalize_card_number_for_match(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    let out = std.bytes.Bytes.with_capacity(lower.len())
+    for b in std.bytes.of_str(lower) {
+        if b == ' ' || b == '-' || b == '\t' || b == '\r' || b == '\n' {
+            continue
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn card_content_hash(c: CardSyncDto) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_json_str(mut out, c.program_name.trim())
+    out.push_byte('|')
+    push_json_str(mut out, c.member_name.trim())
+    out.push_byte('|')
+    push_json_str(mut out, c.card_number.trim())
+    out.push_byte('|')
+    if c.expiry_month is .Some(m) { out.push_i64(m) }
+    out.push_byte('/')
+    if c.expiry_year is .Some(y) { out.push_i64(y) }
+    out.push_byte('|')
+    push_json_str(mut out, c.note.trim())
+    out.push_byte('|')
+    out.push_str(c.template.raw_value())
+    out.push_byte('|')
+    out.push_str(std.text.ascii_lower_str(c.image_sha256.trim()))
+    out.push_byte('|')
+    if c.sort_order is .Some(so) { out.push_i64(so) }
+    sha256_hex_bytes(out.view_of())
+}
+
+pub fn cards_have_same_content(a: CardSyncDto, b: CardSyncDto) -> bool {
+    card_content_hash(a) == card_content_hash(b)
+}
+
+/// Returns true if two cards with different IDs represent the same physical loyalty card.
+pub fn cards_are_duplicate_candidates(a: CardSyncDto, b: CardSyncDto) -> bool {
+    if a.id == b.id { return false }
+    let na = normalize_card_number_for_match(a.card_number)
+    let nb = normalize_card_number_for_match(b.card_number)
+    if na.is_empty() || nb.is_empty() || na != nb {
+        return false
+    }
+    let pa = normalize_program_for_match(a.program_name)
+    let pb = normalize_program_for_match(b.program_name)
+    if !pa.is_empty() && pa == pb {
+        return true
+    }
+    na.len() >= 8
 }
 
 // --- Exact camelCase SyncProtocol JSON wire encoding & decoding ---
@@ -190,6 +515,13 @@ priv fn push_json_kv_i64(mut out: std.bytes.Bytes, key: str, val: i64, comma: bo
     push_json_str(mut out, key)
     out.push_byte(':')
     out.push_i64(val)
+}
+
+priv fn push_json_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool, comma: bool) {
+    if comma { out.push_byte(',') }
+    push_json_str(mut out, key)
+    out.push_byte(':')
+    out.push_str(if val { "true" } else { "false" })
 }
 
 priv fn push_json_str_array(mut out: std.bytes.Bytes, items: [str]) {
@@ -317,12 +649,427 @@ pub fn encode_revision_event_json(rev: i64) -> str {
     out.to_str() ?? "{\"revision\":0}"
 }
 
+pub fn encode_revision_event_with_meta_json(ev: RevisionEventDto) -> str {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_byte('{')
+    push_json_kv_i64(mut out, "revision", ev.revision, false)
+    if ev.origin_device_id is .Some(origin) {
+        if !origin.is_empty() {
+            push_json_kv_str(mut out, "originDeviceID", origin, true)
+        }
+    }
+    if ev.storm_state != .Normal {
+        push_json_kv_str(mut out, "stormState", ev.storm_state.to_wire_str(), true)
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{\"revision\":0}"
+}
+
+priv fn push_storm_directive_json(mut out: std.bytes.Bytes, st: StormDirectiveDto) {
+    out.push_byte('{')
+    push_json_kv_i64(mut out, "coalesceWindowMs", st.coalesce_window_ms, false)
+    push_json_kv_i64(mut out, "recommendedMinIntervalMs", st.recommended_min_interval_ms, true)
+    push_json_kv_i64(mut out, "retryAfterMs", st.retry_after_ms, true)
+    push_json_kv_i64(mut out, "serverRevision", st.server_revision, true)
+    push_json_kv_str(mut out, "state", st.state.to_wire_str(), true)
+    out.push_byte('}')
+}
+
+pub fn encode_storm_directive_json(st: StormDirectiveDto) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    push_storm_directive_json(mut out, st)
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_pair_claim_request_json(req: PairClaimRequestDto) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_byte('{')
+    push_json_kv_str(mut out, "code", req.code, false)
+    push_json_kv_str(mut out, "deviceName", req.device_name, true)
+    push_json_kv_str(mut out, "platform", req.platform, true)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_sync_push_request_json(req: SyncPushRequestDto) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('{')
+    push_json_kv_i64(mut out, "baseRevision", req.base_revision, false)
+    push_json_kv_str(mut out, "batchID", req.batch_id, true)
+    push_json_kv_str(mut out, "clientID", req.client_id, true)
+    out.push_str(",\"deletes\":[")
+    for i in 0..req.deletes.len() {
+        if i > 0 { out.push_byte(',') }
+        let d = req.deletes[i]
+        out.push_byte('{')
+        push_json_kv_i64(mut out, "baseRevision", d.base_revision, false)
+        push_json_kv_str(mut out, "deletedAt", format_iso8601_ns(d.deleted_at_ns), true)
+        push_json_kv_bool(mut out, "force", d.force, true)
+        push_json_kv_str(mut out, "id", d.id, true)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    push_json_kv_str(mut out, "resolutionPolicy", req.resolution_policy.to_wire_str(), true)
+    out.push_str(",\"upserts\":[")
+    for i in 0..req.upserts.len() {
+        if i > 0 { out.push_byte(',') }
+        let u = req.upserts[i]
+        out.push_byte('{')
+        push_json_kv_i64(mut out, "baseRevision", u.base_revision, false)
+        out.push_str(",\"card\":")
+        push_card_sync_json(mut out, u.card)
+        push_json_kv_bool(mut out, "force", u.force, true)
+        if !u.keep_both_with_ids.is_empty() {
+            out.push_str(",\"keepBothWithIDs\":")
+            push_json_str_array(mut out, u.keep_both_with_ids.view_of())
+        }
+        if u.replaces_duplicate_id is .Some(rid) {
+            push_json_kv_str(mut out, "replacesDuplicateID", rid, true)
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_sync_push_response_json(resp: SyncPushResponseDto) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('{')
+    out.push_str("\"accepted\":[")
+    for i in 0..resp.accepted.len() {
+        if i > 0 { out.push_byte(',') }
+        let a = resp.accepted[i]
+        out.push_byte('{')
+        push_json_kv_str(mut out, "canonicalCardID", a.canonical_card_id, false)
+        push_json_kv_str(mut out, "localCardID", a.local_card_id, true)
+        push_json_kv_i64(mut out, "revision", a.revision, true)
+        push_json_kv_bool(mut out, "wasNoop", a.was_noop, true)
+        out.push_byte('}')
+    }
+    out.push_str("],\"conflicts\":[")
+    for i in 0..resp.conflicts.len() {
+        if i > 0 { out.push_byte(',') }
+        let cf = resp.conflicts[i]
+        out.push_byte('{')
+        push_json_kv_str(mut out, "kind", cf.kind.to_wire_str(), false)
+        push_json_kv_str(mut out, "localCardID", cf.local_card_id, true)
+        push_json_kv_str(mut out, "reason", cf.reason, true)
+        if cf.server_card is .Some(sc) {
+            out.push_str(",\"serverCard\":")
+            push_card_sync_json(mut out, sc)
+        }
+        push_json_kv_str(mut out, "serverCardID", cf.server_card_id, true)
+        push_json_kv_bool(mut out, "serverDeleted", cf.server_deleted, true)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    push_json_kv_i64(mut out, "latestRevision", resp.latest_revision, true)
+    out.push_str(",\"missingImages\":")
+    push_json_str_array(mut out, resp.missing_images.view_of())
+    push_json_kv_str(mut out, "serverID", resp.server_id, true)
+    out.push_str(",\"storm\":")
+    push_storm_directive_json(mut out, resp.storm)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
 pub fn decode_pair_claim_request(bytes: [u8]) -> PairClaimRequestDto fails { std.json.Bad } {
     let cur = std.json.Cursor.new(bytes)
     let code = cur.field("code")?.as_str()?
     let device_name = cur.field("deviceName")?.as_str()?
     let platform = cur.field("platform")?.as_str()?
     PairClaimRequestDto { code: move code, device_name: move device_name, platform: move platform }
+}
+
+priv fn json_opt_i64(cur: std.json.Cursor, key: str) -> Option<i64> {
+    try { Option.Some(cur.field(key)?.as_i64()?) } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn json_opt_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    try { cur.opt_str(key)? } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn json_opt_bool(cur: std.json.Cursor, key: str) -> Option<bool> {
+    try { cur.opt_bool(key)? } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn json_str_array(cur: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let _: Result<(), std.json.Bad> = try {
+        let arr = cur.field(key)?
+        while arr.next_elem()? is .Some(el) {
+            let s_opt: Option<str> = try { Option.Some(el.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+            if s_opt is .Some(s) {
+                out.push(move s)
+            }
+        }
+        Result.Ok(())
+    } catch { e => Result.Err(move e) }
+    out
+}
+
+priv fn decode_card_sync_cursor(cur: std.json.Cursor) -> CardSyncDto fails { std.json.Bad } {
+    let id = cur.field("id")?.as_str()?
+    let program_name = cur.field("programName")?.as_str()?
+    let member_name = json_opt_str(cur, "memberName") ?? ""
+    let card_number = json_opt_str(cur, "cardNumber") ?? ""
+    let expiry_month = json_opt_i64(cur, "expiryMonth")
+    let expiry_year = json_opt_i64(cur, "expiryYear")
+    let note = json_opt_str(cur, "note") ?? ""
+    let tpl_raw = json_opt_str(cur, "template") ?? "barcode"
+    let template = CardTemplate.from_raw(tpl_raw) ?? .Barcode
+    let image_sha256 = json_opt_str(cur, "imageSha256") ?? ""
+    let image_extension = json_opt_str(cur, "imageExtension") ?? "png"
+    let image_byte_count = json_opt_i64(cur, "imageByteCount") ?? 0i64
+    let created_str = json_opt_str(cur, "createdAt") ?? ""
+    let updated_str = json_opt_str(cur, "updatedAt") ?? ""
+    let created_at_ns = parse_iso8601_ns(created_str) ?? 0i64
+    let updated_at_ns = parse_iso8601_ns(updated_str) ?? created_at_ns
+    let revision = json_opt_i64(cur, "revision") ?? 0i64
+    let sort_order = json_opt_i64(cur, "sortOrder")
+    CardSyncDto {
+        id: move id
+        program_name: move program_name
+        member_name: move member_name
+        card_number: move card_number
+        expiry_month
+        expiry_year
+        note: move note
+        template
+        image_sha256: move image_sha256
+        image_extension: move image_extension
+        image_byte_count
+        created_at_ns
+        updated_at_ns
+        revision
+        sort_order
+    }
+}
+
+pub fn decode_card_sync_json(bytes: [u8]) -> CardSyncDto fails { std.json.Bad } {
+    decode_card_sync_cursor(std.json.Cursor.new(bytes))?
+}
+
+priv fn decode_tombstone_cursor(cur: std.json.Cursor) -> TombstoneSyncDto fails { std.json.Bad } {
+    let id = cur.field("id")?.as_str()?
+    let del_str = json_opt_str(cur, "deletedAt") ?? ""
+    let deleted_at_ns = parse_iso8601_ns(del_str) ?? 0i64
+    let revision = json_opt_i64(cur, "revision") ?? 0i64
+    TombstoneSyncDto { id: move id, deleted_at_ns, revision }
+}
+
+priv fn decode_storm_directive_cursor(cur: std.json.Cursor) -> StormDirectiveDto {
+    let state_raw = json_opt_str(cur, "state") ?? "normal"
+    StormDirectiveDto {
+        state: StormState.from_wire_str(state_raw)
+        retry_after_ms: json_opt_i64(cur, "retryAfterMs") ?? 0i64
+        coalesce_window_ms: json_opt_i64(cur, "coalesceWindowMs") ?? 0i64
+        recommended_min_interval_ms: json_opt_i64(cur, "recommendedMinIntervalMs") ?? 400i64
+        server_revision: json_opt_i64(cur, "serverRevision") ?? 0i64
+    }
+}
+
+pub fn decode_storm_directive_json(bytes: [u8]) -> StormDirectiveDto {
+    decode_storm_directive_cursor(std.json.Cursor.new(bytes))
+}
+
+pub fn decode_server_info_json(bytes: [u8]) -> ServerInfoDto fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    let server_id = cur.field("serverID")?.as_str()?
+    let server_version = json_opt_str(cur, "serverVersion") ?? ""
+    let protocol_version = json_opt_i64(cur, "protocolVersion") ?? SYNC_PROTOCOL_VERSION
+    let latest_revision = json_opt_i64(cur, "latestRevision") ?? 0i64
+    let capabilities = json_str_array(cur, "capabilities")
+    ServerInfoDto {
+        server_id: move server_id
+        server_version: move server_version
+        protocol_version
+        latest_revision
+        capabilities: move capabilities
+    }
+}
+
+pub fn decode_pair_claim_response_json(bytes: [u8]) -> PairClaimResponseDto fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    let device_id = cur.field("deviceID")?.as_str()?
+    let device_token = cur.field("deviceToken")?.as_str()?
+    let server_id = cur.field("serverID")?.as_str()?
+    let server_version = json_opt_str(cur, "serverVersion") ?? ""
+    let protocol_version = json_opt_i64(cur, "protocolVersion") ?? SYNC_PROTOCOL_VERSION
+    let latest_revision = json_opt_i64(cur, "latestRevision") ?? 0i64
+    let capabilities = json_str_array(cur, "capabilities")
+    PairClaimResponseDto {
+        device_id: move device_id
+        device_token: move device_token
+        server_id: move server_id
+        server_version: move server_version
+        protocol_version
+        latest_revision
+        capabilities: move capabilities
+    }
+}
+
+pub fn decode_changes_json(bytes: [u8]) -> ChangesResponseDto fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    let server_id = cur.field("serverID")?.as_str()?
+    let latest_revision = json_opt_i64(cur, "latestRevision") ?? 0i64
+    let upserted: Vec<CardSyncDto> = []
+    let _: Result<(), std.json.Bad> = try {
+        let arr = cur.field("upserted")?
+        while arr.next_elem()? is .Some(el) {
+            upserted.push(decode_card_sync_cursor(el)?)
+        }
+        Result.Ok(())
+    } catch { e => Result.Err(move e) }
+    let deleted: Vec<TombstoneSyncDto> = []
+    let _: Result<(), std.json.Bad> = try {
+        let arr = cur.field("deleted")?
+        while arr.next_elem()? is .Some(el) {
+            deleted.push(decode_tombstone_cursor(el)?)
+        }
+        Result.Ok(())
+    } catch { e => Result.Err(move e) }
+    ChangesResponseDto {
+        server_id: move server_id
+        latest_revision
+        upserted: move upserted
+        deleted: move deleted
+    }
+}
+
+pub fn decode_revision_event_json(bytes: [u8]) -> RevisionEventDto fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    let revision = cur.field("revision")?.as_i64()?
+    let origin_device_id = json_opt_str(cur, "originDeviceID")
+    let st_raw = json_opt_str(cur, "stormState") ?? "normal"
+    RevisionEventDto {
+        revision
+        origin_device_id: move origin_device_id
+        storm_state: StormState.from_wire_str(st_raw)
+    }
+}
+
+pub fn decode_sync_push_request_json(bytes: [u8]) -> SyncPushRequestDto fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    let client_id = json_opt_str(cur, "clientID") ?? ""
+    let batch_id = json_opt_str(cur, "batchID") ?? ""
+    let base_revision = json_opt_i64(cur, "baseRevision") ?? 0i64
+    let pol_raw = json_opt_str(cur, "resolutionPolicy") ?? "server_leads"
+    let resolution_policy = DuplicateResolutionPolicy.from_wire_str(pol_raw)
+
+    let upserts: Vec<SyncCardUpsertDto> = []
+    let _: Result<(), std.json.Bad> = try {
+        let arr = cur.field("upserts")?
+        while arr.next_elem()? is .Some(el) {
+            let card = decode_card_sync_cursor(el.field("card")?)?
+            let base_rev = json_opt_i64(el, "baseRevision") ?? 0i64
+            let force = json_opt_bool(el, "force") ?? false
+            let replaces_dup = json_opt_str(el, "replacesDuplicateID")
+            let keep_both = json_str_array(el, "keepBothWithIDs")
+            upserts.push(SyncCardUpsertDto {
+                card: move card
+                base_revision: base_rev
+                force
+                replaces_duplicate_id: move replaces_dup
+                keep_both_with_ids: move keep_both
+            })
+        }
+        Result.Ok(())
+    } catch { e => Result.Err(move e) }
+
+    let deletes: Vec<SyncCardDeleteDto> = []
+    let _: Result<(), std.json.Bad> = try {
+        let arr = cur.field("deletes")?
+        while arr.next_elem()? is .Some(el) {
+            let id = el.field("id")?.as_str()?
+            let del_str = json_opt_str(el, "deletedAt") ?? ""
+            let deleted_at_ns = parse_iso8601_ns(del_str) ?? 0i64
+            let base_rev = json_opt_i64(el, "baseRevision") ?? 0i64
+            let force = json_opt_bool(el, "force") ?? false
+            deletes.push(SyncCardDeleteDto {
+                id: move id
+                deleted_at_ns
+                base_revision: base_rev
+                force
+            })
+        }
+        Result.Ok(())
+    } catch { e => Result.Err(move e) }
+
+    SyncPushRequestDto {
+        client_id: move client_id
+        batch_id: move batch_id
+        base_revision
+        resolution_policy
+        upserts: move upserts
+        deletes: move deletes
+    }
+}
+
+pub fn decode_sync_push_response_json(bytes: [u8]) -> SyncPushResponseDto fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    let server_id = cur.field("serverID")?.as_str()?
+    let latest_revision = json_opt_i64(cur, "latestRevision") ?? 0i64
+
+    let accepted: Vec<SyncPushAcceptedDto> = []
+    let _: Result<(), std.json.Bad> = try {
+        let arr = cur.field("accepted")?
+        while arr.next_elem()? is .Some(el) {
+            let local_card_id = el.field("localCardID")?.as_str()?
+            let canonical_card_id = json_opt_str(el, "canonicalCardID") ?? local_card_id.clone()
+            let revision = json_opt_i64(el, "revision") ?? 0i64
+            let was_noop = json_opt_bool(el, "wasNoop") ?? false
+            accepted.push(SyncPushAcceptedDto {
+                local_card_id: move local_card_id
+                canonical_card_id: move canonical_card_id
+                revision
+                was_noop
+            })
+        }
+        Result.Ok(())
+    } catch { e => Result.Err(move e) }
+
+    let conflicts: Vec<SyncPushConflictDto> = []
+    let _: Result<(), std.json.Bad> = try {
+        let arr = cur.field("conflicts")?
+        while arr.next_elem()? is .Some(el) {
+            let kind = SyncConflictKind.from_wire_str(json_opt_str(el, "kind") ?? "same_id_conflict")
+            let local_card_id = json_opt_str(el, "localCardID") ?? ""
+            let server_card_id = json_opt_str(el, "serverCardID") ?? ""
+            let server_deleted = json_opt_bool(el, "serverDeleted") ?? false
+            let reason = json_opt_str(el, "reason") ?? ""
+            let server_card: Option<CardSyncDto> = try {
+                Option.Some(decode_card_sync_cursor(el.field("serverCard")?)?)
+            } catch {
+                std.json.Bad { .. } => Option.None
+            }
+            conflicts.push(SyncPushConflictDto {
+                kind
+                local_card_id: move local_card_id
+                server_card_id: move server_card_id
+                server_card: move server_card
+                server_deleted
+                reason: move reason
+            })
+        }
+        Result.Ok(())
+    } catch { e => Result.Err(move e) }
+
+    let missing_images = json_str_array(cur, "missingImages")
+    let storm: StormDirectiveDto = try {
+        decode_storm_directive_cursor(cur.field("storm")?)
+    } catch {
+        std.json.Bad { .. } => StormDirectiveDto {}
+    }
+
+    SyncPushResponseDto {
+        server_id: move server_id
+        latest_revision
+        accepted: move accepted
+        conflicts: move conflicts
+        missing_images: move missing_images
+        storm
+    }
 }
 
 // --- Pairing URI (`loyaltybase://pair?v=1&url=...&code=...&fp=...[&control=...]`) ---

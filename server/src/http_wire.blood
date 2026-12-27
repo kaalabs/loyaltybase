@@ -1,7 +1,7 @@
 namespace loyaltybase_server;
 
 pub const HTTP_MAX_HEADER_BYTES: u64 = 32_768
-pub const HTTP_MAX_BODY_BYTES: u64 = 1_048_576
+pub const HTTP_MAX_BODY_BYTES: u64 = 16_777_216
 
 pub struct HttpRequest {
     pub method: str
@@ -56,9 +56,13 @@ pub fn reason_phrase(status: u16) -> str {
         403 => "Forbidden"
         404 => "Not Found"
         405 => "Method Not Allowed"
+        409 => "Conflict"
         413 => "Payload Too Large"
+        422 => "Unprocessable Entity"
         429 => "Too Many Requests"
         500 => "Internal Server Error"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
         _ => "OK"
     }
 }
@@ -110,6 +114,34 @@ pub fn HttpResponse.error(status: u16, code: str, message: str) -> HttpResponse 
     out.push_str("}}")
     let text = try { out.to_str()? } catch { std.Malformed { .. } => "{\"error\":{\"code\":\"internal_error\",\"message\":\"Error\"}}" }
     HttpResponse.json(status, text, [("Cache-Control", "no-store")])
+}
+
+pub fn storm_response_headers(storm: loyaltybase_core.StormDirectiveDto) -> Vec<(str, str)> {
+    let hdrs: Vec<(str, str)> = [
+        ("Cache-Control", "no-store"),
+        ("X-LB-Storm-State", storm.state.to_wire_str()),
+        ("X-LB-Recommended-Sync-Interval-Ms", "${storm.recommended_min_interval_ms}"),
+    ]
+    if storm.retry_after_ms > 0 {
+        let secs = (storm.retry_after_ms + 999) / 1000
+        let safe_secs = if secs < 1 { 1i64 } else { secs }
+        hdrs.push(("Retry-After", "$safe_secs"))
+        hdrs.push(("X-LB-Retry-After-Ms", "${storm.retry_after_ms}"))
+    }
+    hdrs
+}
+
+pub fn HttpResponse.storm_error(status: u16, code: str, message: str, storm: loyaltybase_core.StormDirectiveDto) -> HttpResponse {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":{\"code\":")
+    std.json.push_str_with(mut out, code, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+    out.push_str(",\"message\":")
+    std.json.push_str_with(mut out, message, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+    out.push_str("},\"storm\":")
+    out.push_str(loyaltybase_core.encode_storm_directive_json(storm))
+    out.push_byte('}')
+    let text = try { out.to_str()? } catch { std.Malformed { .. } => "{\"error\":{\"code\":\"update_storm\",\"message\":\"Back off\"}}" }
+    HttpResponse.json(status, text, storm_response_headers(storm))
 }
 
 pub fn serialize_http_response(resp: HttpResponse) -> Vec<u8> {

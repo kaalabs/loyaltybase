@@ -117,3 +117,61 @@ func TestIsValidOwnerLogin(t *testing.T) {
 		}
 	}
 }
+
+func TestClientProxyValidatesSecretAndTargetAndForwardsRequests(t *testing.T) {
+	var seenAuth string
+	var seenSecret string
+	var seenTarget string
+	var seenPath string
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		seenSecret = r.Header.Get(headerEdgeSecret)
+		seenTarget = r.Header.Get(headerTargetURL)
+		seenPath = r.URL.RequestURI()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"latestRevision":9}`))
+	}))
+	defer remote.Close()
+
+	handler := newClientProxyHandler("client-edge-secret", remote.Client().Transport, true)
+
+	// Missing secret -> 403
+	reqBad := httptest.NewRequest(http.MethodGet, "/api/v1/info", nil)
+	reqBad.Header.Set(headerTargetURL, remote.URL)
+	recBad := httptest.NewRecorder()
+	handler.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for missing secret, got %d", recBad.Code)
+	}
+
+	// Invalid target URL -> 400
+	reqNoTarget := httptest.NewRequest(http.MethodGet, "/api/v1/info", nil)
+	reqNoTarget.Header.Set(headerEdgeSecret, "client-edge-secret")
+	reqNoTarget.Header.Set(headerTargetURL, "ftp://invalid")
+	recNoTarget := httptest.NewRecorder()
+	handler.ServeHTTP(recNoTarget, reqNoTarget)
+	if recNoTarget.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for invalid target URL, got %d", recNoTarget.Code)
+	}
+
+	// Valid request forwards Authorization and path while stripping internal proxy headers
+	reqOK := httptest.NewRequest(http.MethodGet, "/api/v1/changes?since=4", nil)
+	reqOK.Header.Set(headerEdgeSecret, "client-edge-secret")
+	reqOK.Header.Set(headerTargetURL, remote.URL)
+	reqOK.Header.Set("Authorization", "Bearer dev-token-123")
+	recOK := httptest.NewRecorder()
+	handler.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d (%s)", recOK.Code, recOK.Body.String())
+	}
+	if seenAuth != "Bearer dev-token-123" {
+		t.Fatalf("expected Authorization header forwarded, got %q", seenAuth)
+	}
+	if seenSecret != "" || seenTarget != "" {
+		t.Fatalf("expected internal proxy headers stripped, got secret=%q target=%q", seenSecret, seenTarget)
+	}
+	if seenPath != "/api/v1/changes?since=4" {
+		t.Fatalf("expected path/query preserved, got %q", seenPath)
+	}
+}
