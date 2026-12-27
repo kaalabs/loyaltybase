@@ -117,7 +117,7 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
         if !s.updater.initial_check_done {
             sh.every("upd_bg_init", std.time.seconds(10), Msg.UpdateBackgroundTick)
         } else {
-            sh.every("upd_bg_poll", std.time.seconds(1800), Msg.UpdateBackgroundTick)
+            sh.every("upd_bg_poll", std.time.seconds(60), Msg.UpdateBackgroundTick)
         }
     }
     if s.updater.ui_state is .NotFound { .. } {

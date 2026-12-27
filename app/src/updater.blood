@@ -1,6 +1,6 @@
 namespace loyaltybase_app;
 
-pub const UPDATE_CHECK_INTERVAL_SECS: i64 = 21_600 // 6 hours
+pub const UPDATE_CHECK_INTERVAL_SECS: i64 = 300 // 5 minutes
 pub const UPDATE_MAX_ARTIFACT_BYTES: u64 = 268_435_456 // 256 MiB safety cap
 pub const UPDATE_CHUNK_BYTES: u64 = 65_536
 

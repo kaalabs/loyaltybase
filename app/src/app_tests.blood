@@ -773,6 +773,7 @@ test "update preferences roundtrip, automation modes, and legacy defaults" {
         assert UpdateAutomation.from_segment_index(UpdateAutomation.Off.segment_index()) == .Off
         assert UpdateAutomation.from_segment_index(UpdateAutomation.Notify.segment_index()) == .Notify
         assert UpdateAutomation.from_segment_index(UpdateAutomation.Download.segment_index()) == .Download
+        assert UPDATE_CHECK_INTERVAL_SECS == 300
 
         let p = AppPreferences.default()
         assert p.update_automation == .Download
