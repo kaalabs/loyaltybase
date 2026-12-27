@@ -1,0 +1,105 @@
+# syntax=docker/dockerfile:1
+# Native linux/arm64 builder + Arch Linux x86_64 cross-compiler for fast builds on Apple Silicon / ARM64 Docker hosts.
+# Reuses the Arch Linux x86_64 image as the exact header + library sysroot so the emitted binary links
+# against identical Arch/Omarchy libraries without running LLVM/Clang/Blood under QEMU emulation.
+#
+# Targets:
+#   arm64-cross  - Native arm64 Blood + Clang/LLD cross-compiling to x86_64-unknown-linux-gnu against Arch sysroot
+#   arm64-test   - Native arm64 Blood + Clang/LLD + Linux libs for running `blood check` and `blood test` natively
+
+ARG ARCH_BUILDER_IMAGE=loyaltybase-arch-builder:0.0.24
+
+FROM --platform=linux/amd64 ${ARCH_BUILDER_IMAGE} AS arch-sysroot
+
+FROM --platform=linux/arm64 debian:trixie-slim AS arm64-base
+
+ARG BLOOD_VERSION=0.0.24
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        clang \
+        curl \
+        git \
+        lld \
+        patchelf \
+        python3 \
+        python3-pil \
+        rsync \
+        unzip \
+        zstd && \
+    rm -rf /var/lib/apt/lists/*
+
+# Install native arm64 Blood toolchain (SHA-256 verified)
+RUN set -euo pipefail && \
+    tmp="$(mktemp -d)" && \
+    archive="blood-${BLOOD_VERSION}-linux-arm64.tar.gz" && \
+    base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}" && \
+    curl -fsSL "${base}/${archive}" -o "$tmp/${archive}" && \
+    curl -fsSL "${base}/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" && \
+    (cd "$tmp" && grep "  ${archive}\$" SHA256SUMS.txt | sha256sum -c -) && \
+    mkdir -p /opt/blood && \
+    tar -xzf "$tmp/${archive}" -C /opt/blood && \
+    chmod +x /opt/blood/blood && \
+    rm -rf "$tmp"
+
+ENV PATH="/opt/blood:${PATH}"
+ENV BLOOD_LD="lld"
+
+WORKDIR /src
+
+# --- Target 1: Native arm64 -> Arch Linux x86_64 cross-compiler ---
+FROM arm64-base AS arm64-cross
+
+# Replace /usr/include and /usr/local/include with exact Arch Linux x86_64 headers.
+# Debian arm64 runtime binaries only use /usr/lib/aarch64-linux-gnu and never read /usr/include.
+RUN rm -rf /usr/include /usr/local/include
+COPY --from=arch-sysroot /usr/include /usr/include
+COPY --from=arch-sysroot /usr/local/include /usr/local/include
+COPY --from=arch-sysroot /usr/lib/glib-2.0/include /usr/lib/glib-2.0/include
+
+# Arch Linux x86_64 library sysroot (CRT, glibc, cairo, pango, zbar, wayland, xcb, wgpu-native, etc.)
+COPY --from=arch-sysroot /usr/lib /sysroot/usr/lib
+COPY --from=arch-sysroot /usr/local/lib /sysroot/usr/local/lib
+RUN ln -sfn usr/lib /sysroot/lib && \
+    ln -sfn usr/lib /sysroot/lib64 && \
+    ln -sfn lib /sysroot/usr/lib64
+
+COPY blood-cc-x86_64.sh /usr/local/bin/blood-cc-x86_64
+RUN chmod +x /usr/local/bin/blood-cc-x86_64
+
+ENV BLOOD_CC="/usr/local/bin/blood-cc-x86_64"
+
+# --- Target 2: Native arm64 Linux test runner (runs full workspace + Linux C bridge tests at native speed) ---
+FROM arm64-base AS arm64-test
+
+ARG WGPU_VERSION=v29.0.1.1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libcairo2-dev \
+        libdbus-1-dev \
+        libfontconfig-dev \
+        libfreetype-dev \
+        libglib2.0-dev \
+        libharfbuzz-dev \
+        libpango1.0-dev \
+        libwayland-dev \
+        libxcb-randr0-dev \
+        libxcb1-dev \
+        libxkbcommon-dev \
+        libzbar-dev \
+        pkgconf && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /usr/lib/glib-2.0 && \
+    ln -sfn /usr/lib/aarch64-linux-gnu/glib-2.0/include /usr/lib/glib-2.0/include
+
+RUN set -euo pipefail && \
+    tmp="$(mktemp -d)" && \
+    curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-aarch64-release.zip" -o "$tmp/wgpu.zip" && \
+    unzip -q "$tmp/wgpu.zip" -d "$tmp/wgpu" && \
+    mkdir -p /usr/local/include/webgpu /usr/local/lib && \
+    cp "$tmp"/wgpu/include/webgpu/*.h /usr/local/include/webgpu/ && \
+    cp "$tmp"/wgpu/lib/libwgpu_native.so /usr/local/lib/libwgpu_native.so && \
+    ldconfig && \
+    rm -rf "$tmp"
+
+ENV BLOOD_CC="clang"

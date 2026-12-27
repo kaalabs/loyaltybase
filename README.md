@@ -160,6 +160,20 @@ blood check && blood test
 
 Set `CODESIGN_IDENTITY` (for example, `CODESIGN_IDENTITY="Apple Development: ..."`) when running `scripts/package-app.sh` to preserve a stable macOS Keychain ACL across rebuilds.
 
+#### Packaging Script Options (`scripts/package-linux.sh`)
+
+| Flag | Description |
+| :--- | :--- |
+| `--remote-access` | Build and bundle `/usr/lib/loyaltybase/loyaltybase-tsnet-edge` (default) |
+| `--no-remote-access` | Exclude the Tailscale helper |
+| `--skip-tests` | Skip `blood check && blood test` before building |
+| `--native` | Build directly on the current Arch/Omarchy Linux host |
+| `--docker` | Build inside Docker (auto-uses native `linux/arm64` cross-compilation against the Arch `x86_64` sysroot with persistent caches on Apple Silicon / ARM64 Docker hosts) |
+| `--clean-cache` | Reset persistent Docker and local `.build/linux-x86_64` caches before building |
+| `--emulate` | Force full `x86_64` QEMU container build on ARM64 Docker hosts |
+| `--version <X.Y.Z>` | Override package version (default: from `scripts/Info.plist`) |
+| `--pkgrel <N>` | Arch package release number (default: `1`) |
+
 ---
 
 ## Configuration

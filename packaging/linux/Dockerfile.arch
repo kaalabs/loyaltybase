@@ -72,4 +72,6 @@ RUN useradd -m -G wheel -s /bin/bash builder && \
     echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder && \
     chmod 0440 /etc/sudoers.d/builder
 
+ENV BLOOD_LD="lld"
+
 WORKDIR /src
