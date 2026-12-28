@@ -1,7 +1,7 @@
 # Maintainer: KaaLabs <hello@kaalabs.com>
 # Native Arch Linux / Omarchy (Hyprland + Wayland) package for LoyaltyBase.
 # Built from Blood source via `scripts/package-linux.sh` or directly on Arch/Omarchy
-# with Blood 0.0.24+, Clang 19+, wgpu-native v29, and Go (optional, for Tailscale sync).
+# with Blood 0.0.25+, Clang 19+, wgpu-native v29, and Go (optional, for Tailscale sync).
 
 pkgname=loyaltybase
 pkgver=2.6.1

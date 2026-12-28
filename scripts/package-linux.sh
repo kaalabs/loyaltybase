@@ -12,7 +12,7 @@ pkgrel="1"
 explicit_version=""
 
 blood_version="$(sed -n 's/^ARG BLOOD_VERSION=//p' packaging/linux/Dockerfile.arch | head -n 1)"
-blood_version="${blood_version:-0.0.24}"
+blood_version="${blood_version:-0.0.25}"
 docker_image="loyaltybase-arch-builder:${blood_version}"
 cross_image="loyaltybase-arch-cross:${blood_version}"
 test_image="loyaltybase-arch-test:${blood_version}"

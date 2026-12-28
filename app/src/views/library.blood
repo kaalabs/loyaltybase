@@ -517,11 +517,6 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
             }
         }
 
-        // Duplicate Card & Conflict Triage Modal Overlay
-        if s.triage_open {
-            draw_sync_triage_modal(s, mut v)
-        }
-
         // Linux / Omarchy In-Window Settings Modal Overlay (avoids separate tiled Hyprland window)
         if !std.os.macos() && s.settings.open {
             draw_settings_modal(s, mut v)
@@ -530,6 +525,11 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
         // Linux / Omarchy In-Window Card Editor Modal Overlay (New Card / Edit Card)
         if editor_uses_in_window_modal() && s.editor.open {
             draw_editor_modal(s, mut v)
+        }
+
+        // Duplicate Card & Conflict Triage Modal Overlay (rendered topmost so opening from Settings works on Linux)
+        if s.triage_open {
+            draw_sync_triage_modal(s, mut v)
         }
     }
 }
