@@ -144,6 +144,8 @@ pub struct AppPreferences {
     pub gemini_use_decision_ranking: bool = true
     pub remote_access_enabled: bool = false
     pub remote_access_mode: RemoteAccessMode = .Off
+    pub tailscale_server_enabled: bool = false
+    pub tailscale_client_enabled: bool = false
     pub remote_access_hostname: str = "loyaltybase"
     pub remote_access_control_url: str = ""
     pub client_duplicate_resolution: loyaltybase_core.DuplicateResolutionPolicy = .ServerLeads
@@ -168,6 +170,8 @@ pub fn AppPreferences.default() -> AppPreferences {
         gemini_use_decision_ranking: true
         remote_access_enabled: false
         remote_access_mode: .Off
+        tailscale_server_enabled: false
+        tailscale_client_enabled: false
         remote_access_hostname: "loyaltybase"
         remote_access_control_url: ""
         client_duplicate_resolution: .ServerLeads
@@ -220,6 +224,8 @@ pub fn encode_preferences_json(p: AppPreferences) -> str {
     out.push_str("  \"geminiUseDecisionRanking\": "); out.push_str(if p.gemini_use_decision_ranking { "true" } else { "false" }); out.push_str(",\n")
     out.push_str("  \"remoteAccessEnabled\": "); out.push_str(if p.remote_access_enabled { "true" } else { "false" }); out.push_str(",\n")
     out.push_str("  \"remoteAccessMode\": "); push_jstr(mut out, p.remote_access_mode.to_pref_str()); out.push_str(",\n")
+    out.push_str("  \"tailscaleServerEnabled\": "); out.push_str(if p.tailscale_server_enabled { "true" } else { "false" }); out.push_str(",\n")
+    out.push_str("  \"tailscaleClientEnabled\": "); out.push_str(if p.tailscale_client_enabled { "true" } else { "false" }); out.push_str(",\n")
     out.push_str("  \"remoteAccessHostname\": "); push_jstr(mut out, p.remote_access_hostname); out.push_str(",\n")
     out.push_str("  \"remoteAccessControlURL\": "); push_jstr(mut out, p.remote_access_control_url); out.push_str(",\n")
     out.push_str("  \"clientDuplicateResolution\": "); push_jstr(mut out, p.client_duplicate_resolution.to_wire_str()); out.push_str(",\n")
@@ -272,6 +278,19 @@ pub fn decode_preferences_json(raw: str) -> AppPreferences {
         p.remote_access_mode = RemoteAccessMode.from_pref_str(v)
     } else if p.remote_access_enabled {
         p.remote_access_mode = .Server
+    }
+    let ts_srv_opt: Option<bool> = try { cur.opt_bool("tailscaleServerEnabled")? } catch { std.json.Bad { .. } => .None }
+    let ts_cli_opt: Option<bool> = try { cur.opt_bool("tailscaleClientEnabled")? } catch { std.json.Bad { .. } => .None }
+    if ts_srv_opt is .Some(sv) {
+        p.tailscale_server_enabled = sv
+    } else if ts_cli_opt is .None {
+        // Legacy migration from v2.4/v2.5 preferences without dual-mode keys
+        p.tailscale_server_enabled = p.remote_access_mode == .Server || p.remote_access_enabled
+    }
+    if ts_cli_opt is .Some(cv) {
+        p.tailscale_client_enabled = cv
+    } else if ts_srv_opt is .None {
+        p.tailscale_client_enabled = p.remote_access_mode == .Client
     }
     let host_opt: Option<str> = try { cur.opt_str("remoteAccessHostname")? } catch { std.json.Bad { .. } => .None }
     if host_opt is .Some(v) {
@@ -354,6 +373,7 @@ pub fn load_preferences(base_dir: str) -> AppPreferences needs { std.sys.Fs, loy
     }
     if ud.remote_access_enabled is .Some(en) {
         p.remote_access_enabled = en
+        p.tailscale_server_enabled = en
         if en { p.remote_access_mode = .Server }
     }
     if ud.remote_access_hostname is .Some(h) {

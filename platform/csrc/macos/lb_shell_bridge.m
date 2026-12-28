@@ -130,14 +130,22 @@ int32_t lb_read_legacy_user_defaults(uint64_t *out_meta, size_t meta_len) {
         [menu addItem:ep];
     }
 
+    NSString *clientSummary = state[@"clientSummary"];
+    if (clientSummary.length > 0) {
+        NSMenuItem *cs = [[NSMenuItem alloc] initWithTitle:clientSummary action:nil keyEquivalent:@""];
+        cs.enabled = NO;
+        [menu addItem:cs];
+    }
+
     BOOL isRunning = [state[@"isRunning"] boolValue];
     BOOL needsLogin = [state[@"needsLogin"] boolValue];
     BOOL httpsDisabled = [state[@"httpsDisabled"] boolValue];
     BOOL isEnabled = [state[@"isEnabled"] boolValue];
     BOOL canServe = [state[@"canServe"] boolValue];
+    BOOL clientEnabled = [state[@"clientEnabled"] boolValue];
 
     if (isRunning) {
-        NSMenuItem *pair = [[NSMenuItem alloc] initWithTitle:@"Pair iOS Device…" action:@selector(onMenuAction:) keyEquivalent:@""];
+        NSMenuItem *pair = [[NSMenuItem alloc] initWithTitle:@"Pair Device…" action:@selector(onMenuAction:) keyEquivalent:@""];
         pair.target = self;
         pair.tag = 3;
         [menu addItem:pair];
@@ -151,6 +159,13 @@ int32_t lb_read_legacy_user_defaults(uint64_t *out_meta, size_t meta_len) {
         dns.target = self;
         dns.tag = 6;
         [menu addItem:dns];
+    }
+
+    if (clientEnabled) {
+        NSMenuItem *syncNow = [[NSMenuItem alloc] initWithTitle:@"Sync Now" action:@selector(onMenuAction:) keyEquivalent:@""];
+        syncNow.target = self;
+        syncNow.tag = 9;
+        [menu addItem:syncNow];
     }
 
     NSMenuItem *toggle = [[NSMenuItem alloc] initWithTitle:@"Serve over Tailscale" action:@selector(onMenuAction:) keyEquivalent:@""];

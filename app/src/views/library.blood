@@ -55,17 +55,48 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                 let title_st = style_heading(mut v, theme)
                 v.text("app_title", "LoyaltyBase", title_st)
                 if s.remote_access_enabled_build {
-                    let (badge_lbl, tone) = match s.prefs.remote_access_mode {
-                        .Client => match s.client_status {
+                    let srv_on = s.prefs.tailscale_server_enabled
+                    let cli_on = s.prefs.tailscale_client_enabled
+                    if srv_on && cli_on {
+                        let (srv_lbl, srv_tone) = match s.edge_status {
+                            .Running { .. } => match s.storm_metrics.state {
+                                .Normal => ("Server: Online", ui.kit.BadgeTone.Ok)
+                                .Coalescing => ("Server: Coalescing", ui.kit.BadgeTone.Accent)
+                                .Throttled => ("Server: Throttling", ui.kit.BadgeTone.Warn)
+                                .Quarantined => ("Server: Quarantined", ui.kit.BadgeTone.Danger)
+                            }
+                            .Starting => ("Server: Starting…", ui.kit.BadgeTone.Accent)
+                            .NeedsLogin { .. } => ("Server: Sign-In", ui.kit.BadgeTone.Warn)
+                            .HttpsDisabled { .. } => ("Server: HTTPS Off", ui.kit.BadgeTone.Warn)
+                            .Failed { .. } | .HelperMissing { .. } => ("Server: Error", ui.kit.BadgeTone.Danger)
+                            .Stopped => ("Server: Off", ui.kit.BadgeTone.Neutral)
+                        }
+                        let (cli_lbl, cli_tone) = match s.client_status {
+                            .Online { is_mutual_peer: true, .. } => ("Client: Mutual", ui.kit.BadgeTone.Ok)
                             .Online { .. } => ("Client: Synced", ui.kit.BadgeTone.Ok)
                             .Syncing | .Pairing | .StartingTailscale => ("Client: Syncing…", ui.kit.BadgeTone.Accent)
                             .TailscaleLoginRequired { .. } => ("Client: Sign-In", ui.kit.BadgeTone.Warn)
                             .StormBackoff { .. } => ("Client: Backoff", ui.kit.BadgeTone.Warn)
                             .Offline { .. } => ("Client: Offline", ui.kit.BadgeTone.Warn)
-                            .DeviceRevoked | .ServerMismatch | .Failed { .. } | .HelperMissing { .. } => ("Client: Error", ui.kit.BadgeTone.Danger)
+                            .DeviceRevoked | .ServerMismatch | .SelfLoopRejected | .Failed { .. } | .HelperMissing { .. } => ("Client: Error", ui.kit.BadgeTone.Danger)
                             .Unpaired | .Stopped => ("Client: Unpaired", ui.kit.BadgeTone.Neutral)
                         }
-                        .Server => match s.edge_status {
+                        ui.kit.badge(mut v, "srv_badge", srv_lbl, srv_tone, theme)
+                        ui.kit.badge(mut v, "cli_badge", cli_lbl, cli_tone, theme)
+                    } else if cli_on {
+                        let (badge_lbl, tone) = match s.client_status {
+                            .Online { is_mutual_peer: true, .. } => ("Client: Mutual", ui.kit.BadgeTone.Ok)
+                            .Online { .. } => ("Client: Synced", ui.kit.BadgeTone.Ok)
+                            .Syncing | .Pairing | .StartingTailscale => ("Client: Syncing…", ui.kit.BadgeTone.Accent)
+                            .TailscaleLoginRequired { .. } => ("Client: Sign-In", ui.kit.BadgeTone.Warn)
+                            .StormBackoff { .. } => ("Client: Backoff", ui.kit.BadgeTone.Warn)
+                            .Offline { .. } => ("Client: Offline", ui.kit.BadgeTone.Warn)
+                            .DeviceRevoked | .ServerMismatch | .SelfLoopRejected | .Failed { .. } | .HelperMissing { .. } => ("Client: Error", ui.kit.BadgeTone.Danger)
+                            .Unpaired | .Stopped => ("Client: Unpaired", ui.kit.BadgeTone.Neutral)
+                        }
+                        ui.kit.badge(mut v, "srv_badge", badge_lbl, tone, theme)
+                    } else if srv_on {
+                        let (badge_lbl, tone) = match s.edge_status {
                             .Running { .. } => match s.storm_metrics.state {
                                 .Normal => ("Online", ui.kit.BadgeTone.Ok)
                                 .Coalescing => ("Storm: Coalescing", ui.kit.BadgeTone.Accent)
@@ -78,12 +109,14 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                             .Failed { .. } | .HelperMissing { .. } => ("Error", ui.kit.BadgeTone.Danger)
                             .Stopped => ("Local", ui.kit.BadgeTone.Neutral)
                         }
-                        .Off => match s.edge_status {
+                        ui.kit.badge(mut v, "srv_badge", badge_lbl, tone, theme)
+                    } else {
+                        let (badge_lbl, tone) = match s.edge_status {
                             .Running { .. } => ("Online", ui.kit.BadgeTone.Ok)
                             _ => ("Local", ui.kit.BadgeTone.Neutral)
                         }
+                        ui.kit.badge(mut v, "srv_badge", badge_lbl, tone, theme)
                     }
-                    ui.kit.badge(mut v, "srv_badge", badge_lbl, tone, theme)
                 }
                 if !s.sync_conflicts.is_empty() {
                     ui.kit.button(mut v, "btn_triage", "Triage (${s.sync_conflicts.len()})", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, theme, Msg.OpenSyncTriage)

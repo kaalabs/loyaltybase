@@ -248,3 +248,117 @@ test "card store v5 sync blobs, client profile, dirty tracking, and conflict que
         assert store.pending_sync_conflicts()?.is_empty()
     }
 }
+
+test "card store v6 local revision decoupling, remap tombstone, and causal cycle drops" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lb-v6dual")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let store = CardStore.open(tmp.path())?
+        defer store.close()
+        let local_srv = store.server_id()?
+        assert !local_srv.is_empty()
+
+        let png = sample_png_prepared()
+        let sha = sha256_hex_bytes(png.data)
+        let _ = store.store_image_blob(sha, "png", png.data)?
+
+        // 1. Applying a remote card with upstream revision=50 allocates local revision=1 (decoupled namespace!)
+        let remote = CardSyncDto {
+            id: "UP-CARD-1"
+            program_name: "Jumbo"
+            member_name: "Alex"
+            card_number: "2629999000099"
+            expiry_month: .None
+            expiry_year: .None
+            note: "From upstream"
+            template: .Barcode
+            image_sha256: sha.clone()
+            image_extension: "png"
+            image_byte_count: png.data.len().to_i64()
+            created_at_ns: 1_700_000_000_000_000_000
+            updated_at_ns: 1_700_000_000_000_000_000
+            revision: 50
+            sort_order: .Some(0)
+            origin_server_id: "UPSTREAM-SRV-A"
+            origin_lamport: 7
+            origin_hops: ["UPSTREAM-SRV-A"]
+        }
+        let local_rev = store.apply_remote_card(remote.clone(), .Some(png.data.clone()), "UPSTREAM-SRV-A")?
+        assert local_rev == 1
+        assert store.latest_revision()? == 1
+        assert store.lamport_clock()? == 7
+        let stored_opt = store.card_by_id("UP-CARD-1")?
+        assert stored_opt is .Some(_)
+        if stored_opt is .Some(sc) {
+            assert sc.revision == 1
+            assert sc.origin_server_id == "UPSTREAM-SRV-A"
+            assert sc.origin_lamport == 7
+            assert hops_contain_server(sc.origin_hops.view_of(), "UPSTREAM-SRV-A")
+            assert hops_contain_server(sc.origin_hops.view_of(), local_srv)
+        }
+        if store.sync_card_meta_by_id("UP-CARD-1")? is .Some(meta) {
+            assert meta.base_revision == 50
+            assert !meta.local_dirty
+        } else {
+            assert false
+        }
+
+        // 2. Remapping old_id != new_id allocates a local revision and emits a local tombstone for old_id
+        let (local_id, _) = store.save_with_prepared_image(sample_draft("IKEA", "Remco", "555566667777"), png.clone(), .None)?
+        let remap_rev = store.remap_local_card_id(local_id.clone(), "CANONICAL-IKEA", 99)?
+        assert remap_rev is .Some(_)
+        assert store.card_by_id(local_id.clone())? is .None
+        assert store.tombstone_by_id(local_id)? is .Some(_)
+        assert store.card_by_id("CANONICAL-IKEA")? is .Some(_)
+        if store.sync_card_meta_by_id("CANONICAL-IKEA")? is .Some(m) {
+            assert m.base_revision == 99
+            assert !m.local_dirty
+        } else {
+            assert false
+        }
+
+        // 3. Cycle drop guard rejects upserts & deletes whose origin_hops already contain local_srv
+        let looped_card = CardSyncDto {
+            id: "LOOP-1"
+            origin_server_id: local_srv.clone()
+            origin_lamport: 99
+            origin_hops: [local_srv.clone(), "PEER-B"]
+            ..remote.clone()
+        }
+        let u_out = store.apply_client_upsert(
+            SyncCardUpsertDto { card: looped_card, base_revision: 0, force: true },
+            .ClientLeads,
+            false
+        )?
+        assert u_out is .CycleDropped { .. }
+
+        let d_out = store.apply_client_delete(
+            SyncCardDeleteDto {
+                id: "UP-CARD-1"
+                deleted_at_ns: 1_700_000_000_000_000_000
+                base_revision: 1
+                force: true
+                origin_server_id: local_srv.clone()
+                origin_lamport: 100
+                origin_hops: [local_srv.clone()]
+            },
+            .ClientLeads,
+            false
+        )?
+        assert d_out is .CycleDropped { .. }
+        assert store.card_by_id("UP-CARD-1")? is .Some(_)
+
+        // 4. server_info exposes upstream_server_id when paired to an upstream server
+        store.save_client_sync_profile(ClientSyncProfile {
+            server_url: "https://a.tail.ts.net"
+            server_id: "UPSTREAM-SRV-A"
+            device_id: "DEV-B"
+            control_url: .None
+            last_synced_revision: 50
+            last_synced_at_ns: 1_700_000_000_000_000_000
+        })?
+        let info = store.server_info("2.5.0", sync_read_write_capabilities())?
+        assert info.upstream_server_id == .Some("UPSTREAM-SRV-A")
+    }
+}

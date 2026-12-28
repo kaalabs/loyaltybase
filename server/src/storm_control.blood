@@ -100,6 +100,9 @@ priv struct StormInner {
     oscillation_freezes: u64 = 0
     deduped_noop_writes: u64 = 0
     idempotent_batch_hits: u64 = 0
+    cycle_drops: u64 = 0
+    upstream_min_interval_ms: i64 = 0
+    upstream_backpressure_until_ns: i64 = 0
 }
 
 pub linear struct UpdateStormController {
@@ -168,18 +171,28 @@ priv fn compute_global_state(st: StormInner, now_ns: i64) -> loyaltybase_core.St
     .Normal
 }
 
+priv fn effective_upstream_floor_ms(st: StormInner, now_ns: i64) -> i64 {
+    if st.upstream_backpressure_until_ns > now_ns && st.upstream_min_interval_ms > 0 {
+        st.upstream_min_interval_ms
+    } else {
+        0i64
+    }
+}
+
 priv fn directive_for_state(
     cfg: StormConfig,
     state: loyaltybase_core.StormState,
     retry_after_ms: i64,
-    latest_revision: i64
+    latest_revision: i64,
+    upstream_floor_ms: i64 = 0
 ) -> loyaltybase_core.StormDirectiveDto {
-    let (coalesce_ms, min_interval_ms) = match state {
+    let (coalesce_ms, base_min_interval_ms) = match state {
         .Normal => (0i64, 400i64)
         .Coalescing => (cfg.coalesce_flush_window_ns / 1_000_000, 1_500i64)
         .Throttled => (cfg.coalesce_flush_window_ns / 1_000_000, if retry_after_ms > 2_000 { retry_after_ms } else { 2_000i64 })
         .Quarantined => (cfg.coalesce_flush_window_ns / 1_000_000, if retry_after_ms > 5_000 { retry_after_ms } else { 5_000i64 })
     }
+    let min_interval_ms = if upstream_floor_ms > base_min_interval_ms { upstream_floor_ms } else { base_min_interval_ms }
     loyaltybase_core.StormDirectiveDto {
         state
         retry_after_ms
@@ -344,7 +357,7 @@ pub fn UpdateStormController.evaluate_push(
         }
         let next_state = compute_global_state(st, now_ns)
         st.current_state = next_state
-        let dir = directive_for_state(cfg, next_state, 0, latest_revision)
+        let dir = directive_for_state(cfg, next_state, 0, latest_revision, effective_upstream_floor_ms(st, now_ns))
         StormPushDecision.Allowed {
             directive: dir
             frozen_card_ids: move frozen
@@ -406,6 +419,54 @@ pub fn UpdateStormController.record_card_write(
 pub fn UpdateStormController.record_noop_write(c: UpdateStormController) {
     std.sync.Shared.with_mutex(c.state) { mut st =>
         st.deduped_noop_writes += 1
+    }
+}
+
+pub fn UpdateStormController.record_cycle_drop(c: UpdateStormController) {
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        st.cycle_drops += 1
+    }
+}
+
+pub fn UpdateStormController.apply_upstream_backpressure(
+    c: UpdateStormController,
+    min_interval_ms: i64,
+    duration_ns: i64,
+    now_ns: i64
+) {
+    if min_interval_ms <= 0 || duration_ns <= 0 { return }
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        let until = now_ns + duration_ns
+        if until > st.upstream_backpressure_until_ns {
+            st.upstream_backpressure_until_ns = until
+        }
+        if min_interval_ms > st.upstream_min_interval_ms || st.upstream_backpressure_until_ns <= now_ns {
+            st.upstream_min_interval_ms = min_interval_ms
+        }
+    }
+}
+
+pub fn UpdateStormController.freeze_card_externally(
+    c: UpdateStormController,
+    card_id: str,
+    duration_ns: i64,
+    now_ns: i64
+) {
+    let cid = card_id.trim()
+    if cid.is_empty() || duration_ns <= 0 { return }
+    std.sync.Shared.with_mutex(c.state) { mut st =>
+        let rec = match st.cards.lookup(cid) {
+            .Some(r) => r
+            .None => CardOscillationRecord {}
+        }
+        if rec.frozen_until_ns <= now_ns {
+            st.oscillation_freezes += 1
+        }
+        let target_until = now_ns + duration_ns
+        if target_until > rec.frozen_until_ns {
+            rec.frozen_until_ns = target_until
+        }
+        st.cards.insert(cid.clone(), move rec)
     }
 }
 
@@ -503,7 +564,7 @@ pub fn UpdateStormController.current_directive(
     std.sync.Shared.with_mutex(c.state) { mut st =>
         let state = compute_global_state(st, now_ns)
         st.current_state = state
-        directive_for_state(st.config, state, 0, latest_revision)
+        directive_for_state(st.config, state, 0, latest_revision, effective_upstream_floor_ms(st, now_ns))
     }
 }
 
@@ -532,6 +593,7 @@ pub fn UpdateStormController.metrics(c: UpdateStormController, now_ns: i64) -> l
             active_frozen_cards: active_f
             deduped_noop_writes: st.deduped_noop_writes
             idempotent_batch_hits: st.idempotent_batch_hits
+            cycle_drops: st.cycle_drops
         }
     }
 }

@@ -10,11 +10,12 @@ pub enum ClientSyncStatus {
     TailscaleLoginRequired { auth_url: str }
     Pairing
     Syncing
-    Online { last_synced_ns: i64, revision: i64, storm_state: loyaltybase_core.StormState }
+    Online { last_synced_ns: i64, revision: i64, storm_state: loyaltybase_core.StormState, is_mutual_peer: bool = false }
     StormBackoff { retry_after_ms: i64, storm_state: loyaltybase_core.StormState, message: str }
     Offline { last_synced_ns: i64, reason: str }
     DeviceRevoked
     ServerMismatch
+    SelfLoopRejected
     HelperMissing { message: str }
     Failed { message: str }
 }
@@ -36,6 +37,7 @@ pub struct SyncClientConfig {
     pub control_url: Option<str> = .None
     pub auth_key: Option<str> = .None
     pub use_system_tailscale: bool = false
+    pub use_unified_proxy: bool = false
     pub resolution_policy: loyaltybase_core.DuplicateResolutionPolicy = .ServerLeads
     pub state_directory: str
     pub proxy_socket_path: str
@@ -50,6 +52,7 @@ pub enum SyncClientError {
     NotPaired
     DeviceRevoked
     ServerMismatch
+    SelfLoopRejected
     StormBackoff { storm: loyaltybase_core.StormDirectiveDto, message: str }
     Transport { message: str }
     Protocol { message: str }
@@ -64,6 +67,10 @@ pub struct SyncCycleSummary {
     pub new_conflicts: u64 = 0
     pub latest_revision: i64 = 0
     pub library_changed: bool = false
+    pub is_mutual_peer: bool = false
+    pub local_server_revision: Option<i64> = .None
+    pub cycle_drops: u64 = 0
+    pub frozen_card_ids: Vec<str> = []
     pub storm: loyaltybase_core.StormDirectiveDto = loyaltybase_core.StormDirectiveDto {}
 }
 
@@ -389,8 +396,8 @@ pub fn claim_pairing_via_transport(
     resp
 }
 
-priv fn save_conflict_preview_image(
-    store: SharedCardStore,
+priv fn save_conflict_preview_image_in_store(
+    st: loyaltybase_core.CardStore,
     conflict_id: str,
     ext: str,
     bytes_opt: Option<Vec<u8>>
@@ -398,7 +405,7 @@ priv fn save_conflict_preview_image(
     let .Some(bytes) = bytes_opt else { return "" }
     let clean_ext = if ext.trim().is_empty() { "png" } else { std.text.ascii_lower_str(ext.trim()) }
     let fname = "conflict-$conflict_id.$clean_ext"
-    let path = store.with { mut st => st.image_path(fname) }
+    let path = st.image_path(fname)
     let ok = try { std.sys.Fs.write_atomic(path, bytes)?; true } catch { std.sys.IoError { .. } => false }
     if ok { fname } else { "" }
 }
@@ -467,6 +474,396 @@ priv fn download_image_from_server(
     .Some(move reply.body)
 }
 
+priv fn bump_opt_rev(cur: Option<i64>, rev: i64) -> Option<i64> {
+    match cur {
+        .Some(c) => .Some(if rev > c { rev } else { c })
+        .None => .Some(rev)
+    }
+}
+
+priv fn bump_opt_max(cur: Option<i64>, cand: Option<i64>) -> Option<i64> {
+    match cand {
+        .Some(r) => bump_opt_rev(cur, r)
+        .None => cur
+    }
+}
+
+priv fn reconcile_pulled_changes_in_store(
+    mut st: loyaltybase_core.CardStore,
+    changes: loyaltybase_core.ChangesResponseDto,
+    dl_images: Map<str, Vec<u8>>,
+    policy: loyaltybase_core.DuplicateResolutionPolicy,
+    local_server_id: str,
+    upstream_server_id: str,
+    is_mutual_peer: bool,
+    now_ns: i64,
+    mut summary: SyncCycleSummary
+) needs { std.sys.Fs } fails { loyaltybase_core.CardStoreError } {
+    let local_cards = st.all_cards()?
+    let metas_list = st.sync_card_metas()?
+    let conflicts = st.pending_sync_conflicts()?
+
+    let meta_map: Map<str, loyaltybase_core.SyncCardMeta> = Map.new()
+    for m in metas_list {
+        meta_map.insert(m.card_id.clone(), m.clone())
+    }
+    let local_by_id: Map<str, loyaltybase_core.StoredCard> = Map.new()
+    for lc in local_cards {
+        local_by_id.insert(lc.id.clone(), lc.clone())
+    }
+
+    // 5a. Process pulled upserts
+    for rc in changes.upserted {
+        // Causal cycle & hop-cap drop guard
+        if rc.origin_hops.len() >= loyaltybase_core.SYNC_MAX_HOPS || loyaltybase_core.hops_contain_server(rc.origin_hops.view_of(), local_server_id) {
+            summary.cycle_drops += 1
+            continue
+        }
+
+        let r_sha = std.text.ascii_lower_str(rc.image_sha256.trim())
+        let img_opt = dl_images.lookup(r_sha)
+
+        if local_by_id.lookup(rc.id) is .Some(lc) {
+            let lc_dto = lc.sync_dto()
+            let meta_opt = meta_map.lookup(rc.id)
+            let is_dirty = match meta_opt {
+                .Some(m) => m.local_dirty || (!m.base_content_hash.is_empty() && loyaltybase_core.card_content_hash(lc_dto) != m.base_content_hash)
+                .None => true
+            }
+            if !is_dirty || loyaltybase_core.cards_have_same_content(lc_dto, rc) {
+                let lrev = st.apply_remote_card(rc.clone(), img_opt.clone(), upstream_server_id)?
+                summary.local_server_revision = bump_opt_rev(summary.local_server_revision, lrev)
+                summary.pulled_upserts += 1
+                summary.library_changed = true
+            } else if is_mutual_peer && policy != .UserTriage {
+                let cmp = loyaltybase_core.compare_causal_precedence(
+                    rc.origin_lamport, rc.updated_at_ns, rc.origin_server_id,
+                    lc.origin_lamport, lc.updated_at_ns, lc.origin_server_id
+                )
+                if cmp == Ordering.Greater {
+                    let lrev = st.apply_remote_card(rc.clone(), img_opt.clone(), upstream_server_id)?
+                    summary.local_server_revision = bump_opt_rev(summary.local_server_revision, lrev)
+                    summary.pulled_upserts += 1
+                    summary.library_changed = true
+                } else {
+                    let next_m = match meta_opt {
+                        .Some(m) => m
+                        .None => loyaltybase_core.SyncCardMeta { card_id: rc.id.clone(), local_dirty: true }
+                    }
+                    next_m.local_dirty = true
+                    next_m.force_push = false
+                    st.upsert_sync_card_meta(next_m.clone())?
+                    meta_map.insert(rc.id.clone(), move next_m)
+                }
+            } else {
+                match policy {
+                    .ServerLeads => {
+                        let lrev = st.apply_remote_card(rc.clone(), img_opt.clone(), upstream_server_id)?
+                        summary.local_server_revision = bump_opt_rev(summary.local_server_revision, lrev)
+                        summary.pulled_upserts += 1
+                        summary.library_changed = true
+                    }
+                    .ClientLeads => {
+                        let next_m = match meta_opt {
+                            .Some(m) => m
+                            .None => loyaltybase_core.SyncCardMeta { card_id: rc.id.clone(), local_dirty: true }
+                        }
+                        next_m.local_dirty = true
+                        next_m.force_push = true
+                        st.upsert_sync_card_meta(next_m.clone())?
+                        meta_map.insert(rc.id.clone(), move next_m)
+                    }
+                    .UserTriage => {
+                        let cid = conflict_id_for(lc.id, rc.id)
+                        let prev_fname = save_conflict_preview_image_in_store(st, cid, rc.image_extension, img_opt)
+                        let rec = loyaltybase_core.SyncConflictRecord {
+                            id: move cid
+                            kind: .SameIdConflict
+                            local_card_id: lc.id.clone()
+                            server_card_id: rc.id.clone()
+                            local_card: .Some(move lc_dto)
+                            server_card: .Some(rc.clone())
+                            server_image_filename: move prev_fname
+                            detected_at_ns: now_ns
+                            reason: "Edited on both this device and the server."
+                        }
+                        st.upsert_sync_conflict(rec.clone())?
+                        conflicts.push(move rec)
+                        summary.new_conflicts += 1
+                    }
+                }
+            }
+            continue
+        }
+
+        // Check if locally deleted while server updated it
+        if meta_map.lookup(rc.id) is .Some(dm) && dm.local_deleted {
+            if rc.revision <= dm.base_revision {
+                continue
+            }
+            if is_mutual_peer && policy != .UserTriage {
+                let tomb_opt = st.tombstone_by_id(rc.id)?
+                let (loc_lamp, loc_ts, loc_orig) = match move tomb_opt {
+                    .Some(t) => (t.origin_lamport, t.deleted_at_ns, t.origin_server_id)
+                    .None => (0i64, dm.local_deleted_at_ns, local_server_id.clone())
+                }
+                let cmp = loyaltybase_core.compare_causal_precedence(
+                    rc.origin_lamport, rc.updated_at_ns, rc.origin_server_id,
+                    loc_lamp, loc_ts, loc_orig
+                )
+                if cmp == Ordering.Greater {
+                    let lrev = st.apply_remote_card(rc.clone(), img_opt.clone(), upstream_server_id)?
+                    summary.local_server_revision = bump_opt_rev(summary.local_server_revision, lrev)
+                    summary.pulled_upserts += 1
+                    summary.library_changed = true
+                } else {
+                    let next_m = dm.clone()
+                    next_m.force_push = false
+                    st.upsert_sync_card_meta(next_m.clone())?
+                    meta_map.insert(rc.id.clone(), move next_m)
+                }
+            } else {
+                match policy {
+                    .ServerLeads => {
+                        let lrev = st.apply_remote_card(rc.clone(), img_opt.clone(), upstream_server_id)?
+                        summary.local_server_revision = bump_opt_rev(summary.local_server_revision, lrev)
+                        summary.pulled_upserts += 1
+                        summary.library_changed = true
+                    }
+                    .ClientLeads => {
+                        let next_m = dm.clone()
+                        next_m.force_push = true
+                        st.upsert_sync_card_meta(next_m.clone())?
+                        meta_map.insert(rc.id.clone(), move next_m)
+                    }
+                    .UserTriage => {
+                        let cid = conflict_id_for(rc.id, rc.id)
+                        let prev_fname = save_conflict_preview_image_in_store(st, cid, rc.image_extension, img_opt)
+                        let rec = loyaltybase_core.SyncConflictRecord {
+                            id: move cid
+                            kind: .EditDeleteConflict
+                            local_card_id: rc.id.clone()
+                            server_card_id: rc.id.clone()
+                            local_card: .None
+                            server_card: .Some(rc.clone())
+                            server_image_filename: move prev_fname
+                            detected_at_ns: now_ns
+                            reason: "Deleted on this device, but edited on the server."
+                        }
+                        st.upsert_sync_conflict(rec.clone())?
+                        conflicts.push(move rec)
+                        summary.new_conflicts += 1
+                    }
+                }
+            }
+            continue
+        }
+
+        // Check for cross-ID duplicate against any existing local card
+        let dup_local: Option<loyaltybase_core.StoredCard> = .None
+        for lc in local_cards {
+            if lc.id == rc.id { continue }
+            if meta_map.lookup(lc.id) is .Some(lm) {
+                if lm.triage_keep_both_with.contains(rc.id) { continue }
+            }
+            if loyaltybase_core.cards_are_duplicate_candidates(lc.sync_dto(), rc) {
+                dup_local = .Some(lc.clone())
+                break
+            }
+        }
+
+        if dup_local is .Some(lc) {
+            let lc_dto = lc.sync_dto()
+            if loyaltybase_core.cards_have_same_content(lc_dto, rc) {
+                let _ = st.apply_remote_tombstone(lc.id, now_ns, 0, rc.origin_server_id.clone(), rc.origin_lamport, rc.origin_hops.clone())?
+                let lrev = st.apply_remote_card(rc.clone(), img_opt.clone(), upstream_server_id)?
+                summary.local_server_revision = bump_opt_rev(summary.local_server_revision, lrev)
+                summary.pulled_upserts += 1
+                summary.library_changed = true
+            } else if is_mutual_peer && policy != .UserTriage {
+                let cmp = loyaltybase_core.compare_causal_precedence(
+                    rc.origin_lamport, rc.updated_at_ns, rc.origin_server_id,
+                    lc.origin_lamport, lc.updated_at_ns, lc.origin_server_id
+                )
+                if cmp == Ordering.Greater {
+                    let _ = st.apply_remote_tombstone(lc.id, now_ns, 0, rc.origin_server_id.clone(), rc.origin_lamport, rc.origin_hops.clone())?
+                    let lrev = st.apply_remote_card(rc.clone(), img_opt.clone(), upstream_server_id)?
+                    summary.local_server_revision = bump_opt_rev(summary.local_server_revision, lrev)
+                    summary.pulled_upserts += 1
+                    summary.library_changed = true
+                } else {
+                    let next_m = match meta_map.lookup(lc.id) {
+                        .Some(m) => m
+                        .None => loyaltybase_core.SyncCardMeta { card_id: lc.id.clone() }
+                    }
+                    next_m.local_dirty = true
+                    next_m.force_push = false
+                    next_m.replaces_duplicate_id = .None
+                    st.upsert_sync_card_meta(next_m.clone())?
+                    meta_map.insert(lc.id.clone(), move next_m)
+                }
+            } else {
+                match policy {
+                    .ServerLeads => {
+                        let _ = st.apply_remote_tombstone(lc.id, now_ns, 0, rc.origin_server_id.clone(), rc.origin_lamport, rc.origin_hops.clone())?
+                        let lrev = st.apply_remote_card(rc.clone(), img_opt.clone(), upstream_server_id)?
+                        summary.local_server_revision = bump_opt_rev(summary.local_server_revision, lrev)
+                        summary.pulled_upserts += 1
+                        summary.library_changed = true
+                    }
+                    .ClientLeads => {
+                        let next_m = match meta_map.lookup(lc.id) {
+                            .Some(m) => m
+                            .None => loyaltybase_core.SyncCardMeta { card_id: lc.id.clone() }
+                        }
+                        next_m.local_dirty = true
+                        next_m.force_push = true
+                        next_m.replaces_duplicate_id = .Some(rc.id.clone())
+                        st.upsert_sync_card_meta(next_m.clone())?
+                        meta_map.insert(lc.id.clone(), move next_m)
+                    }
+                    .UserTriage => {
+                        let cid = conflict_id_for(lc.id, rc.id)
+                        let prev_fname = save_conflict_preview_image_in_store(st, cid, rc.image_extension, img_opt)
+                        let rec = loyaltybase_core.SyncConflictRecord {
+                            id: move cid
+                            kind: .DuplicateCard
+                            local_card_id: lc.id.clone()
+                            server_card_id: rc.id.clone()
+                            local_card: .Some(move lc_dto)
+                            server_card: .Some(rc.clone())
+                            server_image_filename: move prev_fname
+                            detected_at_ns: now_ns
+                            reason: "Duplicate loyalty card exists on both this device and the server."
+                        }
+                        st.upsert_sync_conflict(rec.clone())?
+                        conflicts.push(move rec)
+                        summary.new_conflicts += 1
+                    }
+                }
+            }
+        } else {
+            let lrev = st.apply_remote_card(rc.clone(), img_opt.clone(), upstream_server_id)?
+            summary.local_server_revision = bump_opt_rev(summary.local_server_revision, lrev)
+            summary.pulled_upserts += 1
+            summary.library_changed = true
+        }
+    }
+
+    // 5b. Process pulled tombstones
+    for tomb in changes.deleted {
+        if tomb.origin_hops.len() >= loyaltybase_core.SYNC_MAX_HOPS || loyaltybase_core.hops_contain_server(tomb.origin_hops.view_of(), local_server_id) {
+            summary.cycle_drops += 1
+            continue
+        }
+        if local_by_id.lookup(tomb.id) is .Some(lc) {
+            let meta_opt = meta_map.lookup(tomb.id)
+            let is_dirty = match meta_opt {
+                .Some(m) => m.local_dirty
+                .None => false
+            }
+            if !is_dirty {
+                let lrev_opt = st.apply_remote_tombstone(tomb.id, tomb.deleted_at_ns, tomb.revision, tomb.origin_server_id.clone(), tomb.origin_lamport, tomb.origin_hops.clone())?
+                summary.local_server_revision = bump_opt_max(summary.local_server_revision, lrev_opt)
+                summary.pulled_deletes += 1
+                summary.library_changed = true
+            } else if is_mutual_peer && policy != .UserTriage {
+                let cmp = loyaltybase_core.compare_causal_precedence(
+                    tomb.origin_lamport, tomb.deleted_at_ns, tomb.origin_server_id,
+                    lc.origin_lamport, lc.updated_at_ns, lc.origin_server_id
+                )
+                if cmp == Ordering.Greater {
+                    let lrev_opt = st.apply_remote_tombstone(tomb.id, tomb.deleted_at_ns, tomb.revision, tomb.origin_server_id.clone(), tomb.origin_lamport, tomb.origin_hops.clone())?
+                    summary.local_server_revision = bump_opt_max(summary.local_server_revision, lrev_opt)
+                    summary.pulled_deletes += 1
+                    summary.library_changed = true
+                } else {
+                    let next_m = match meta_opt {
+                        .Some(m) => m
+                        .None => loyaltybase_core.SyncCardMeta { card_id: tomb.id.clone() }
+                    }
+                    next_m.local_dirty = true
+                    next_m.force_push = false
+                    st.upsert_sync_card_meta(next_m.clone())?
+                    meta_map.insert(tomb.id.clone(), move next_m)
+                }
+            } else {
+                match policy {
+                    .ServerLeads => {
+                        let lrev_opt = st.apply_remote_tombstone(tomb.id, tomb.deleted_at_ns, tomb.revision, tomb.origin_server_id.clone(), tomb.origin_lamport, tomb.origin_hops.clone())?
+                        summary.local_server_revision = bump_opt_max(summary.local_server_revision, lrev_opt)
+                        summary.pulled_deletes += 1
+                        summary.library_changed = true
+                    }
+                    .ClientLeads => {
+                        let next_m = match meta_opt {
+                            .Some(m) => m
+                            .None => loyaltybase_core.SyncCardMeta { card_id: tomb.id.clone() }
+                        }
+                        next_m.local_dirty = true
+                        next_m.force_push = true
+                        st.upsert_sync_card_meta(next_m.clone())?
+                        meta_map.insert(tomb.id.clone(), move next_m)
+                    }
+                    .UserTriage => {
+                        let cid = conflict_id_for(lc.id, tomb.id)
+                        let rec = loyaltybase_core.SyncConflictRecord {
+                            id: move cid
+                            kind: .EditDeleteConflict
+                            local_card_id: lc.id.clone()
+                            server_card_id: tomb.id.clone()
+                            local_card: .Some(lc.sync_dto())
+                            server_card: .None
+                            server_image_filename: ""
+                            detected_at_ns: now_ns
+                            reason: "Edited on this device, but deleted on the server."
+                        }
+                        st.upsert_sync_conflict(rec.clone())?
+                        conflicts.push(move rec)
+                        summary.new_conflicts += 1
+                    }
+                }
+            }
+        } else {
+            st.delete_sync_card_meta(tomb.id)?
+        }
+    }
+}
+
+priv fn reconcile_pulled_changes(
+    store: SharedCardStore,
+    changes: loyaltybase_core.ChangesResponseDto,
+    dl_images: Map<str, Vec<u8>>,
+    policy: loyaltybase_core.DuplicateResolutionPolicy,
+    local_server_id: str,
+    upstream_server_id: str,
+    is_mutual_peer: bool,
+    now_ns: i64,
+    mut summary: SyncCycleSummary
+) needs { std.sys.Fs } fails { SyncClientError } {
+    let reconcile_res: Result<(), loyaltybase_core.CardStoreError> = try {
+        store.with { mut st =>
+            reconcile_pulled_changes_in_store(
+                mut st,
+                changes,
+                dl_images,
+                policy,
+                local_server_id,
+                upstream_server_id,
+                is_mutual_peer,
+                now_ns,
+                mut summary
+            )?
+        }?
+        Result.Ok(())
+    } catch {
+        ce => Result.Err(move ce)
+    }
+    if reconcile_res is .Err(_) {
+        fail .Storage { message: "Could not reconcile pulled sync changes." }
+    }
+}
+
 /// Runs one complete bi-directional sync cycle (Info -> Pull -> Merge/Duplicate Resolution -> Push).
 pub fn run_bidirectional_sync_once(
     store: SharedCardStore,
@@ -474,16 +871,16 @@ pub fn run_bidirectional_sync_once(
     token: str,
     policy: loyaltybase_core.DuplicateResolutionPolicy
 ) -> SyncCycleSummary needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } fails { SyncClientError } {
-    let prof_res: Result<Option<loyaltybase_core.ClientSyncProfile>, loyaltybase_core.CardStoreError> = try {
-        Result.Ok(store.with { mut st => st.client_sync_profile()? }?)
+    let init_res: Result<(Option<loyaltybase_core.ClientSyncProfile>, str), loyaltybase_core.CardStoreError> = try {
+        Result.Ok(store.with { mut st => (st.client_sync_profile()?, st.server_id()?) }?)
     } catch { e => Result.Err(move e) }
-    let profile = match move prof_res {
-        .Ok(.Some(p)) => p
-        .Ok(.None) => fail .NotPaired
+    let (prof_opt, local_server_id) = match move init_res {
+        .Ok(p) => p
         .Err(_) => fail .Storage { message: "Could not load client sync profile." }
     }
+    let .Some(profile) = move prof_opt else { fail .NotPaired }
 
-    // 1. Verify server info & fingerprint
+    // 1. Verify server info, fingerprint, self-loop guard, and mutual-peer status
     let info_reply = client_http_exchange(
         transport,
         "GET",
@@ -498,8 +895,17 @@ pub fn run_bidirectional_sync_once(
     let info = try { loyaltybase_core.decode_server_info_json(info_reply.body)? } catch {
         std.json.Bad { .. } => fail .Protocol { message: "Invalid /api/v1/info payload." }
     }
-    if std.text.ascii_upper_str(info.server_id.trim()) != std.text.ascii_upper_str(profile.server_id.trim()) {
+    let remote_srv_upper = std.text.ascii_upper_str(info.server_id.trim())
+    let local_srv_upper = std.text.ascii_upper_str(local_server_id.trim())
+    if !local_srv_upper.is_empty() && remote_srv_upper == local_srv_upper {
+        fail .SelfLoopRejected
+    }
+    if remote_srv_upper != std.text.ascii_upper_str(profile.server_id.trim()) {
         fail .ServerMismatch
+    }
+    let is_mutual_peer = match info.upstream_server_id {
+        .Some(up) => !local_srv_upper.is_empty() && std.text.ascii_upper_str(up.trim()) == local_srv_upper
+        .None => false
     }
     let storm_dir = parse_storm_from_reply(info_reply)
 
@@ -552,253 +958,23 @@ pub fn run_bidirectional_sync_once(
 
     let summary = SyncCycleSummary {
         latest_revision: if changes.latest_revision > profile.last_synced_revision { changes.latest_revision } else { profile.last_synced_revision }
+        is_mutual_peer
         storm: storm_dir
     }
     let now_ns = std.sys.Clock.wall().ns
 
     // 5. Reconcile pulled remote upserts & tombstones with local state using DuplicateResolutionPolicy
-    let reconcile_res: Result<(), loyaltybase_core.CardStoreError> = try {
-        let local_cards = store.with { mut st => st.all_cards()? }?
-        let metas_list = store.with { mut st => st.sync_card_metas()? }?
-        let conflicts = store.with { mut st => st.pending_sync_conflicts()? }?
-
-        let meta_map: Map<str, loyaltybase_core.SyncCardMeta> = Map.new()
-        for m in metas_list {
-            meta_map.insert(m.card_id.clone(), m.clone())
-        }
-        let local_by_id: Map<str, loyaltybase_core.StoredCard> = Map.new()
-        for lc in local_cards {
-            local_by_id.insert(lc.id.clone(), lc.clone())
-        }
-
-        // 5a. Process pulled upserts
-        for rc in changes.upserted {
-            let r_sha = std.text.ascii_lower_str(rc.image_sha256.trim())
-            let img_opt = dl_images.lookup(r_sha)
-
-            if local_by_id.lookup(rc.id) is .Some(lc) {
-                let lc_dto = lc.sync_dto()
-                let meta_opt = meta_map.lookup(rc.id)
-                let is_dirty = match meta_opt {
-                    .Some(m) => m.local_dirty || (!m.base_content_hash.is_empty() && loyaltybase_core.card_content_hash(lc_dto) != m.base_content_hash)
-                    .None => true
-                }
-                if !is_dirty || loyaltybase_core.cards_have_same_content(lc_dto, rc) {
-                    store.with { mut st => st.apply_remote_card(rc.clone(), img_opt.clone())? }?
-                    summary.pulled_upserts += 1
-                    summary.library_changed = true
-                } else {
-                    // Same-ID concurrent modification conflict
-                    match policy {
-                        .ServerLeads => {
-                            store.with { mut st => st.apply_remote_card(rc.clone(), img_opt.clone())? }?
-                            summary.pulled_upserts += 1
-                            summary.library_changed = true
-                        }
-                        .ClientLeads => {
-                            let next_m = match meta_opt {
-                                .Some(m) => m
-                                .None => loyaltybase_core.SyncCardMeta { card_id: rc.id.clone(), local_dirty: true }
-                            }
-                            next_m.local_dirty = true
-                            next_m.force_push = true
-                            store.with { mut st => st.upsert_sync_card_meta(next_m.clone())? }?
-                            meta_map.insert(rc.id.clone(), move next_m)
-                        }
-                        .UserTriage => {
-                            let cid = conflict_id_for(lc.id, rc.id)
-                            let prev_fname = save_conflict_preview_image(store, cid, rc.image_extension, img_opt)
-                            let rec = loyaltybase_core.SyncConflictRecord {
-                                id: move cid
-                                kind: .SameIdConflict
-                                local_card_id: lc.id.clone()
-                                server_card_id: rc.id.clone()
-                                local_card: .Some(move lc_dto)
-                                server_card: .Some(rc.clone())
-                                server_image_filename: move prev_fname
-                                detected_at_ns: now_ns
-                                reason: "Edited on both this device and the server."
-                            }
-                            store.with { mut st => st.upsert_sync_conflict(rec.clone())? }?
-                            conflicts.push(move rec)
-                            summary.new_conflicts += 1
-                        }
-                    }
-                }
-                continue
-            }
-
-            // Check if locally deleted while server updated it
-            if meta_map.lookup(rc.id) is .Some(dm) && dm.local_deleted {
-                if rc.revision <= dm.base_revision {
-                    continue
-                }
-                match policy {
-                    .ServerLeads => {
-                        store.with { mut st => st.apply_remote_card(rc.clone(), img_opt.clone())? }?
-                        summary.pulled_upserts += 1
-                        summary.library_changed = true
-                    }
-                    .ClientLeads => {
-                        let next_m = dm.clone()
-                        next_m.force_push = true
-                        store.with { mut st => st.upsert_sync_card_meta(next_m.clone())? }?
-                        meta_map.insert(rc.id.clone(), move next_m)
-                    }
-                    .UserTriage => {
-                        let cid = conflict_id_for(rc.id, rc.id)
-                        let prev_fname = save_conflict_preview_image(store, cid, rc.image_extension, img_opt)
-                        let rec = loyaltybase_core.SyncConflictRecord {
-                            id: move cid
-                            kind: .EditDeleteConflict
-                            local_card_id: rc.id.clone()
-                            server_card_id: rc.id.clone()
-                            local_card: .None
-                            server_card: .Some(rc.clone())
-                            server_image_filename: move prev_fname
-                            detected_at_ns: now_ns
-                            reason: "Deleted on this device, but edited on the server."
-                        }
-                        store.with { mut st => st.upsert_sync_conflict(rec.clone())? }?
-                        conflicts.push(move rec)
-                        summary.new_conflicts += 1
-                    }
-                }
-                continue
-            }
-
-            // Check for cross-ID duplicate against any existing local card
-            let dup_local: Option<loyaltybase_core.StoredCard> = .None
-            for lc in local_cards {
-                if lc.id == rc.id { continue }
-                if meta_map.lookup(lc.id) is .Some(lm) {
-                    if lm.triage_keep_both_with.contains(rc.id) { continue }
-                }
-                if loyaltybase_core.cards_are_duplicate_candidates(lc.sync_dto(), rc) {
-                    dup_local = .Some(lc.clone())
-                    break
-                }
-            }
-
-            if dup_local is .Some(lc) {
-                let lc_dto = lc.sync_dto()
-                if loyaltybase_core.cards_have_same_content(lc_dto, rc) {
-                    // Identical duplicate: adopt server card silently and drop local duplicate ID
-                    store.with { mut st =>
-                        st.apply_remote_tombstone(lc.id, 0, 0)?
-                        st.apply_remote_card(rc.clone(), img_opt.clone())?
-                    }?
-                    summary.pulled_upserts += 1
-                    summary.library_changed = true
-                } else {
-                    match policy {
-                        .ServerLeads => {
-                            store.with { mut st =>
-                                st.apply_remote_tombstone(lc.id, 0, 0)?
-                                st.apply_remote_card(rc.clone(), img_opt.clone())?
-                            }?
-                            summary.pulled_upserts += 1
-                            summary.library_changed = true
-                        }
-                        .ClientLeads => {
-                            let next_m = match meta_map.lookup(lc.id) {
-                                .Some(m) => m
-                                .None => loyaltybase_core.SyncCardMeta { card_id: lc.id.clone() }
-                            }
-                            next_m.local_dirty = true
-                            next_m.force_push = true
-                            next_m.replaces_duplicate_id = .Some(rc.id.clone())
-                            store.with { mut st => st.upsert_sync_card_meta(next_m.clone())? }?
-                            meta_map.insert(lc.id.clone(), move next_m)
-                        }
-                        .UserTriage => {
-                            let cid = conflict_id_for(lc.id, rc.id)
-                            let prev_fname = save_conflict_preview_image(store, cid, rc.image_extension, img_opt)
-                            let rec = loyaltybase_core.SyncConflictRecord {
-                                id: move cid
-                                kind: .DuplicateCard
-                                local_card_id: lc.id.clone()
-                                server_card_id: rc.id.clone()
-                                local_card: .Some(move lc_dto)
-                                server_card: .Some(rc.clone())
-                                server_image_filename: move prev_fname
-                                detected_at_ns: now_ns
-                                reason: "Duplicate loyalty card exists on both this device and the server."
-                            }
-                            store.with { mut st => st.upsert_sync_conflict(rec.clone())? }?
-                            conflicts.push(move rec)
-                            summary.new_conflicts += 1
-                        }
-                    }
-                }
-            } else {
-                // Brand new card from server
-                store.with { mut st => st.apply_remote_card(rc.clone(), img_opt.clone())? }?
-                summary.pulled_upserts += 1
-                summary.library_changed = true
-            }
-        }
-
-        // 5b. Process pulled tombstones
-        for tomb in changes.deleted {
-            if local_by_id.lookup(tomb.id) is .Some(lc) {
-                let meta_opt = meta_map.lookup(tomb.id)
-                let is_dirty = match meta_opt {
-                    .Some(m) => m.local_dirty
-                    .None => false
-                }
-                if !is_dirty {
-                    store.with { mut st => st.apply_remote_tombstone(tomb.id, tomb.deleted_at_ns, tomb.revision)? }?
-                    summary.pulled_deletes += 1
-                    summary.library_changed = true
-                } else {
-                    match policy {
-                        .ServerLeads => {
-                            store.with { mut st => st.apply_remote_tombstone(tomb.id, tomb.deleted_at_ns, tomb.revision)? }?
-                            summary.pulled_deletes += 1
-                            summary.library_changed = true
-                        }
-                        .ClientLeads => {
-                            let next_m = match meta_opt {
-                                .Some(m) => m
-                                .None => loyaltybase_core.SyncCardMeta { card_id: tomb.id.clone() }
-                            }
-                            next_m.local_dirty = true
-                            next_m.force_push = true
-                            store.with { mut st => st.upsert_sync_card_meta(next_m.clone())? }?
-                            meta_map.insert(tomb.id.clone(), move next_m)
-                        }
-                        .UserTriage => {
-                            let cid = conflict_id_for(lc.id, tomb.id)
-                            let rec = loyaltybase_core.SyncConflictRecord {
-                                id: move cid
-                                kind: .EditDeleteConflict
-                                local_card_id: lc.id.clone()
-                                server_card_id: tomb.id.clone()
-                                local_card: .Some(lc.sync_dto())
-                                server_card: .None
-                                server_image_filename: ""
-                                detected_at_ns: now_ns
-                                reason: "Edited on this device, but deleted on the server."
-                            }
-                            store.with { mut st => st.upsert_sync_conflict(rec.clone())? }?
-                            conflicts.push(move rec)
-                            summary.new_conflicts += 1
-                        }
-                    }
-                }
-            } else {
-                // Already absent locally; clear any pending local_deleted meta
-                store.with { mut st => st.delete_sync_card_meta(tomb.id)? }?
-            }
-        }
-        Result.Ok(())
-    } catch {
-        ce => Result.Err(move ce)
-    }
-    if reconcile_res is .Err(_) {
-        fail .Storage { message: "Could not reconcile pulled sync changes." }
-    }
+    reconcile_pulled_changes(
+        store,
+        changes,
+        dl_images,
+        policy,
+        local_server_id,
+        profile.server_id,
+        is_mutual_peer,
+        now_ns,
+        mut summary
+    )?
 
     // 6. Collect dirty local upserts & deletes (excluding cards blocked in User Triage) and push!
     let prep_push_res: Result<(Vec<loyaltybase_core.SyncCardUpsertDto>, Vec<loyaltybase_core.SyncCardDeleteDto>, Vec<(str, str, Vec<u8>)>), loyaltybase_core.CardStoreError> = try {
@@ -809,21 +985,40 @@ pub fn run_bidirectional_sync_once(
 
         let active_conflicts = store.with { mut st => st.pending_sync_conflicts()? }?
         let metas = store.with { mut st => st.sync_card_metas()? }?
+        let auto_force = !is_mutual_peer && policy == .ClientLeads
         for m in metas {
             if card_is_in_conflicts(active_conflicts.view_of(), m.card_id) {
                 continue
             }
             if m.local_deleted {
+                let tomb_opt = store.with { mut st => st.tombstone_by_id(m.card_id)? }?
+                let (d_orig, d_lamp, d_hops) = match move tomb_opt {
+                    .Some(t) => (
+                        if t.origin_server_id.trim().is_empty() { local_server_id.clone() } else { t.origin_server_id },
+                        t.origin_lamport,
+                        if t.origin_hops.is_empty() { loyaltybase_core.append_origin_hop([], local_server_id) } else { t.origin_hops }
+                    )
+                    .None => (local_server_id.clone(), 0i64, loyaltybase_core.append_origin_hop([], local_server_id))
+                }
                 deletes.push(loyaltybase_core.SyncCardDeleteDto {
                     id: m.card_id.clone()
                     deleted_at_ns: if m.local_deleted_at_ns > 0 { m.local_deleted_at_ns } else { now_ns }
                     base_revision: m.base_revision
-                    force: m.force_push || policy == .ClientLeads
+                    force: m.force_push || auto_force
+                    origin_server_id: move d_orig
+                    origin_lamport: d_lamp
+                    origin_hops: move d_hops
                 })
             } else if m.local_dirty {
                 let card_opt = store.with { mut st => st.card_by_id(m.card_id)? }?
                 if card_opt is .Some(card) {
                     let dto = card.sync_dto()
+                    if dto.origin_server_id.trim().is_empty() {
+                        dto.origin_server_id = local_server_id.clone()
+                    }
+                    if dto.origin_hops.is_empty() {
+                        dto.origin_hops = loyaltybase_core.append_origin_hop([], local_server_id)
+                    }
                     let sha = std.text.ascii_lower_str(dto.image_sha256.trim())
                     if sha.len() == 64 && seen_shas.insert(sha.clone()) {
                         let path = store.with { mut st => st.image_path(card.image_filename) }
@@ -835,7 +1030,7 @@ pub fn run_bidirectional_sync_once(
                     upserts.push(loyaltybase_core.SyncCardUpsertDto {
                         card: move dto
                         base_revision: m.base_revision
-                        force: m.force_push || policy == .ClientLeads
+                        force: m.force_push || auto_force
                         replaces_duplicate_id: m.replaces_duplicate_id.clone()
                         keep_both_with_ids: m.triage_keep_both_with.clone()
                     })
@@ -911,7 +1106,7 @@ pub fn run_bidirectional_sync_once(
             }
         }
 
-        commit_push_response(store, push_resp, cf_imgs, policy, now_ns, mut summary)?
+        commit_push_response(store, push_resp, cf_imgs, policy, is_mutual_peer, profile.server_id, now_ns, mut summary)?
     }
 
     // 7. Persist updated client sync cursor
@@ -932,6 +1127,8 @@ priv fn commit_push_response(
     push_resp: loyaltybase_core.SyncPushResponseDto,
     cf_imgs: Map<str, Vec<u8>>,
     policy: loyaltybase_core.DuplicateResolutionPolicy,
+    is_mutual_peer: bool,
+    upstream_server_id: str,
     now_ns: i64,
     mut summary: SyncCycleSummary
 ) needs { std.sys.Fs } fails { SyncClientError } {
@@ -940,7 +1137,8 @@ priv fn commit_push_response(
             for acc in push_resp.accepted {
                 let exists_local = st.card_by_id(acc.local_card_id)? is .Some(_)
                 if exists_local {
-                    st.remap_local_card_id(acc.local_card_id, acc.canonical_card_id, acc.revision)?
+                    let lrev_opt = st.remap_local_card_id(acc.local_card_id, acc.canonical_card_id, acc.revision)?
+                    summary.local_server_revision = bump_opt_max(summary.local_server_revision, lrev_opt)
                     if acc.local_card_id != acc.canonical_card_id {
                         summary.library_changed = true
                     }
@@ -950,20 +1148,30 @@ priv fn commit_push_response(
                 summary.pushed_accepted += 1
             }
 
+            let auto_adopt_server = policy == .ServerLeads || (is_mutual_peer && policy != .UserTriage)
             for cf in push_resp.conflicts {
+                if cf.kind == .StormOscillationFreeze {
+                    let fid = if !cf.server_card_id.trim().is_empty() { cf.server_card_id.trim() } else { cf.local_card_id.trim() }
+                    if !fid.is_empty() && !summary.frozen_card_ids.contains(fid) {
+                        summary.frozen_card_ids.push(move fid)
+                    }
+                }
                 let img_opt: Option<Vec<u8>> = if cf.server_card is .Some(sc) {
                     cf_imgs.lookup(std.text.ascii_lower_str(sc.image_sha256.trim()))
                 } else {
                     .None
                 }
-                if policy == .ServerLeads && cf.kind != .StormOscillationFreeze {
+                if auto_adopt_server && cf.kind != .StormOscillationFreeze {
                     if cf.server_card is .Some(sc) {
                         if !cf.local_card_id.is_empty() && cf.local_card_id != sc.id {
-                            st.apply_remote_tombstone(cf.local_card_id, 0, 0)?
+                            let tr = st.apply_remote_tombstone(cf.local_card_id, now_ns, 0, sc.origin_server_id.clone(), sc.origin_lamport, sc.origin_hops.clone())?
+                            summary.local_server_revision = bump_opt_max(summary.local_server_revision, tr)
                         }
-                        st.apply_remote_card(sc.clone(), img_opt.clone())?
+                        let lrev = st.apply_remote_card(sc.clone(), img_opt.clone(), upstream_server_id)?
+                        summary.local_server_revision = bump_opt_rev(summary.local_server_revision, lrev)
                     } else if cf.server_deleted && !cf.local_card_id.is_empty() {
-                        st.apply_remote_tombstone(cf.local_card_id, now_ns, push_resp.latest_revision)?
+                        let tr = st.apply_remote_tombstone(cf.local_card_id, now_ns, push_resp.latest_revision, upstream_server_id.clone(), 0, [])?
+                        summary.local_server_revision = bump_opt_max(summary.local_server_revision, tr)
                     }
                     summary.library_changed = true
                 } else {
@@ -1052,11 +1260,11 @@ pub fn resolve_sync_conflict(
             store.with { mut st =>
                 if rec.server_card is .Some(sc) {
                     if !rec.local_card_id.is_empty() && rec.local_card_id != sc.id {
-                        st.apply_remote_tombstone(rec.local_card_id, 0, 0)?
+                        let _ = st.apply_remote_tombstone(rec.local_card_id, now_ns, 0, sc.origin_server_id.clone(), sc.origin_lamport, sc.origin_hops.clone())?
                     }
-                    st.apply_remote_card(sc, preview_bytes.clone())?
+                    let _ = st.apply_remote_card(sc, preview_bytes.clone())?
                 } else if !rec.local_card_id.is_empty() {
-                    st.apply_remote_tombstone(rec.local_card_id, now_ns, 0)?
+                    let _ = st.apply_remote_tombstone(rec.local_card_id, now_ns, 0)?
                 }
                 st.remove_sync_conflict(rec.id)?
             }?
@@ -1123,7 +1331,7 @@ pub fn resolve_sync_conflict(
                                     }
                                     st.upsert_sync_card_meta(new_meta)?
 
-                                    st.apply_remote_card(sc.clone(), preview_bytes.clone())?
+                                    let _ = st.apply_remote_card(sc.clone(), preview_bytes.clone())?
                                     let srv_meta = match st.sync_card_meta_by_id(sc.id)? {
                                         .Some(m) => m
                                         .None => loyaltybase_core.SyncCardMeta { card_id: sc.id.clone() }
@@ -1136,7 +1344,7 @@ pub fn resolve_sync_conflict(
                             }
                         } else {
                             // Cross-ID duplicate: apply server card locally AND keep local card dirty with keep_both link
-                            st.apply_remote_card(sc.clone(), preview_bytes.clone())?
+                            let _ = st.apply_remote_card(sc.clone(), preview_bytes.clone())?
                             let srv_meta = match st.sync_card_meta_by_id(sc.id)? {
                                 .Some(m) => m
                                 .None => loyaltybase_core.SyncCardMeta { card_id: sc.id.clone() }
@@ -1170,7 +1378,7 @@ pub fn resolve_sync_conflict(
                         st.upsert_sync_card_meta(loc_meta)?
                     }
                     (.None, .Some(sc)) => {
-                        st.apply_remote_card(sc, preview_bytes.clone())?
+                        let _ = st.apply_remote_card(sc, preview_bytes.clone())?
                     }
                     (.None, .None) => ()
                 }
@@ -1212,6 +1420,9 @@ pub enum ClientSupervisorCommand {
 
 pub linear struct SyncClientSupervisor {
     pub store: SharedCardStore
+    priv broadcaster: Option<SyncEventBroadcaster>
+    priv storm: Option<UpdateStormController>
+    priv unified_proxy: Option<UnifiedProxyEndpoint>
     priv state: std.sync.Shared<std.sync.Mutex<ClientSupervisorSharedState>>
     priv stop_run: std.sync.Shared<std.sync.Atomic<bool>>
     priv sync_requested: std.sync.Shared<std.sync.Atomic<bool>>
@@ -1227,6 +1438,44 @@ pub fn SyncClientSupervisor.new(store: SharedCardStore, wake_fd: i32 = -1) -> Sy
     let sink = ch.sink()
     SyncClientSupervisor {
         store: store.share()
+        broadcaster: .None
+        storm: .None
+        unified_proxy: .None
+        state: std.sync.Shared.new_mutex(ClientSupervisorSharedState {
+            status: .Stopped
+            last_error: .None
+            policy: .ServerLeads
+            device_token: .None
+            newly_paired_token: .None
+            token_revoked: false
+            child_pid: 0
+            recommended_interval_ms: 400
+            backoff_until_ns: 0
+        })
+        stop_run: std.sync.Shared.new_atomic<bool>(false)
+        sync_requested: std.sync.Shared.new_atomic<bool>(false)
+        library_changed: std.sync.Shared.new_atomic<bool>(false)
+        pending_pair_uri: std.sync.Shared.new_mutex(Option.None)
+        cmd_sink: move sink
+        cmd_rx: std.sync.Shared.new_mutex(Option.Some(move ch))
+        wake_fd
+    }
+}
+
+pub fn SyncClientSupervisor.new_dual(
+    store: SharedCardStore,
+    broadcaster: SyncEventBroadcaster,
+    storm: UpdateStormController,
+    unified_proxy: UnifiedProxyEndpoint,
+    wake_fd: i32 = -1
+) -> SyncClientSupervisor {
+    let ch = std.sync.Channel.new<ClientSupervisorCommand>(32)
+    let sink = ch.sink()
+    SyncClientSupervisor {
+        store: store.share()
+        broadcaster: .Some(broadcaster.share())
+        storm: .Some(storm.share())
+        unified_proxy: .Some(unified_proxy.share())
         state: std.sync.Shared.new_mutex(ClientSupervisorSharedState {
             status: .Stopped
             last_error: .None
@@ -1249,8 +1498,23 @@ pub fn SyncClientSupervisor.new(store: SharedCardStore, wake_fd: i32 = -1) -> Sy
 }
 
 pub fn SyncClientSupervisor.share(sup: SyncClientSupervisor) -> SyncClientSupervisor {
+    let bc: Option<SyncEventBroadcaster> = match sup.broadcaster {
+        .Some(b) => .Some(b.share())
+        .None => .None
+    }
+    let st_ctrl: Option<UpdateStormController> = match sup.storm {
+        .Some(s) => .Some(s.share())
+        .None => .None
+    }
+    let up: Option<UnifiedProxyEndpoint> = match sup.unified_proxy {
+        .Some(u) => .Some(u.share())
+        .None => .None
+    }
     SyncClientSupervisor {
         store: sup.store.share()
+        broadcaster: move bc
+        storm: move st_ctrl
+        unified_proxy: move up
         state: sup.state.share()
         stop_run: sup.stop_run.share()
         sync_requested: sup.sync_requested.share()
@@ -1263,8 +1527,20 @@ pub fn SyncClientSupervisor.share(sup: SyncClientSupervisor) -> SyncClientSuperv
 }
 
 pub fn SyncClientSupervisor.release(move sup: SyncClientSupervisor) needs { std.sys.Fs } {
-    let SyncClientSupervisor { store, state, stop_run, sync_requested, library_changed, pending_pair_uri, cmd_sink, cmd_rx, wake_fd: _ } = move sup
+    let SyncClientSupervisor { store, broadcaster, storm, unified_proxy, state, stop_run, sync_requested, library_changed, pending_pair_uri, cmd_sink, cmd_rx, wake_fd: _ } = move sup
     store.release()
+    match move broadcaster {
+        .Some(b) => b.release()
+        .None => ()
+    }
+    match move storm {
+        .Some(s) => s.release()
+        .None => ()
+    }
+    match move unified_proxy {
+        .Some(u) => u.release()
+        .None => ()
+    }
     std.sync.Shared.release_mutex(move state)
     std.sync.Shared.release_atomic(move stop_run)
     std.sync.Shared.release_atomic(move sync_requested)
@@ -1414,6 +1690,24 @@ priv fn perform_pending_pair_if_any(
     let uri_opt = std.sync.Shared.with_mutex(sup.pending_pair_uri) { mut p => std.mem.replace(mut p, .None) }
     let .Some(uri) = move uri_opt else { return false }
 
+    // Hard self-loop guard: never allow pairing this instance with itself
+    let local_id_res: Result<str, loyaltybase_core.CardStoreError> = try {
+        Result.Ok(sup.store.with { mut st => st.server_id()? }?)
+    } catch { e => Result.Err(move e) }
+    let local_srv_id = match move local_id_res {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+    if !local_srv_id.trim().is_empty() && std.text.ascii_upper_str(uri.server_id.trim()) == std.text.ascii_upper_str(local_srv_id.trim()) {
+        set_client_status(
+            sup.state,
+            .SelfLoopRejected,
+            .Some("Cannot pair this LoyaltyBase instance with itself."),
+            sup.wake_fd
+        )
+        return false
+    }
+
     set_client_status(sup.state, .Pairing, .None, sup.wake_fd)
     let transport = build_client_transport(config, edge_secret, uri.server_url)
     let claim_res: Result<loyaltybase_core.PairClaimResponseDto, SyncClientError> = try {
@@ -1422,6 +1716,15 @@ priv fn perform_pending_pair_if_any(
 
     match move claim_res {
         .Ok(claimed) => {
+            if !local_srv_id.trim().is_empty() && std.text.ascii_upper_str(claimed.server_id.trim()) == std.text.ascii_upper_str(local_srv_id.trim()) {
+                set_client_status(
+                    sup.state,
+                    .SelfLoopRejected,
+                    .Some("Cannot pair this LoyaltyBase instance with itself."),
+                    sup.wake_fd
+                )
+                return false
+            }
             let prof = loyaltybase_core.ClientSyncProfile {
                 server_url: uri.server_url.clone()
                 server_id: claimed.server_id.clone()
@@ -1448,6 +1751,10 @@ priv fn perform_pending_pair_if_any(
         }
         .Err(.ServerMismatch) => {
             set_client_status(sup.state, .ServerMismatch, .Some("Server fingerprint mismatch."), sup.wake_fd)
+            false
+        }
+        .Err(.SelfLoopRejected) => {
+            set_client_status(sup.state, .SelfLoopRejected, .Some("Cannot pair this LoyaltyBase instance with itself."), sup.wake_fd)
             false
         }
         .Err(.Protocol { message }) | .Err(.Transport { message }) => {
@@ -1496,16 +1803,39 @@ priv fn execute_client_sync_turn(
 
     match move sync_res {
         .Ok(sum) => {
+            let done_ns = std.sys.Clock.wall().ns
             std.sync.Shared.with_mutex(sup.state) { mut st =>
                 st.recommended_interval_ms = if sum.storm.recommended_min_interval_ms < 400 { 400i64 } else { sum.storm.recommended_min_interval_ms }
                 st.backoff_until_ns = 0
+            }
+            if sup.storm is .Some(st_ctrl) {
+                for _ in 0..sum.cycle_drops {
+                    st_ctrl.record_cycle_drop()
+                }
+                for fid in sum.frozen_card_ids {
+                    st_ctrl.freeze_card_externally(fid, 15_000_000_000, done_ns)
+                }
+                if sum.storm.recommended_min_interval_ms > 400 {
+                    st_ctrl.apply_upstream_backpressure(sum.storm.recommended_min_interval_ms, 10_000_000_000, done_ns)
+                }
+                // Rebroadcast locally-allocated server revision to downstream SSE clients (e.g., iOS or Desktop C)
+                if sum.local_server_revision is .Some(local_rev) {
+                    if sup.broadcaster is .Some(bc) {
+                        dispatch_storm_revision_broadcast(st_ctrl, bc, local_rev, .None, done_ns)
+                    }
+                }
             }
             if sum.library_changed || sum.new_conflicts > 0 {
                 std.sync.Shared.with(sup.library_changed) { a => a.store(true, .Release) }
             }
             set_client_status(
                 sup.state,
-                .Online { last_synced_ns: std.sys.Clock.wall().ns, revision: sum.latest_revision, storm_state: sum.storm.state },
+                .Online {
+                    last_synced_ns: done_ns
+                    revision: sum.latest_revision
+                    storm_state: sum.storm.state
+                    is_mutual_peer: sum.is_mutual_peer
+                },
                 .None,
                 sup.wake_fd
             )
@@ -1523,11 +1853,18 @@ priv fn execute_client_sync_turn(
         .Err(.ServerMismatch) => {
             set_client_status(sup.state, .ServerMismatch, .Some("Connected server ID does not match paired server."), sup.wake_fd)
         }
+        .Err(.SelfLoopRejected) => {
+            set_client_status(sup.state, .SelfLoopRejected, .Some("Cannot sync this LoyaltyBase instance with itself."), sup.wake_fd)
+        }
         .Err(.StormBackoff { storm, message }) => {
             let wait_ms = if storm.retry_after_ms < 1_000 { 2_000i64 } else { storm.retry_after_ms }
+            let now2 = std.sys.Clock.wall().ns
             std.sync.Shared.with_mutex(sup.state) { mut st =>
-                st.backoff_until_ns = std.sys.Clock.wall().ns + wait_ms * 1_000_000
+                st.backoff_until_ns = now2 + wait_ms * 1_000_000
                 st.recommended_interval_ms = if storm.recommended_min_interval_ms > wait_ms { storm.recommended_min_interval_ms } else { wait_ms }
+            }
+            if sup.storm is .Some(st_ctrl) {
+                st_ctrl.apply_upstream_backpressure(wait_ms, wait_ms * 1_000_000, now2)
             }
             set_client_status(sup.state, .StormBackoff { retry_after_ms: wait_ms, storm_state: storm.state, message: message.clone() }, .Some(move message), sup.wake_fd)
         }
@@ -1545,6 +1882,13 @@ priv struct SseSessionTarget {
     server_url: str
     token: str
     device_id: str
+}
+
+priv fn unified_proxy_still_valid(sup: SyncClientSupervisor, config: SyncClientConfig, expected_secret: str) -> bool {
+    if !config.use_unified_proxy { return true }
+    let .Some(up) = sup.unified_proxy else { return false }
+    let snap = up.snapshot()
+    snap.active && snap.client_ready && snap.edge_secret == expected_secret && snap.proxy_socket_path == config.proxy_socket_path
 }
 
 priv fn poll_sse_session_until_interrupt(
@@ -1580,7 +1924,18 @@ priv fn poll_sse_session_until_interrupt(
     let current_event = ""
 
     while !is_flag_set(sup.stop_run) {
+        if !unified_proxy_still_valid(sup, config, target.edge_secret) {
+            return
+        }
         if (std.sync.Shared.with(sup.sync_requested) { a => a.swap(false, .AcqRel) }) {
+            // In dual mode, apply a 350ms push debounce window so bursts of local/downstream edits batch together
+            if config.use_unified_proxy {
+                let _ = std.os.term_poll(-1, 0, 350)
+                let _ = std.sync.Shared.with(sup.sync_requested) { a => a.swap(false, .AcqRel) }
+                if is_flag_set(sup.stop_run) || !unified_proxy_still_valid(sup, config, target.edge_secret) {
+                    return
+                }
+            }
             let _ = perform_pending_pair_if_any(sup, config, target.edge_secret)
             execute_client_sync_turn(sup, config, target.edge_secret)
             // Check if token was cleared/unpaired
@@ -1701,6 +2056,9 @@ priv fn run_client_sync_session_loop(
     edge_secret: str
 ) needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.Client } {
     while !is_flag_set(sup.stop_run) {
+        if !unified_proxy_still_valid(sup, config, edge_secret) {
+            break
+        }
         let _ = perform_pending_pair_if_any(sup, config, edge_secret)
 
         let tok_opt = std.sync.Shared.with_mutex(sup.state) { mut st => st.device_token.clone() }
@@ -1715,7 +2073,7 @@ priv fn run_client_sync_session_loop(
         match (move tok_opt, move prof_opt) {
             (.Some(token), .Some(prof)) => {
                 execute_client_sync_turn(sup, config, edge_secret)
-                if is_flag_set(sup.stop_run) { break }
+                if is_flag_set(sup.stop_run) || !unified_proxy_still_valid(sup, config, edge_secret) { break }
                 let still_has = std.sync.Shared.with_mutex(sup.state) { mut st => st.device_token is .Some(_) }
                 if still_has {
                     poll_sse_session_until_interrupt(sup, config, SseSessionTarget {
@@ -1725,13 +2083,13 @@ priv fn run_client_sync_session_loop(
                         device_id: prof.device_id
                     })
                 }
-                if !is_flag_set(sup.stop_run) {
+                if !is_flag_set(sup.stop_run) && unified_proxy_still_valid(sup, config, edge_secret) {
                     let _ = try { std.tasks.sleep(std.time.millis(500))? } catch { std.tasks.Cancelled { .. } => break }
                 }
             }
             _ => {
                 let cur_st = sup.status()
-                if !(cur_st is .Unpaired) && !(cur_st is .DeviceRevoked) && !(cur_st is .Failed { .. }) && !(cur_st is .ServerMismatch) {
+                if !(cur_st is .Unpaired) && !(cur_st is .DeviceRevoked) && !(cur_st is .Failed { .. }) && !(cur_st is .ServerMismatch) && !(cur_st is .SelfLoopRejected) {
                     set_client_status(sup.state, .Unpaired, .None, sup.wake_fd)
                 }
                 let _ = try { std.tasks.sleep(std.time.millis(250))? } catch { std.tasks.Cancelled { .. } => break }
@@ -1748,6 +2106,31 @@ priv fn run_configured_client(
 
     if config.use_system_tailscale {
         run_client_sync_session_loop(sup, config, "")
+        return
+    }
+
+    if config.use_unified_proxy {
+        let .Some(uproxy) = sup.unified_proxy else {
+            set_client_status(sup.state, .Failed { message: "Unified Tailscale proxy handle is not configured." }, .Some("Unified Tailscale proxy handle is not configured."), sup.wake_fd)
+            return
+        }
+        while !is_flag_set(sup.stop_run) {
+            let snap = uproxy.snapshot()
+            if !snap.active || !snap.client_ready || snap.proxy_socket_path.is_empty() {
+                let cur_st = sup.status()
+                if !(cur_st is .StartingTailscale) {
+                    set_client_status(sup.state, .StartingTailscale, .None, sup.wake_fd)
+                }
+                let _ = try { std.tasks.sleep(std.time.millis(150))? } catch { std.tasks.Cancelled { .. } => break }
+                continue
+            }
+            let eff_cfg = config.clone()
+            eff_cfg.proxy_socket_path = snap.proxy_socket_path.clone()
+            run_client_sync_session_loop(sup, eff_cfg, snap.edge_secret)
+            if !is_flag_set(sup.stop_run) {
+                let _ = try { std.tasks.sleep(std.time.millis(200))? } catch { std.tasks.Cancelled { .. } => break }
+            }
+        }
         return
     }
 

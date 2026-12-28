@@ -60,8 +60,8 @@ priv fn draw_settings_contents(s: AppState, as_modal: bool, mut v: ui.View<Msg>)
                 v.col("so_modal", ui.Box { w: .Fixed { pt: 380.0 }, h: .Hug, gap: 12.0, style: m }) { mut v =>
                     let hs = style_heading(mut v, theme)
                     let ss = style_secondary(mut v, theme)
-                    draw_wrapped_text(mut v, "so_t", "Sign out LoyaltyBase Server from Tailscale?", hs)
-                    draw_wrapped_text(mut v, "so_d", "This disconnects the built-in Tailscale server node and clears the locked owner login.", ss)
+                    draw_wrapped_text(mut v, "so_t", "Sign out LoyaltyBase from Tailscale?", hs)
+                    draw_wrapped_text(mut v, "so_d", "This disconnects the unified built-in Tailscale node, turns off Tailscale Server and Client modes, and clears the saved auth key.", ss)
                     v.row("so_b", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }) { mut v =>
                         ui.kit.button(mut v, "so_no", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsCancelSignOut)
                         ui.kit.button(mut v, "so_yes", "Sign Out", ui.kit.ButtonStyle { kind: .Danger }, theme, Msg.SettingsConfirmSignOut)
@@ -353,165 +353,61 @@ priv fn draw_google_ai_settings(s: AppState, theme: ui.tokens.Theme, mut v: ui.V
 }
 
 priv fn draw_remote_access_settings(s: AppState, theme: ui.tokens.Theme, mut v: ui.View<Msg>) {
-    let mode_pnl = style_panel(mut v, theme)
-    v.col("ra_mode_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: mode_pnl }) { mut v =>
-        let hs = style_heading(mut v, theme)
-        let ss = style_secondary(mut v, theme)
-        v.text("ra_mode_hdr", "Tailscale Remote Access Mode", hs)
-        ui.kit.segments(
-            mut v,
-            "ra_mode_seg",
-            ["Off", "Tailscale Server", "Tailscale Client"],
-            s.prefs.remote_access_mode.segment_index(),
-            420.0,
-            theme
-        ) { idx =>
-            Msg.SettingsSelectRemoteMode { mode: RemoteAccessMode.from_segment_index(idx) }
-        }
-        let mode_desc = match s.prefs.remote_access_mode {
-            .Off => "Local-only library. Choose Tailscale Server to host cards for iOS and other desktops, or Tailscale Client to sync bi-directionally with an existing LoyaltyBase Server."
-            .Server => "Hosts your card library over a private built-in Tailscale HTTPS node with bi-directional sync and update storm protection."
-            .Client => "Connects to a LoyaltyBase Tailscale Server for live bi-directional sync with configurable duplicate card resolution."
-        }
-        draw_wrapped_text(mut v, "ra_mode_desc", mode_desc, ss)
-    }
-
-    match s.prefs.remote_access_mode {
-        .Off => ()
-        .Server => draw_tailscale_server_settings(s, theme, mut v)
-        .Client => draw_tailscale_client_settings(s, theme, mut v)
-    }
-}
-
-priv fn draw_tailscale_server_settings(s: AppState, theme: ui.tokens.Theme, mut v: ui.View<Msg>) {
     let st = s.settings
-    let pnl = style_panel(mut v, theme)
-    v.col("ts_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: pnl }) { mut v =>
+    let server_on = s.prefs.tailscale_server_enabled
+    let client_on = s.prefs.tailscale_client_enabled
+    let both_on = server_on && client_on
+
+    // 1. Unified Tailscale Node Card
+    let node_pnl = style_panel(mut v, theme)
+    v.col("ra_node_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: node_pnl }) { mut v =>
         let hs = style_heading(mut v, theme)
         let ss = style_secondary(mut v, theme)
-        let ms = style_mono(mut v, theme)
-        v.text("ts_hdr", "Tailscale Server", hs)
-        draw_wrapped_text(mut v, "ts_desc", "Runs a private built-in Tailscale node inside LoyaltyBase. Keeps serving even when you close the main window.", ss)
-
-        match s.edge_status {
-            .Stopped => v.text("es_stop", "Status: Stopped", ss)
-            .Starting => v.text("es_start", "Status: Starting built-in Tailscale node…", ss)
-            .NeedsLogin { auth_url } => {
-                v.row("es_login", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    let ws = style_warn(mut v, theme)
-                    v.text("es_ltxt", "Tailscale sign-in required", ws)
-                    ui.kit.button(mut v, "es_open_login", "Open Tailscale Sign-In…", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.SettingsOpenUrl { url: auth_url.clone() })
-                }
-            }
-            .HttpsDisabled { message, .. } => {
-                v.col("es_https", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    let ws = style_warn(mut v, theme)
-                    draw_wrapped_text(mut v, "es_htxt", message, ws)
-                    v.row("es_hbtns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                        ui.kit.button(mut v, "es_dns", "Open Tailscale DNS Settings…", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsOpenUrl { url: "https://login.tailscale.com/admin/dns" })
-                        ui.kit.button(mut v, "es_hretry", "Retry", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsRestartServer)
-                    }
-                }
-            }
-            .Running { info } => {
-                v.col("es_run", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    v.row("es_rrow", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                        let ok = style_ok(mut v, theme)
-                        v.text("es_ok", "Online", ok)
-                        v.spacer("es_sp", .Fill, .Fixed { pt: 1.0 })
-                        ui.kit.button(mut v, "es_pair", "Pair Device…", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.OpenPairDevice)
-                    }
-                    if info.base_url() is .Some(u) {
-                        v.text("es_url", u, ms)
-                    }
-                    if !info.owner_login.is_empty() {
-                        v.text("es_owner", "Owner account: ${info.owner_login}", ss)
-                    }
-                }
-            }
-            .HelperMissing { message } => {
-                let ds = style_danger(mut v, theme)
-                draw_wrapped_text(mut v, "es_miss", message, ds)
-            }
-            .Failed { message } => {
-                v.col("es_fail", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                    let ds = style_danger(mut v, theme)
-                    draw_wrapped_text(mut v, "es_fmsg", message, ds)
-                    ui.kit.button(mut v, "es_retry", "Retry", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsRestartServer)
-                }
+        v.row("ra_node_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("ra_node_hdr", "Tailscale Node", hs)
+            v.spacer("ra_node_sp", .Fill, .Fixed { pt: 1.0 })
+            if both_on {
+                ui.kit.badge(mut v, "ra_node_mode", "Unified Server + Client", .Accent, theme)
+            } else if server_on {
+                ui.kit.badge(mut v, "ra_node_mode", "Server Active", .Ok, theme)
+            } else if client_on {
+                ui.kit.badge(mut v, "ra_node_mode", "Client Active", .Ok, theme)
+            } else {
+                ui.kit.badge(mut v, "ra_node_mode", "Inactive", .Neutral, theme)
             }
         }
-
-        if std.os.macos() {
-            ui.kit.switch(mut v, "sw_menubar", "Show server status in menu bar", s.prefs.show_menu_bar_extra, Msg.SettingsToggleMenuBar, theme)
-        }
+        draw_wrapped_text(
+            mut v,
+            "ra_node_desc",
+            "One built-in Tailscale node powers both Server and Client modes simultaneously. Sign in once to host your library for other devices and sync bi-directionally with an upstream server.",
+            ss
+        )
 
         v.row("host_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
             ui.kit.field(mut v, "f_host", "Tailnet hostname", st.hostname_field, theme) { move ch => Msg.SettingsHostnameChanged { change: move ch } }
             ui.kit.button(mut v, "b_apply_host", "Apply", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsApplyRemoteConnection)
         }
-    }
 
-    // Update Storm Protection Panel
-    let spnl = style_panel(mut v, theme)
-    v.col("storm_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: spnl }) { mut v =>
-        let hs = style_heading(mut v, theme)
-        let ss = style_secondary(mut v, theme)
-        let sm = s.storm_metrics
-        v.row("storm_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-            v.text("storm_hdr", "Update Storm Resolution Protocol", hs)
-            v.spacer("storm_sp", .Fill, .Fixed { pt: 1.0 })
-            let tone = match sm.state {
-                .Normal => ui.kit.BadgeTone.Ok
-                .Coalescing => ui.kit.BadgeTone.Accent
-                .Throttled => ui.kit.BadgeTone.Warn
-                .Quarantined => ui.kit.BadgeTone.Danger
+        // Single Tailscale login prompt if either edge or client helper requires browser sign-in
+        let login_url_opt: Option<str> = match s.edge_status {
+            .NeedsLogin { auth_url } => .Some(auth_url.clone())
+            _ => match s.client_status {
+                .TailscaleLoginRequired { auth_url } => .Some(auth_url.clone())
+                _ => .None
             }
-            ui.kit.badge(mut v, "storm_badge", sm.state.display_name(), tone, theme)
         }
-        let summary_txt = "Coalesced broadcasts: ${sm.coalesced_broadcasts} · Throttled pushes: ${sm.throttled_requests} · Oscillation freezes: ${sm.oscillation_freezes} · Deduped no-ops: ${sm.deduped_noop_writes}"
-        draw_wrapped_text(mut v, "storm_stats", summary_txt, ss)
-        if sm.quarantined_clients > 0 || sm.active_frozen_cards > 0 {
-            v.row("storm_qrow", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        if login_url_opt is .Some(au) {
+            v.row("node_login_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 let ws = style_warn(mut v, theme)
-                v.text("storm_qtxt", "${sm.quarantined_clients} quarantined client(s), ${sm.active_frozen_cards} frozen card(s).", ws)
-                v.spacer("storm_qsp", .Fill, .Fixed { pt: 1.0 })
-                ui.kit.button(mut v, "storm_clear", "Clear Quarantine", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, Msg.SettingsClearStormQuarantine)
+                v.text("node_ltxt", "Tailscale sign-in required", ws)
+                ui.kit.button(mut v, "node_open_login", "Open Tailscale Sign-In…", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.SettingsOpenUrl { url: move au })
             }
+        } else if s.edge_status is .Running { info } && !info.owner_login.is_empty() {
+            v.text("node_owner", "Signed in as: ${info.owner_login}", ss)
         }
-    }
 
-    // Paired Devices Section (iOS & Desktop Clients)
-    let dpnl = style_panel(mut v, theme)
-    v.col("dev_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: dpnl }) { mut v =>
-        let hs = style_heading(mut v, theme)
-        let ss = style_secondary(mut v, theme)
-        let bs = style_body(mut v, theme)
-        v.text("dev_hdr", "Paired Devices", hs)
-        if s.paired_devices.is_empty() {
-            draw_wrapped_text(mut v, "dev_empty", "No devices paired yet. Click Pair Device… to pair an iOS device or another desktop in Tailscale Client mode.", ss)
-        } else {
-            for i in 0..s.paired_devices.len() {
-                let dev = s.paired_devices[i]
-                v.row("pdev_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    v.col("pd_info_$i", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                        v.text("pd_n_$i", "${dev.name} (${dev.platform})", bs)
-                        v.text("pd_l_$i", dev.tailscale_login, ss)
-                    }
-                    if dev.is_revoked() {
-                        ui.kit.badge(mut v, "pd_rev_$i", "Revoked", .Neutral, theme)
-                    } else {
-                        ui.kit.button(mut v, "pd_btn_$i", "Revoke", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, theme, Msg.SettingsRequestRevoke { id: dev.id.clone(), name: dev.name.clone() })
-                    }
-                }
-            }
-        }
-    }
-
-    // Advanced (Headscale & Auth Key)
-    let apnl = style_panel(mut v, theme)
-    v.col("adv_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: apnl }) { mut v =>
-        ui.kit.button(mut v, "b_adv", if st.show_advanced { "▼ Advanced (Headscale & Auth Key)" } else { "▶ Advanced (Headscale & Auth Key)" }, ui.kit.ButtonStyle { kind: .Ghost }, theme, Msg.SettingsToggleAdvanced)
+        // Unified Advanced (Headscale, Auth Key & System VPN)
+        ui.kit.button(mut v, "b_adv", if st.show_advanced { "▼ Advanced (Headscale, Auth Key & VPN)" } else { "▶ Advanced (Headscale, Auth Key & VPN)" }, ui.kit.ButtonStyle { kind: .Ghost }, theme, Msg.SettingsToggleAdvanced)
         if st.show_advanced {
             ui.kit.field(mut v, "f_ctrl", "Custom Control URL (optional, e.g. https://headscale.example.com)", st.control_url_field, theme) { move ch => Msg.SettingsControlUrlChanged { change: move ch } }
             v.row("ak_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
@@ -519,13 +415,150 @@ priv fn draw_tailscale_server_settings(s: AppState, theme: ui.tokens.Theme, mut 
                 ui.kit.button(mut v, "b_save_ak", "Save Key", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsSaveAuthKey)
             }
             if st.auth_key_status is .Some(am) {
-                let ss = style_secondary(mut v, theme)
                 v.text("ak_st", am, ss)
             }
+            ui.kit.switch(mut v, "sw_sys_ts", "Use system Tailscale VPN for outbound Client sync", s.prefs.client_use_system_tailscale, Msg.SettingsClientToggleSystemTailscale, theme)
             v.row("adv_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                ui.kit.button(mut v, "b_adv_apply", "Apply & Restart Server", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsApplyRemoteConnection)
+                ui.kit.button(mut v, "b_adv_apply", "Apply & Restart", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsApplyRemoteConnection)
                 v.spacer("adv_sp", .Fill, .Fixed { pt: 1.0 })
                 ui.kit.button(mut v, "b_signout", "Sign Out of Tailscale…", ui.kit.ButtonStyle { kind: .Danger }, theme, Msg.SettingsRequestSignOut)
+            }
+        }
+    }
+
+    // 2. Independent Tailscale Server Card
+    draw_tailscale_server_settings(s, theme, mut v)
+
+    // 3. Independent Tailscale Client Card
+    draw_tailscale_client_settings(s, theme, mut v)
+}
+
+priv fn draw_tailscale_server_settings(s: AppState, theme: ui.tokens.Theme, mut v: ui.View<Msg>) {
+    let server_on = s.prefs.tailscale_server_enabled
+    let pnl = style_panel(mut v, theme)
+    v.col("ts_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: pnl }) { mut v =>
+        let hs = style_heading(mut v, theme)
+        let ss = style_secondary(mut v, theme)
+        let ms = style_mono(mut v, theme)
+        v.row("ts_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("ts_hdr", "Tailscale Server", hs)
+            v.spacer("ts_hdr_sp", .Fill, .Fixed { pt: 1.0 })
+            ui.kit.switch(mut v, "sw_ts_server", if server_on { "Enabled" } else { "Off" }, server_on, Msg.SettingsToggleTailscaleServer, theme)
+        }
+        draw_wrapped_text(mut v, "ts_desc", "Hosts your card library over private Tailscale HTTPS for iOS and other desktops. Keeps serving even when you close the main window.", ss)
+
+        if server_on {
+            match s.edge_status {
+                .Stopped => v.text("es_stop", "Status: Stopped", ss)
+                .Starting => {
+                    v.row("es_start_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        ui.kit.spinner(mut v, "es_sp_anim", 13.0, color_accent(theme))
+                        v.text("es_start", "Status: Starting Tailscale Server…", ss)
+                    }
+                }
+                .NeedsLogin { auth_url } => {
+                    v.row("es_login", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        let ws = style_warn(mut v, theme)
+                        v.text("es_ltxt", "Tailscale sign-in required", ws)
+                        ui.kit.button(mut v, "es_open_login", "Open Tailscale Sign-In…", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.SettingsOpenUrl { url: auth_url.clone() })
+                    }
+                }
+                .HttpsDisabled { message, .. } => {
+                    v.col("es_https", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        let ws = style_warn(mut v, theme)
+                        draw_wrapped_text(mut v, "es_htxt", message, ws)
+                        v.row("es_hbtns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                            ui.kit.button(mut v, "es_dns", "Open Tailscale DNS Settings…", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsOpenUrl { url: "https://login.tailscale.com/admin/dns" })
+                            ui.kit.button(mut v, "es_hretry", "Retry", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsRestartServer)
+                        }
+                    }
+                }
+                .Running { info } => {
+                    v.col("es_run", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.row("es_rrow", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            let ok = style_ok(mut v, theme)
+                            v.text("es_ok", "Server Online", ok)
+                            v.spacer("es_sp", .Fill, .Fixed { pt: 1.0 })
+                            ui.kit.button(mut v, "es_pair", "Pair Device…", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.OpenPairDevice)
+                        }
+                        if info.base_url() is .Some(u) {
+                            v.text("es_url", u, ms)
+                        }
+                    }
+                }
+                .HelperMissing { message } => {
+                    let ds = style_danger(mut v, theme)
+                    draw_wrapped_text(mut v, "es_miss", message, ds)
+                }
+                .Failed { message } => {
+                    v.col("es_fail", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        let ds = style_danger(mut v, theme)
+                        draw_wrapped_text(mut v, "es_fmsg", message, ds)
+                        ui.kit.button(mut v, "es_retry", "Retry", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsRestartServer)
+                    }
+                }
+            }
+
+            if std.os.macos() {
+                ui.kit.switch(mut v, "sw_menubar", "Show sync status in menu bar", s.prefs.show_menu_bar_extra, Msg.SettingsToggleMenuBar, theme)
+            }
+        }
+    }
+
+    if server_on {
+        // Update Storm Protection Panel
+        let spnl = style_panel(mut v, theme)
+        v.col("storm_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: spnl }) { mut v =>
+            let hs = style_heading(mut v, theme)
+            let ss = style_secondary(mut v, theme)
+            let sm = s.storm_metrics
+            v.row("storm_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("storm_hdr", "Update Storm Resolution Protocol", hs)
+                v.spacer("storm_sp", .Fill, .Fixed { pt: 1.0 })
+                let tone = match sm.state {
+                    .Normal => ui.kit.BadgeTone.Ok
+                    .Coalescing => ui.kit.BadgeTone.Accent
+                    .Throttled => ui.kit.BadgeTone.Warn
+                    .Quarantined => ui.kit.BadgeTone.Danger
+                }
+                ui.kit.badge(mut v, "storm_badge", sm.state.display_name(), tone, theme)
+            }
+            let summary_txt = "Coalesced broadcasts: ${sm.coalesced_broadcasts} · Throttled pushes: ${sm.throttled_requests} · Oscillation freezes: ${sm.oscillation_freezes} · Deduped no-ops: ${sm.deduped_noop_writes} · Cycle drops: ${sm.cycle_drops}"
+            draw_wrapped_text(mut v, "storm_stats", summary_txt, ss)
+            if sm.quarantined_clients > 0 || sm.active_frozen_cards > 0 {
+                v.row("storm_qrow", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let ws = style_warn(mut v, theme)
+                    v.text("storm_qtxt", "${sm.quarantined_clients} quarantined client(s), ${sm.active_frozen_cards} frozen card(s).", ws)
+                    v.spacer("storm_qsp", .Fill, .Fixed { pt: 1.0 })
+                    ui.kit.button(mut v, "storm_clear", "Clear Quarantine", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, Msg.SettingsClearStormQuarantine)
+                }
+            }
+        }
+
+        // Paired Devices Section (iOS & Desktop Clients)
+        let dpnl = style_panel(mut v, theme)
+        v.col("dev_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: dpnl }) { mut v =>
+            let hs = style_heading(mut v, theme)
+            let ss = style_secondary(mut v, theme)
+            let bs = style_body(mut v, theme)
+            v.text("dev_hdr", "Paired Devices", hs)
+            if s.paired_devices.is_empty() {
+                draw_wrapped_text(mut v, "dev_empty", "No devices paired yet. Click Pair Device… to pair an iOS device or another desktop in Tailscale Client mode.", ss)
+            } else {
+                for i in 0..s.paired_devices.len() {
+                    let dev = s.paired_devices[i]
+                    v.row("pdev_$i", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        v.col("pd_info_$i", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("pd_n_$i", "${dev.name} (${dev.platform})", bs)
+                            v.text("pd_l_$i", dev.tailscale_login, ss)
+                        }
+                        if dev.is_revoked() {
+                            ui.kit.badge(mut v, "pd_rev_$i", "Revoked", .Neutral, theme)
+                        } else {
+                            ui.kit.button(mut v, "pd_btn_$i", "Revoke", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, theme, Msg.SettingsRequestRevoke { id: dev.id.clone(), name: dev.name.clone() })
+                        }
+                    }
+                }
             }
         }
     }
@@ -533,147 +566,156 @@ priv fn draw_tailscale_server_settings(s: AppState, theme: ui.tokens.Theme, mut 
 
 priv fn draw_tailscale_client_settings(s: AppState, theme: ui.tokens.Theme, mut v: ui.View<Msg>) {
     let st = s.settings
+    let client_on = s.prefs.tailscale_client_enabled
+    let is_mutual_peer = match s.client_status {
+        .Online { is_mutual_peer, .. } => is_mutual_peer
+        _ => false
+    }
+
     let cpnl = style_panel(mut v, theme)
     v.col("cli_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: cpnl }) { mut v =>
         let hs = style_heading(mut v, theme)
         let ss = style_secondary(mut v, theme)
         let ms = style_mono(mut v, theme)
-        v.text("cli_hdr", "Tailscale Client (Bi-Directional Sync)", hs)
+        v.row("cli_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("cli_hdr", "Tailscale Client (Bi-Directional Sync)", hs)
+            v.spacer("cli_hdr_sp", .Fill, .Fixed { pt: 1.0 })
+            ui.kit.switch(mut v, "sw_ts_client", if client_on { "Enabled" } else { "Off" }, client_on, Msg.SettingsToggleTailscaleClient, theme)
+        }
+        draw_wrapped_text(mut v, "cli_desc", "Connects to an upstream LoyaltyBase Server over Tailscale for live bi-directional sync. Works alongside Tailscale Server for hub-and-spoke relays or mutual peer sync.", ss)
 
-        match s.client_status {
-            .Stopped => v.text("cs_stop", "Status: Stopped", ss)
-            .Unpaired => v.text("cs_unp", "Status: Not paired to a server yet", ss)
-            .StartingTailscale => {
-                v.row("cs_start", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    ui.kit.spinner(mut v, "cs_sp", 13.0, color_accent(theme))
-                    v.text("cs_stxt", "Starting built-in Tailscale client node…", ss)
+        if client_on {
+            match s.client_status {
+                .Stopped => v.text("cs_stop", "Status: Stopped", ss)
+                .Unpaired => v.text("cs_unp", "Status: Not paired to an upstream server yet", ss)
+                .StartingTailscale => {
+                    v.row("cs_start", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        ui.kit.spinner(mut v, "cs_sp", 13.0, color_accent(theme))
+                        let label = if s.prefs.tailscale_server_enabled && !s.prefs.client_use_system_tailscale {
+                            "Waiting for unified Tailscale node…"
+                        } else {
+                            "Starting built-in Tailscale client node…"
+                        }
+                        v.text("cs_stxt", label, ss)
+                    }
                 }
-            }
-            .TailscaleLoginRequired { auth_url } => {
-                v.row("cs_login", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                .TailscaleLoginRequired { auth_url } => {
+                    v.row("cs_login", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        let ws = style_warn(mut v, theme)
+                        v.text("cs_ltxt", "Tailscale sign-in required", ws)
+                        ui.kit.button(mut v, "cs_open_login", "Open Tailscale Sign-In…", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.SettingsOpenUrl { url: auth_url.clone() })
+                    }
+                }
+                .Pairing => {
+                    v.row("cs_pair", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        ui.kit.spinner(mut v, "cs_psp", 13.0, color_accent(theme))
+                        v.text("cs_ptxt", "Pairing with upstream LoyaltyBase server…", ss)
+                    }
+                }
+                .Syncing => {
+                    v.row("cs_sync", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        ui.kit.spinner(mut v, "cs_ssp", 13.0, color_accent(theme))
+                        v.text("cs_sy_txt", "Syncing cards bi-directionally…", ss)
+                    }
+                }
+                .Online { revision, storm_state, is_mutual_peer: mp, .. } => {
+                    v.row("cs_ok_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        let ok = style_ok(mut v, theme)
+                        let extra = if storm_state != .Normal { " · Upstream: ${storm_state.display_name()}" } else { "" }
+                        v.text("cs_ok", "Connected & Synced (Rev $revision)$extra", ok)
+                        v.spacer("cs_ok_sp", .Fill, .Fixed { pt: 1.0 })
+                        if mp {
+                            ui.kit.badge(mut v, "cs_mutual_badge", "Mutual Peer Sync · Loop Protection Active", .Accent, theme)
+                        }
+                    }
+                }
+                .StormBackoff { retry_after_ms, message, .. } => {
                     let ws = style_warn(mut v, theme)
-                    v.text("cs_ltxt", "Tailscale sign-in required", ws)
-                    ui.kit.button(mut v, "cs_open_login", "Open Tailscale Sign-In…", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.SettingsOpenUrl { url: auth_url.clone() })
+                    let secs = (retry_after_ms + 999) / 1000
+                    draw_wrapped_text(mut v, "cs_bo", "$message (retrying in ~${secs}s)", ws)
                 }
-            }
-            .Pairing => {
-                v.row("cs_pair", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    ui.kit.spinner(mut v, "cs_psp", 13.0, color_accent(theme))
-                    v.text("cs_ptxt", "Pairing with LoyaltyBase server…", ss)
+                .Offline { reason, .. } => {
+                    let ws = style_warn(mut v, theme)
+                    draw_wrapped_text(mut v, "cs_off", "Offline: $reason", ws)
                 }
-            }
-            .Syncing => {
-                v.row("cs_sync", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    ui.kit.spinner(mut v, "cs_ssp", 13.0, color_accent(theme))
-                    v.text("cs_sy_txt", "Syncing cards bi-directionally…", ss)
-                }
-            }
-            .Online { revision, storm_state, .. } => {
-                let ok = style_ok(mut v, theme)
-                let extra = if storm_state != .Normal { " · Server: ${storm_state.display_name()}" } else { "" }
-                v.text("cs_ok", "Connected & Synced (Rev $revision)$extra", ok)
-            }
-            .StormBackoff { retry_after_ms, message, .. } => {
-                let ws = style_warn(mut v, theme)
-                let secs = (retry_after_ms + 999) / 1000
-                draw_wrapped_text(mut v, "cs_bo", "$message (retrying in ~${secs}s)", ws)
-            }
-            .Offline { reason, .. } => {
-                let ws = style_warn(mut v, theme)
-                draw_wrapped_text(mut v, "cs_off", "Offline: $reason", ws)
-            }
-            .DeviceRevoked => {
-                let ds = style_danger(mut v, theme)
-                draw_wrapped_text(mut v, "cs_rev", "This device was revoked by the server. Paste a fresh pairing link to reconnect.", ds)
-            }
-            .ServerMismatch => {
-                let ds = style_danger(mut v, theme)
-                draw_wrapped_text(mut v, "cs_mis", "Server fingerprint mismatch. Unpair and pair again with the intended server.", ds)
-            }
-            .HelperMissing { message } | .Failed { message } => {
-                let ds = style_danger(mut v, theme)
-                draw_wrapped_text(mut v, "cs_err", message, ds)
-            }
-        }
-
-        if s.client_profile is .Some(prof) {
-            v.col("cli_prof", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                v.text("cli_srv_url", prof.server_url, ms)
-                v.text("cli_dev_id", "Device ID: ${prof.device_id} · Last synced rev: ${prof.last_synced_revision}", ss)
-                v.row("cli_act_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                    ui.kit.button(mut v, "b_cli_sync", "Sync Now", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, Msg.SettingsClientSyncNow)
-                    v.spacer("cli_act_sp", .Fill, .Fixed { pt: 1.0 })
-                    ui.kit.button(mut v, "b_cli_unpair", "Unpair…", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, theme, Msg.SettingsClientRequestUnpair)
-                }
-            }
-        } else {
-            v.col("cli_pair_box", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                draw_wrapped_text(mut v, "cli_pair_hint", "On your LoyaltyBase Server desktop, open Pair Device and click Copy Pairing Link, then paste it below.", ss)
-                v.row("cli_pair_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                    ui.kit.field(mut v, "f_cli_pair", "loyaltybase://pair?v=1&url=…", st.client_pairing_field, theme) { move ch => Msg.SettingsClientPairingInputChanged { change: move ch } }
-                    ui.kit.button(mut v, "b_cli_pair", "Pair & Connect", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.SettingsClientPairConnect)
-                }
-                if st.client_pairing_error is .Some(pe) {
+                .DeviceRevoked => {
                     let ds = style_danger(mut v, theme)
-                    draw_wrapped_text(mut v, "cli_pair_err", pe, ds)
+                    draw_wrapped_text(mut v, "cs_rev", "This device was revoked by the upstream server. Paste a fresh pairing link to reconnect.", ds)
+                }
+                .ServerMismatch => {
+                    let ds = style_danger(mut v, theme)
+                    draw_wrapped_text(mut v, "cs_mis", "Server fingerprint mismatch. Unpair and pair again with the intended server.", ds)
+                }
+                .SelfLoopRejected => {
+                    let ds = style_danger(mut v, theme)
+                    draw_wrapped_text(mut v, "cs_self", "Cannot pair this LoyaltyBase instance with itself. Paste a pairing link from a different LoyaltyBase Server.", ds)
+                }
+                .HelperMissing { message } | .Failed { message } => {
+                    let ds = style_danger(mut v, theme)
+                    draw_wrapped_text(mut v, "cs_err", message, ds)
+                }
+            }
+
+            if s.client_profile is .Some(prof) {
+                v.col("cli_prof", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    v.text("cli_srv_url", prof.server_url, ms)
+                    v.text("cli_dev_id", "Device ID: ${prof.device_id} · Last synced rev: ${prof.last_synced_revision}", ss)
+                    v.row("cli_act_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        ui.kit.button(mut v, "b_cli_sync", "Sync Now", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, Msg.SettingsClientSyncNow)
+                        v.spacer("cli_act_sp", .Fill, .Fixed { pt: 1.0 })
+                        ui.kit.button(mut v, "b_cli_unpair", "Unpair…", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, theme, Msg.SettingsClientRequestUnpair)
+                    }
+                }
+            } else {
+                v.col("cli_pair_box", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    draw_wrapped_text(mut v, "cli_pair_hint", "On your upstream LoyaltyBase Server desktop, open Pair Device and click Copy Pairing Link, then paste it below.", ss)
+                    v.row("cli_pair_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                        ui.kit.field(mut v, "f_cli_pair", "loyaltybase://pair?v=1&url=…", st.client_pairing_field, theme) { move ch => Msg.SettingsClientPairingInputChanged { change: move ch } }
+                        ui.kit.button(mut v, "b_cli_pair", "Pair & Connect", ui.kit.ButtonStyle { kind: .Primary }, theme, Msg.SettingsClientPairConnect)
+                    }
+                    if st.client_pairing_error is .Some(pe) {
+                        let ds = style_danger(mut v, theme)
+                        draw_wrapped_text(mut v, "cli_pair_err", pe, ds)
+                    }
                 }
             }
         }
     }
 
-    // Duplicate Card Resolution Policy Panel
-    let dup_pnl = style_panel(mut v, theme)
-    v.col("dup_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: dup_pnl }) { mut v =>
-        let hs = style_heading(mut v, theme)
-        let ss = style_secondary(mut v, theme)
-        v.text("dup_hdr", "Duplicate Card Resolution", hs)
-        ui.kit.segments(
-            mut v,
-            "dup_res_seg",
-            ["Server Leads", "Client Leads", "User Triage"],
-            s.prefs.client_duplicate_resolution.segment_index(),
-            420.0,
-            theme
-        ) { idx =>
-            Msg.SettingsSelectDuplicateResolution { policy: loyaltybase_core.DuplicateResolutionPolicy.from_segment_index(idx) }
-        }
-        let pol_desc = match s.prefs.client_duplicate_resolution {
-            .ServerLeads => "When a duplicate or concurrently edited card is detected, the server version automatically wins."
-            .ClientLeads => "When a duplicate or concurrently edited card is detected, this desktop client's version takes precedence and updates the server."
-            .UserTriage => "Conflicting or duplicate cards are queued for manual triage so you can compare both versions and choose Keep Server, Keep Client, or Keep Both."
-        }
-        draw_wrapped_text(mut v, "dup_desc", pol_desc, ss)
+    if client_on {
+        // Duplicate Card Resolution Policy Panel
+        let dup_pnl = style_panel(mut v, theme)
+        v.col("dup_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: dup_pnl }) { mut v =>
+            let hs = style_heading(mut v, theme)
+            let ss = style_secondary(mut v, theme)
+            v.text("dup_hdr", "Duplicate Card Resolution", hs)
+            ui.kit.segments(
+                mut v,
+                "dup_res_seg",
+                ["Upstream Server Leads", "This Device Leads", "User Triage"],
+                s.prefs.client_duplicate_resolution.segment_index(),
+                460.0,
+                theme
+            ) { idx =>
+                Msg.SettingsSelectDuplicateResolution { policy: loyaltybase_core.DuplicateResolutionPolicy.from_segment_index(idx) }
+            }
+            let pol_desc = match s.prefs.client_duplicate_resolution {
+                .ServerLeads => "When a duplicate or concurrently edited card is detected, the upstream server's version automatically wins."
+                .ClientLeads => "When a duplicate or concurrently edited card is detected, this device's version takes precedence and updates the upstream server."
+                .UserTriage => "Conflicting or duplicate cards are queued for manual triage so you can compare both versions and choose Keep Server, Keep Client, or Keep Both."
+            }
+            draw_wrapped_text(mut v, "dup_desc", pol_desc, ss)
+            if is_mutual_peer && s.prefs.client_duplicate_resolution != .UserTriage {
+                draw_wrapped_text(mut v, "dup_mutual_note", "Mutual peer sync detected: automatic conflict resolution uses deterministic causal ordering so both peers always converge without swap loops.", ss)
+            }
 
-        if !s.sync_conflicts.is_empty() {
-            v.row("dup_cf_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                let ws = style_warn(mut v, theme)
-                v.text("dup_cf_cnt", "${s.sync_conflicts.len()} duplicate/conflict(s) awaiting triage", ws)
-                v.spacer("dup_cf_sp", .Fill, .Fixed { pt: 1.0 })
-                ui.kit.button(mut v, "b_open_triage", "Review Conflicts…", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, Msg.OpenSyncTriage)
-            }
-        }
-    }
-
-    // Client Advanced Panel
-    let cadv_pnl = style_panel(mut v, theme)
-    v.col("cadv_sec", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: cadv_pnl }) { mut v =>
-        ui.kit.button(mut v, "b_cadv", if st.show_advanced { "▼ Advanced (Client Tailscale & VPN)" } else { "▶ Advanced (Client Tailscale & VPN)" }, ui.kit.ButtonStyle { kind: .Ghost }, theme, Msg.SettingsToggleAdvanced)
-        if st.show_advanced {
-            ui.kit.switch(mut v, "sw_sys_ts", "Use system Tailscale VPN instead of built-in node", s.prefs.client_use_system_tailscale, Msg.SettingsClientToggleSystemTailscale, theme)
-            ui.kit.field(mut v, "f_chost", "Client tailnet hostname", st.client_hostname_field, theme) { move ch => Msg.SettingsClientHostnameChanged { change: move ch } }
-            ui.kit.field(mut v, "f_cctrl", "Custom Control URL (optional, e.g. https://headscale.example.com)", st.client_control_url_field, theme) { move ch => Msg.SettingsClientControlUrlChanged { change: move ch } }
-            v.row("cak_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                ui.kit.field(mut v, "f_cak", "Tailscale Auth Key (optional)", st.client_auth_key_field, theme) { move ch => Msg.SettingsClientAuthKeyChanged { change: move ch } }
-                ui.kit.button(mut v, "b_save_cak", "Save Key", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsClientSaveAuthKey)
-            }
-            if st.client_auth_key_status is .Some(am) {
-                let ss = style_secondary(mut v, theme)
-                v.text("cak_st", am, ss)
-            }
-            v.row("cadv_btns", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                ui.kit.button(mut v, "b_cadv_apply", "Apply & Reconnect", ui.kit.ButtonStyle { kind: .Secondary }, theme, Msg.SettingsClientApplyConnection)
-                v.spacer("cadv_sp", .Fill, .Fixed { pt: 1.0 })
-                ui.kit.button(mut v, "b_csignout", "Sign Out of Tailscale…", ui.kit.ButtonStyle { kind: .Danger }, theme, Msg.SettingsClientRequestSignOut)
+            if !s.sync_conflicts.is_empty() {
+                v.row("dup_cf_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    let ws = style_warn(mut v, theme)
+                    v.text("dup_cf_cnt", "${s.sync_conflicts.len()} duplicate/conflict(s) awaiting triage", ws)
+                    v.spacer("dup_cf_sp", .Fill, .Fixed { pt: 1.0 })
+                    ui.kit.button(mut v, "b_open_triage", "Review Conflicts…", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, Msg.OpenSyncTriage)
+                }
             }
         }
     }

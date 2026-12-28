@@ -1085,12 +1085,30 @@ test "tailscale client mode preferences, settings UI, and duplicate card triage 
         let raw = std.sys.Fs.read_text(preferences_path(tmp.path()))?
         assert decode_preferences_json(raw) == p
 
-        // Legacy prefs with remoteAccessEnabled=true and no remoteAccessMode upgrades cleanly to .Server
+        // Legacy prefs with remoteAccessEnabled=true and no dual-mode keys upgrades cleanly to Server enabled
         let legacy = decode_preferences_json("{\"remoteAccessEnabled\":true}")
         assert legacy.remote_access_mode == .Server
+        assert legacy.tailscale_server_enabled
+        assert !legacy.tailscale_client_enabled
+
+        // Legacy prefs with remoteAccessMode="client" upgrades cleanly to Client enabled
+        let legacy_cli = decode_preferences_json("{\"remoteAccessMode\":\"client\"}")
+        assert !legacy_cli.tailscale_server_enabled
+        assert legacy_cli.tailscale_client_enabled
+
+        // Dual-mode preferences persist both Server and Client switches simultaneously
+        let dual = AppPreferences.default()
+        dual.tailscale_server_enabled = true
+        dual.tailscale_client_enabled = true
+        dual.remote_access_enabled = true
+        dual.remote_access_mode = .Server
+        dual.client_duplicate_resolution = .UserTriage
+        save_preferences(tmp.path(), dual)
+        let raw_dual = std.sys.Fs.read_text(preferences_path(tmp.path()))?
+        assert decode_preferences_json(raw_dual) == dual
     }
 
-    // Headless UI test: Settings Remote Access tab (Off, Server with Storm panel, Client with Duplicate Resolution picker) + Triage Modal
+    // Headless UI test: Unified Tailscale Node + simultaneous Server & Client Settings + Dual Badges + Triage Modal
     let dto_local = loyaltybase_core.CardSyncDto {
         id: "LOCAL-1"
         program_name: "Albert Heijn"
@@ -1131,6 +1149,8 @@ test "tailscale client mode preferences, settings UI, and duplicate card triage 
         prefs: AppPreferences {
             remote_access_mode: .Server
             remote_access_enabled: true
+            tailscale_server_enabled: true
+            tailscale_client_enabled: true
             client_duplicate_resolution: .UserTriage
             ..AppPreferences.default()
         }
@@ -1144,8 +1164,17 @@ test "tailscale client mode preferences, settings UI, and duplicate card triage 
             active_frozen_cards: 1
             deduped_noop_writes: 3
             idempotent_batch_hits: 2
+            cycle_drops: 2
         }
-        client_status: .Online { last_synced_ns: 1_700_000_000_000_000_000, revision: 9, storm_state: .Normal }
+        edge_status: .Running {
+            info: loyaltybase_server.EdgeEndpointInfo {
+                fqdn: "loyaltybase.tail.ts.net"
+                owner_login: "remco@example.com"
+                https_enabled: true
+                tailscale_ips: ["100.64.0.1"]
+            }
+        }
+        client_status: .Online { last_synced_ns: 1_700_000_000_000_000_000, revision: 9, storm_state: .Normal, is_mutual_peer: true }
         sync_conflicts: [conflict]
         editor: EditorWindowState.new_empty()
         camera: CameraWindowState {}
@@ -1158,30 +1187,31 @@ test "tailscale client mode preferences, settings UI, and duplicate card triage 
         }
     }
 
-    // 1. Settings Server mode shows mode selector & Update Storm Resolution Protocol panel + Clear Quarantine button
-    let set_scene = ui.Scene.new<Msg>(620.0, 620.0)
+    // 1. Settings Dual Mode renders Unified Tailscale Node + Server Storm panel + Client Mutual Peer badge + Duplicate Resolution picker simultaneously!
+    let set_scene = ui.Scene.new<Msg>(620.0, 960.0)
     let shell = ui.FakeShell {}
     let _ = set_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_settings_window)
     let set_col = ui.key("set_stack").child("set_root").child("set_scroll").child("set_col")
-    assert set_scene.rect_of(set_col.child("ra_mode_sec").child("ra_mode_seg")) is .Some(_)
+    assert set_scene.rect_of(set_col.child("ra_node_sec").child("ra_node_hdr_row").child("ra_node_mode")) is .Some(_)
+    assert set_scene.rect_of(set_col.child("ts_sec").child("ts_hdr_row").child("sw_ts_server")) is .Some(_)
     assert set_scene.rect_of(set_col.child("storm_sec").child("storm_qrow").child("storm_clear")) is .Some(_)
-
-    // 2. Settings Client mode shows Duplicate Card Resolution picker & Review Conflicts button
-    state.prefs.remote_access_mode = .Client
-    set_scene.invalidate()
-    let _ = set_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_settings_window)
+    assert set_scene.rect_of(set_col.child("cli_sec").child("cli_hdr_row").child("sw_ts_client")) is .Some(_)
+    assert set_scene.rect_of(set_col.child("cli_sec").child("cs_ok_row").child("cs_mutual_badge")) is .Some(_)
     assert set_scene.rect_of(set_col.child("dup_sec").child("dup_res_seg")) is .Some(_)
     assert set_scene.rect_of(set_col.child("dup_sec").child("dup_cf_row").child("b_open_triage")) is .Some(_)
 
-    // 3. Pair Device window renders Copy Pairing Link button
+    // 2. Pair Device window renders Copy Pairing Link button
     let pair_scene = ui.Scene.new<Msg>(440.0, 540.0)
     let _ = pair_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_pair_device_window)
     assert pair_scene.rect_of(ui.key("pair_root").child("pair_body").child("p_btns").child("p_copy")) is .Some(_)
 
-    // 4. Library window shows Triage (1) button, opens Triage modal with Keep Server / Keep Client / Keep Both, and closes on Escape
+    // 3. Library window in Dual Mode shows BOTH srv_badge AND cli_badge alongside Triage (1), opens Triage modal, and closes on Escape
     let lib_scene = ui.Scene.new<Msg>(900.0, 620.0)
     let _ = lib_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
-    assert lib_scene.rect_of(ui.key("lib_stack").child("lib_root").child("toolbar").child("btn_triage")) is .Some(_)
+    let toolbar = ui.key("lib_stack").child("lib_root").child("toolbar")
+    assert lib_scene.rect_of(toolbar.child("srv_badge")) is .Some(_)
+    assert lib_scene.rect_of(toolbar.child("cli_badge")) is .Some(_)
+    assert lib_scene.rect_of(toolbar.child("btn_triage")) is .Some(_)
 
     assert apply_pure_ui_msg(mut state, .OpenSyncTriage) is .None
     assert state.triage_open

@@ -14,6 +14,8 @@ pub struct StatusBarState {
     pub symbol: str
     pub summary: str
     pub endpoint_url: str
+    pub client_summary: str = ""
+    pub client_enabled: bool = false
     pub is_running: bool
     pub needs_login: bool
     pub https_disabled: bool
@@ -33,6 +35,7 @@ pub enum StatusBarAction {
     OpenDnsUrl
     Quit
     UpdateAction
+    SyncNow
 }
 
 priv fn ud_opt_str(cur: std.json.Cursor, k: str) -> Option<str> {
@@ -76,6 +79,8 @@ pub fn set_status_bar(visible: bool, state: StatusBarState, wake_fd: i32) needs 
     out.push_str("\"symbol\":"); push_json_str(mut out, state.symbol)
     out.push_str(",\"summary\":"); push_json_str(mut out, state.summary)
     out.push_str(",\"endpointUrl\":"); push_json_str(mut out, state.endpoint_url)
+    out.push_str(",\"clientSummary\":"); push_json_str(mut out, state.client_summary)
+    out.push_str(",\"clientEnabled\":"); out.push_str(if state.client_enabled { "true" } else { "false" })
     out.push_str(",\"isRunning\":"); out.push_str(if state.is_running { "true" } else { "false" })
     out.push_str(",\"needsLogin\":"); out.push_str(if state.needs_login { "true" } else { "false" })
     out.push_str(",\"httpsDisabled\":"); out.push_str(if state.https_disabled { "true" } else { "false" })
@@ -96,6 +101,7 @@ pub fn pop_status_bar_action() -> StatusBarAction needs { LbPlatformFfi } {
         6 => .OpenDnsUrl
         7 => .Quit
         8 => .UpdateAction
+        9 => .SyncNow
         _ => .None
     }
 }

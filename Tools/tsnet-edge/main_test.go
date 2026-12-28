@@ -175,3 +175,68 @@ func TestClientProxyValidatesSecretAndTargetAndForwardsRequests(t *testing.T) {
 		t.Fatalf("expected path/query preserved, got %q", seenPath)
 	}
 }
+
+func TestValidateModeFlagsBothAndUnixClientProxy(t *testing.T) {
+	if err := validateModeFlags("both", false, "/tmp/ts", "/tmp/up.sock", "/tmp/proxy.sock"); err != nil {
+		t.Fatalf("expected valid both flags, got: %v", err)
+	}
+	if err := validateModeFlags("both", false, "/tmp/ts", "", "/tmp/proxy.sock"); err == nil {
+		t.Fatalf("expected error when --upstream-unix missing in both mode")
+	}
+	if err := validateModeFlags("both", false, "/tmp/ts", "/tmp/up.sock", ""); err == nil {
+		t.Fatalf("expected error when --proxy-unix missing in both mode")
+	}
+	if err := validateModeFlags("invalid", false, "/tmp/ts", "/tmp/up.sock", "/tmp/proxy.sock"); err == nil {
+		t.Fatalf("expected error for invalid mode")
+	}
+
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"dualMode":true}`))
+	}))
+	defer remote.Close()
+
+	tmpDir, err := os.MkdirTemp("/tmp", "lb-dual-*")
+	if err != nil {
+		t.Fatalf("mkdir temp: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	proxySock := filepath.Join(tmpDir, "client-proxy.sock")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv, ln, cleanup, err := bindClientProxyServer(ctx, proxySock, "dual-secret", remote.Client().Transport, true)
+	if err != nil {
+		t.Fatalf("bindClientProxyServer: %v", err)
+	}
+	defer cleanup()
+	go func() { _ = srv.Serve(ln) }()
+
+	unixClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(dctx, "unix", proxySock)
+			},
+		},
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://loyaltybase.local/api/v1/info", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set(headerEdgeSecret, "dual-secret")
+	req.Header.Set(headerTargetURL, remote.URL)
+	resp, err := unixClient.Do(req)
+	if err != nil {
+		t.Fatalf("unix proxy request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK over unified unix client proxy, got %d", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != `{"dualMode":true}` {
+		t.Fatalf("unexpected proxy body: %s", string(body))
+	}
+}

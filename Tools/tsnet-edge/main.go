@@ -44,6 +44,7 @@ type statusEvent struct {
 	FQDN         string   `json:"fqdn,omitempty"`
 	OwnerLogin   string   `json:"ownerLogin,omitempty"`
 	HTTPSEnabled bool     `json:"httpsEnabled,omitempty"`
+	ClientReady  bool     `json:"clientReady,omitempty"`
 	TailscaleIPs []string `json:"tailscaleIPs,omitempty"`
 	Message      string   `json:"message,omitempty"`
 }
@@ -228,11 +229,68 @@ func ownerLoginFromStatus(st *ipnstate.Status, fqdn string) string {
 	return ""
 }
 
+func bindClientProxyServer(
+	ctx context.Context,
+	sockPath string,
+	edgeSecret string,
+	transport http.RoundTripper,
+	allowInsecureHTTP bool,
+) (*http.Server, net.Listener, func(), error) {
+	cleanPath := strings.TrimSpace(sockPath)
+	if dir := filepath.Dir(cleanPath); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o700)
+	}
+	_ = os.Remove(cleanPath)
+	ln, err := net.Listen("unix", cleanPath)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("bind client proxy socket: %w", err)
+	}
+	if err := os.Chmod(cleanPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(cleanPath)
+		return nil, nil, nil, fmt.Errorf("chmod client proxy socket: %w", err)
+	}
+
+	handler := newClientProxyHandler(edgeSecret, transport, allowInsecureHTTP)
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		// WriteTimeout is intentionally 0 so long-lived SSE (/api/v1/events) streams stay open.
+	}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	cleanup := func() {
+		_ = ln.Close()
+		_ = os.Remove(cleanPath)
+	}
+	return srv, ln, cleanup, nil
+}
+
+func validateModeFlags(normMode string, logout bool, stateDir, upstreamUnix, proxyUnix string) error {
+	if normMode != "server" && normMode != "client" && normMode != "both" {
+		return errors.New("--mode must be 'server', 'client', or 'both'")
+	}
+	if strings.TrimSpace(stateDir) == "" {
+		return errors.New("--state-dir is required")
+	}
+	if !logout && (normMode == "server" || normMode == "both") && strings.TrimSpace(upstreamUnix) == "" {
+		return errors.New("--upstream-unix is required in server/both mode")
+	}
+	if !logout && (normMode == "client" || normMode == "both") && strings.TrimSpace(proxyUnix) == "" {
+		return errors.New("--proxy-unix is required in client/both mode")
+	}
+	return nil
+}
+
 func main() {
 	var (
-		mode         = flag.String("mode", "server", "Operating mode: server or client")
-		upstreamUnix = flag.String("upstream-unix", "", "Path to LoyaltyBase local Unix domain socket (server mode)")
-		proxyUnix    = flag.String("proxy-unix", "", "Path to local Unix domain socket for outbound tailnet proxy (client mode)")
+		mode         = flag.String("mode", "server", "Operating mode: server, client, or both")
+		upstreamUnix = flag.String("upstream-unix", "", "Path to LoyaltyBase local Unix domain socket (server/both mode)")
+		proxyUnix    = flag.String("proxy-unix", "", "Path to local Unix domain socket for outbound tailnet proxy (client/both mode)")
 		stateDir     = flag.String("state-dir", "", "Directory for persistent Tailscale node state")
 		hostname     = flag.String("hostname", "loyaltybase", "Tailnet device hostname")
 		controlURL   = flag.String("control-url", "", "Optional custom control server URL (e.g. Headscale)")
@@ -242,21 +300,8 @@ func main() {
 
 	emitter := newEventEmitter(os.Stdout)
 	normMode := strings.ToLower(strings.TrimSpace(*mode))
-	if normMode != "server" && normMode != "client" {
-		emitter.emit(statusEvent{Event: "error", Message: "--mode must be 'server' or 'client'"})
-		os.Exit(2)
-	}
-
-	if strings.TrimSpace(*stateDir) == "" {
-		emitter.emit(statusEvent{Event: "error", Message: "--state-dir is required"})
-		os.Exit(2)
-	}
-	if !*logout && normMode == "server" && strings.TrimSpace(*upstreamUnix) == "" {
-		emitter.emit(statusEvent{Event: "error", Message: "--upstream-unix is required in server mode"})
-		os.Exit(2)
-	}
-	if !*logout && normMode == "client" && strings.TrimSpace(*proxyUnix) == "" {
-		emitter.emit(statusEvent{Event: "error", Message: "--proxy-unix is required in client mode"})
+	if err := validateModeFlags(normMode, *logout, *stateDir, *upstreamUnix, *proxyUnix); err != nil {
+		emitter.emit(statusEvent{Event: "error", Message: err.Error()})
 		os.Exit(2)
 	}
 
@@ -393,63 +438,76 @@ func main() {
 	}
 
 	if normMode == "client" {
-		sockPath := strings.TrimSpace(*proxyUnix)
-		if dir := filepath.Dir(sockPath); dir != "" && dir != "." {
-			_ = os.MkdirAll(dir, 0o700)
-		}
-		_ = os.Remove(sockPath)
-		ln, err := net.Listen("unix", sockPath)
-		if err != nil {
-			emitter.emit(statusEvent{Event: "error", Message: fmt.Sprintf("Failed to bind client proxy socket: %v", err)})
-			os.Exit(1)
-		}
-		defer func() {
-			_ = ln.Close()
-			_ = os.Remove(sockPath)
-		}()
-		if err := os.Chmod(sockPath, 0o600); err != nil {
-			emitter.emit(statusEvent{Event: "error", Message: fmt.Sprintf("Failed to set client proxy socket permissions: %v", err)})
-			os.Exit(1)
-		}
-
 		tsClient := srv.HTTPClient()
-		handler := newClientProxyHandler(edgeSecret, tsClient.Transport, false)
-		httpServer := &http.Server{
-			Handler:           handler,
-			ReadHeaderTimeout: 10 * time.Second,
-			// WriteTimeout is intentionally 0 so long-lived SSE (/api/v1/events) streams stay open.
+		clientServer, clientLn, cleanupClient, err := bindClientProxyServer(ctx, *proxyUnix, edgeSecret, tsClient.Transport, false)
+		if err != nil {
+			emitter.emit(statusEvent{Event: "error", Message: fmt.Sprintf("Failed to start client proxy: %v", err)})
+			os.Exit(1)
 		}
-		go func() {
-			<-ctx.Done()
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = httpServer.Shutdown(shutdownCtx)
-		}()
+		defer cleanupClient()
 
 		emitter.emit(statusEvent{
 			Event:        "running",
 			FQDN:         fqdn,
 			OwnerLogin:   ownerLogin,
 			HTTPSEnabled: false,
+			ClientReady:  true,
 			TailscaleIPs: ips,
 		})
 
-		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := clientServer.Serve(clientLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			emitter.emit(statusEvent{Event: "error", Message: fmt.Sprintf("Client proxy server error: %v", err)})
 			os.Exit(1)
 		}
 		return
 	}
 
+	// Start outbound client proxy first in unified dual mode (`both`) so client sync works even if HTTPS certs are disabled.
+	var clientErrCh chan error
+	if normMode == "both" {
+		tsClient := srv.HTTPClient()
+		clientServer, clientLn, cleanupClient, err := bindClientProxyServer(ctx, *proxyUnix, edgeSecret, tsClient.Transport, false)
+		if err != nil {
+			emitter.emit(statusEvent{Event: "error", Message: fmt.Sprintf("Failed to start unified client proxy: %v", err)})
+			os.Exit(1)
+		}
+		defer cleanupClient()
+		clientErrCh = make(chan error, 1)
+		go func() {
+			err := clientServer.Serve(clientLn)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				clientErrCh <- err
+			} else {
+				clientErrCh <- nil
+			}
+		}()
+	}
+
 	if len(domains) == 0 {
+		msg := "Enable MagicDNS and HTTPS Certificates in your Tailscale admin console to allow secure incoming connections."
+		if normMode == "both" {
+			msg = "Enable MagicDNS and HTTPS Certificates in your Tailscale admin console for Tailscale Server. Outbound Tailscale Client sync remains active."
+		}
 		emitter.emit(statusEvent{
 			Event:        "https_disabled",
 			OwnerLogin:   ownerLogin,
 			HTTPSEnabled: false,
+			ClientReady:  normMode == "both",
 			TailscaleIPs: ips,
-			Message:      "Enable MagicDNS and HTTPS Certificates in your Tailscale admin console to allow secure iOS connections.",
+			Message:      msg,
 		})
-		<-ctx.Done()
+		if clientErrCh != nil {
+			select {
+			case <-ctx.Done():
+			case cerr := <-clientErrCh:
+				if cerr != nil {
+					emitter.emit(statusEvent{Event: "error", Message: fmt.Sprintf("Client proxy server error: %v", cerr)})
+					os.Exit(1)
+				}
+			}
+		} else {
+			<-ctx.Done()
+		}
 		return
 	}
 
@@ -462,7 +520,7 @@ func main() {
 		_ = ln.Close()
 	}()
 
-	// Pre-warm the Let's Encrypt certificate in the background so the first iOS TLS handshake is fast.
+	// Pre-warm the Let's Encrypt certificate in the background so the first iOS/desktop TLS handshake is fast.
 	go func() {
 		warmCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
@@ -495,8 +553,36 @@ func main() {
 		FQDN:         fqdn,
 		OwnerLogin:   ownerLogin,
 		HTTPSEnabled: true,
+		ClientReady:  normMode == "both",
 		TailscaleIPs: ips,
 	})
+
+	if clientErrCh != nil {
+		serverErrCh := make(chan error, 1)
+		go func() {
+			err := httpServer.Serve(ln)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serverErrCh <- err
+			} else {
+				serverErrCh <- nil
+			}
+		}()
+		select {
+		case serr := <-serverErrCh:
+			stopSignals()
+			if serr != nil {
+				emitter.emit(statusEvent{Event: "error", Message: fmt.Sprintf("HTTPS server error: %v", serr)})
+				os.Exit(1)
+			}
+		case cerr := <-clientErrCh:
+			stopSignals()
+			if cerr != nil {
+				emitter.emit(statusEvent{Event: "error", Message: fmt.Sprintf("Client proxy server error: %v", cerr)})
+				os.Exit(1)
+			}
+		}
+		return
+	}
 
 	if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		emitter.emit(statusEvent{Event: "error", Message: fmt.Sprintf("HTTPS server error: %v", err)})

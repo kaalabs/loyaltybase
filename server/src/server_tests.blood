@@ -600,3 +600,263 @@ test "update storm resolution protocol: coalescing, batch idempotency, rate limi
         }
     }
 }
+
+test "dual-mode chained relay A <-> B -> C propagates upstream and downstream with decoupled revisions" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Live, PosixServerFfi } {
+        // Verify EdgeHelperEvent parses clientReady for unified --mode both
+        let ev_opt = EdgeHelperEvent.parse_line("{\"event\":\"https_disabled\",\"ownerLogin\":\"remco@example.com\",\"httpsEnabled\":false,\"clientReady\":true}")
+        assert ev_opt is .Some(_)
+        if ev_opt is .Some(ev) {
+            assert ev.event == "https_disabled"
+            assert ev.client_ready == .Some(true)
+        }
+
+        let dir_a = std.r#test.TempDir.with_prefix("lb-relay-a")?
+        defer std.r#test.TempDir.close_quiet(move dir_a)
+        let dir_b = std.r#test.TempDir.with_prefix("lb-relay-b")?
+        defer std.r#test.TempDir.close_quiet(move dir_b)
+        let dir_c = std.r#test.TempDir.with_prefix("lb-relay-c")?
+        defer std.r#test.TempDir.close_quiet(move dir_c)
+
+        let store_a = SharedCardStore.new(loyaltybase_core.CardStore.open(dir_a.path())?)
+        defer store_a.release()
+        let store_b = SharedCardStore.new(loyaltybase_core.CardStore.open(dir_b.path())?)
+        defer store_b.release()
+        let store_c = SharedCardStore.new(loyaltybase_core.CardStore.open(dir_c.path())?)
+        defer store_c.release()
+
+        // Seed Server A with 1 card (and bump A's revision several times to prove decoupled revision namespaces)
+        let (srv_a_id, card_a_id, tok_b_on_a) = store_a.with { mut st =>
+            st.set_owner_tailscale_login(.Some("remco@example.com"))?
+            let (cid, _) = st.save_with_prepared_image(make_test_draft("Albert Heijn", "Remco", "2620111122223", "From A"), sample_png_color(0, 120, 210), .None)?
+            let _ = st.save_keeping_existing_image(make_test_draft("Albert Heijn", "Remco", "2620111122223", "From A v2"), cid, true)?
+            let _ = st.save_keeping_existing_image(make_test_draft("Albert Heijn", "Remco", "2620111122223", "From A v3"), cid, true)?
+            let _ = st.register_paired_device("RelayB", "macos", "remco@example.com", "node-b", "tok-b-on-a")?
+            (st.server_id()?, move cid, "tok-b-on-a")
+        }?
+
+        // Configure Dual-Mode B: paired as client to A AND hosting server for C
+        let (srv_b_id, tok_c_on_b) = store_b.with { mut st =>
+            st.set_owner_tailscale_login(.Some("remco@example.com"))?
+            st.save_client_sync_profile(loyaltybase_core.ClientSyncProfile {
+                server_url: "https://a.tail.ts.net"
+                server_id: srv_a_id.clone()
+                device_id: "DEV-B"
+                control_url: .None
+                last_synced_revision: 0
+                last_synced_at_ns: 0
+            })?
+            let _ = st.register_paired_device("DownstreamC", "ios", "remco@example.com", "node-c", "tok-c-on-b")?
+            (st.server_id()?, "tok-c-on-b")
+        }?
+
+        // Configure Downstream C: paired as client to B
+        store_c.with { mut st =>
+            st.save_client_sync_profile(loyaltybase_core.ClientSyncProfile {
+                server_url: "https://b.tail.ts.net"
+                server_id: srv_b_id.clone()
+                device_id: "DEV-C"
+                control_url: .None
+                last_synced_revision: 0
+                last_synced_at_ns: 0
+            })?
+        }?
+
+        let p_a = PairingManager.new(); defer p_a.release()
+        let bc_a = SyncEventBroadcaster.new(); defer bc_a.release()
+        let st_a = UpdateStormController.new(); defer st_a.release()
+        let mf_a = std.sync.Shared.new_atomic<bool>(false); defer std.sync.Shared.release_atomic(move mf_a)
+        let uf_a = std.sync.Shared.new_atomic<bool>(false); defer std.sync.Shared.release_atomic(move uf_a)
+        let pair_a = SharedHttpServer.bind_dual(.Loopback { port: 0 }, store_a, p_a, bc_a, st_a, ServerConfiguration.new("sec-a", "2.6.0"), Option.None, mf_a, uf_a, -1)?
+        let BoundServerPair { handle: h_a, slot: s_a } = move pair_a
+        defer h_a.release(); defer release_server_slot(move s_a)
+        let port_a = match h_a.endpoint { .Loopback { port } => port, .UnixSocket { .. } => 0u16 }
+
+        let p_b = PairingManager.new(); defer p_b.release()
+        let bc_b = SyncEventBroadcaster.new(); defer bc_b.release()
+        let st_b = UpdateStormController.new(); defer st_b.release()
+        let mf_b = std.sync.Shared.new_atomic<bool>(false); defer std.sync.Shared.release_atomic(move mf_b)
+        let uf_b = std.sync.Shared.new_atomic<bool>(false); defer std.sync.Shared.release_atomic(move uf_b)
+        let pair_b = SharedHttpServer.bind_dual(.Loopback { port: 0 }, store_b, p_b, bc_b, st_b, ServerConfiguration.new("sec-b", "2.6.0"), Option.None, mf_b, uf_b, -1)?
+        let BoundServerPair { handle: h_b, slot: s_b } = move pair_b
+        defer h_b.release(); defer release_server_slot(move s_b)
+        let port_b = match h_b.endpoint { .Loopback { port } => port, .UnixSocket { .. } => 0u16 }
+
+        scope {
+            let ta = fork { let s = s_a.share(); run_server_slot(move s) }
+            let tb = fork { let s = s_b.share(); run_server_slot(move s) }
+            defer {
+                h_a.signal_stop(); h_b.signal_stop()
+                std.tasks.Task.join_ok(move ta); std.tasks.Task.join_ok(move tb)
+            }
+
+            let tr_a = ClientTransport.LoopbackTest { port: port_a, edge_secret: "sec-a", owner_login: "remco@example.com", node_id: "node-b" }
+            let tr_b = ClientTransport.LoopbackTest { port: port_b, edge_secret: "sec-b", owner_login: "remco@example.com", node_id: "node-c" }
+
+            // 1. Downstream pull: A (rev 3) -> B (allocates B's local rev 1) -> C
+            let sum_b1 = run_bidirectional_sync_once(store_b, tr_a.clone(), tok_b_on_a, .ServerLeads)?
+            assert sum_b1.pulled_upserts == 1
+            assert sum_b1.local_server_revision == .Some(1)
+            assert !sum_b1.is_mutual_peer
+
+            let sum_c1 = run_bidirectional_sync_once(store_c, tr_b.clone(), tok_c_on_b, .ServerLeads)?
+            assert sum_c1.pulled_upserts == 1
+            assert store_c.with { mut st => st.card_by_id(card_a_id.clone())? }? is .Some(_)
+
+            // 2. Upstream relay: C creates Card C2 -> pushes to B -> B sets upstream_push_flag -> B pushes to A!
+            let (card_c_id, _) = store_c.with { mut st =>
+                st.save_with_prepared_image(make_test_draft("Jumbo", "Remco", "2620888877771", "From C"), sample_png_color(240, 180, 0), .None)?
+            }?
+            let sum_c2 = run_bidirectional_sync_once(store_c, tr_b.clone(), tok_c_on_b, .ServerLeads)?
+            assert sum_c2.pushed_accepted == 1
+            assert is_flag_set(uf_b)
+
+            let sum_b2 = run_bidirectional_sync_once(store_b, tr_a.clone(), tok_b_on_a, .ServerLeads)?
+            assert sum_b2.pushed_accepted == 1
+            let a_has_c = store_a.with { mut st => st.card_by_id(card_c_id.clone())? }?
+            assert a_has_c is .Some(_)
+            if a_has_c is .Some(ac) {
+                assert ac.program_name == "Jumbo"
+                assert ac.note == "From C"
+            }
+        }
+    }
+}
+
+test "dual-mode mutual circle A <-> B converges deterministically and rejects self-loop A -> A" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Live, PosixServerFfi } {
+        let dir_a = std.r#test.TempDir.with_prefix("lb-mut-a")?
+        defer std.r#test.TempDir.close_quiet(move dir_a)
+        let dir_b = std.r#test.TempDir.with_prefix("lb-mut-b")?
+        defer std.r#test.TempDir.close_quiet(move dir_b)
+
+        let store_a = SharedCardStore.new(loyaltybase_core.CardStore.open(dir_a.path())?)
+        defer store_a.release()
+        let store_b = SharedCardStore.new(loyaltybase_core.CardStore.open(dir_b.path())?)
+        defer store_b.release()
+
+        let (srv_a_id, tok_b_on_a) = store_a.with { mut st =>
+            st.set_owner_tailscale_login(.Some("remco@example.com"))?
+            let _ = st.register_paired_device("PeerB", "macos", "remco@example.com", "node-b", "tok-b-on-a")?
+            let _ = st.register_paired_device("SelfA", "macos", "remco@example.com", "node-a", "tok-self-a")?
+            (st.server_id()?, "tok-b-on-a")
+        }?
+        let (srv_b_id, tok_a_on_b) = store_b.with { mut st =>
+            st.set_owner_tailscale_login(.Some("remco@example.com"))?
+            let _ = st.register_paired_device("PeerA", "macos", "remco@example.com", "node-a", "tok-a-on-b")?
+            (st.server_id()?, "tok-a-on-b")
+        }?
+
+        let p_a = PairingManager.new(); defer p_a.release()
+        let bc_a = SyncEventBroadcaster.new(); defer bc_a.release()
+        let st_a = UpdateStormController.new(); defer st_a.release()
+        let mf_a = std.sync.Shared.new_atomic<bool>(false); defer std.sync.Shared.release_atomic(move mf_a)
+        let uf_a = std.sync.Shared.new_atomic<bool>(false); defer std.sync.Shared.release_atomic(move uf_a)
+        let pair_a = SharedHttpServer.bind_dual(.Loopback { port: 0 }, store_a, p_a, bc_a, st_a, ServerConfiguration.new("sec-a", "2.6.0"), Option.None, mf_a, uf_a, -1)?
+        let BoundServerPair { handle: h_a, slot: s_a } = move pair_a
+        defer h_a.release(); defer release_server_slot(move s_a)
+        let port_a = match h_a.endpoint { .Loopback { port } => port, .UnixSocket { .. } => 0u16 }
+
+        let p_b = PairingManager.new(); defer p_b.release()
+        let bc_b = SyncEventBroadcaster.new(); defer bc_b.release()
+        let st_b = UpdateStormController.new(); defer st_b.release()
+        let mf_b = std.sync.Shared.new_atomic<bool>(false); defer std.sync.Shared.release_atomic(move mf_b)
+        let uf_b = std.sync.Shared.new_atomic<bool>(false); defer std.sync.Shared.release_atomic(move uf_b)
+        let pair_b = SharedHttpServer.bind_dual(.Loopback { port: 0 }, store_b, p_b, bc_b, st_b, ServerConfiguration.new("sec-b", "2.6.0"), Option.None, mf_b, uf_b, -1)?
+        let BoundServerPair { handle: h_b, slot: s_b } = move pair_b
+        defer h_b.release(); defer release_server_slot(move s_b)
+        let port_b = match h_b.endpoint { .Loopback { port } => port, .UnixSocket { .. } => 0u16 }
+
+        scope {
+            let ta = fork { let s = s_a.share(); run_server_slot(move s) }
+            let tb = fork { let s = s_b.share(); run_server_slot(move s) }
+            defer {
+                h_a.signal_stop(); h_b.signal_stop()
+                std.tasks.Task.join_ok(move ta); std.tasks.Task.join_ok(move tb)
+            }
+
+            let tr_a = ClientTransport.LoopbackTest { port: port_a, edge_secret: "sec-a", owner_login: "remco@example.com", node_id: "node-b" }
+            let tr_b = ClientTransport.LoopbackTest { port: port_b, edge_secret: "sec-b", owner_login: "remco@example.com", node_id: "node-a" }
+
+            // 1. Hard self-loop guard: A trying to sync with itself MUST fail with SelfLoopRejected
+            store_a.with { mut st =>
+                st.save_client_sync_profile(loyaltybase_core.ClientSyncProfile {
+                    server_url: "https://a.tail.ts.net"
+                    server_id: srv_a_id.clone()
+                    device_id: "SELF-DEV"
+                    control_url: .None
+                    last_synced_revision: 0
+                    last_synced_at_ns: 0
+                })?
+            }?
+            let self_res: Result<SyncCycleSummary, SyncClientError> = try {
+                Result.Ok(run_bidirectional_sync_once(store_a, tr_a.clone(), "tok-self-a", .ServerLeads)?)
+            } catch { e => Result.Err(move e) }
+            assert self_res is .Err(.SelfLoopRejected)
+
+            // 2. Pair A <-> B mutually!
+            store_a.with { mut st =>
+                st.clear_client_sync_state()?
+                st.save_client_sync_profile(loyaltybase_core.ClientSyncProfile {
+                    server_url: "https://b.tail.ts.net"
+                    server_id: srv_b_id.clone()
+                    device_id: "DEV-A-ON-B"
+                    control_url: .None
+                    last_synced_revision: 0
+                    last_synced_at_ns: 0
+                })?
+            }?
+            store_b.with { mut st =>
+                st.save_client_sync_profile(loyaltybase_core.ClientSyncProfile {
+                    server_url: "https://a.tail.ts.net"
+                    server_id: srv_a_id.clone()
+                    device_id: "DEV-B-ON-A"
+                    control_url: .None
+                    last_synced_revision: 0
+                    last_synced_at_ns: 0
+                })?
+            }?
+
+            // Seed a shared card on A, sync B <-> A so both have it cleanly
+            let (shared_id, _) = store_a.with { mut st =>
+                st.save_with_prepared_image(make_test_draft("Hema", "Remco", "999900001111", "Base"), sample_png_color(200, 30, 30), .None)?
+            }?
+            let sb_init = run_bidirectional_sync_once(store_b, tr_a.clone(), tok_b_on_a, .ServerLeads)?
+            assert sb_init.is_mutual_peer
+            let sa_init = run_bidirectional_sync_once(store_a, tr_b.clone(), tok_a_on_b, .ServerLeads)?
+            assert sa_init.is_mutual_peer
+
+            // 3. Concurrent edits on BOTH A and B under ClientLeads <-> ClientLeads (previously an infinite overwrite storm!)
+            let _ = store_a.with { mut st =>
+                st.save_keeping_existing_image(make_test_draft("Hema", "Remco", "999900001111", "Edit from A"), shared_id, true)?
+            }?
+            // B makes 2 edits so B has strictly higher Lamport clock
+            let _ = store_b.with { mut st =>
+                let _ = st.save_keeping_existing_image(make_test_draft("Hema", "Remco", "999900001111", "Edit from B1"), shared_id, true)?
+                st.save_keeping_existing_image(make_test_draft("Hema", "Remco", "999900001111", "Edit from B2"), shared_id, true)?
+            }?
+
+            // Run several rounds of mutual sync with ClientLeads on both sides
+            let _ = run_bidirectional_sync_once(store_a, tr_b.clone(), tok_a_on_b, .ClientLeads)?
+            let _ = run_bidirectional_sync_once(store_b, tr_a.clone(), tok_b_on_a, .ClientLeads)?
+            let _ = run_bidirectional_sync_once(store_a, tr_b.clone(), tok_a_on_b, .ClientLeads)?
+
+            let card_a_final = store_a.with { mut st => st.card_by_id(shared_id.clone())? }?
+            let card_b_final = store_b.with { mut st => st.card_by_id(shared_id.clone())? }?
+            assert card_a_final is .Some(_) && card_b_final is .Some(_)
+            if card_a_final is .Some(ca) && card_b_final is .Some(cb) {
+                // Both peers MUST converge to B2 (higher Lamport clock) and stay identical!
+                assert ca.note == "Edit from B2"
+                assert cb.note == "Edit from B2"
+            }
+
+            // Quiescence check: another full round under ServerLeads <-> ServerLeads does ZERO mutations!
+            let rev_a_before = store_a.with { mut st => st.latest_revision()? }?
+            let rev_b_before = store_b.with { mut st => st.latest_revision()? }?
+            let _ = run_bidirectional_sync_once(store_a, tr_b.clone(), tok_a_on_b, .ServerLeads)?
+            let _ = run_bidirectional_sync_once(store_b, tr_a.clone(), tok_b_on_a, .ServerLeads)?
+            assert store_a.with { mut st => st.latest_revision()? }? == rev_a_before
+            assert store_b.with { mut st => st.latest_revision()? }? == rev_b_before
+        }
+    }
+}

@@ -1,6 +1,7 @@
 namespace loyaltybase_core
 
 pub const SYNC_PROTOCOL_VERSION: i64 = 1
+pub const SYNC_MAX_HOPS: u64 = 8
 pub const PAIRING_SCHEME: str = "loyaltybase"
 pub const PAIRING_HOST: str = "pair"
 
@@ -9,7 +10,7 @@ pub fn sync_default_capabilities() -> Vec<str> {
 }
 
 pub fn sync_read_write_capabilities() -> Vec<str> {
-    ["cards.read", "cards.write", "sync.bidirectional", "sync.storm_control"]
+    ["cards.read", "cards.write", "sync.bidirectional", "sync.storm_control", "sync.dual_mode"]
 }
 
 @derive(Copy, Eq)
@@ -120,6 +121,7 @@ pub struct StormMetricsDto {
     pub active_frozen_cards: u64 = 0
     pub deduped_noop_writes: u64 = 0
     pub idempotent_batch_hits: u64 = 0
+    pub cycle_drops: u64 = 0
 }
 
 @derive(Copy, Eq)
@@ -236,6 +238,9 @@ pub struct CardSyncDto {
     pub updated_at_ns: i64
     pub revision: i64
     pub sort_order: Option<i64> = .None
+    pub origin_server_id: str = ""
+    pub origin_lamport: i64 = 0
+    pub origin_hops: Vec<str> = []
 }
 
 pub fn CardSyncDto.display_number(c: CardSyncDto) -> str {
@@ -263,6 +268,9 @@ pub struct TombstoneSyncDto {
     pub id: str
     pub deleted_at_ns: i64
     pub revision: i64
+    pub origin_server_id: str = ""
+    pub origin_lamport: i64 = 0
+    pub origin_hops: Vec<str> = []
 }
 
 @derive(Eq)
@@ -287,6 +295,7 @@ pub struct ServerInfoDto {
     pub protocol_version: i64 = SYNC_PROTOCOL_VERSION
     pub latest_revision: i64
     pub capabilities: Vec<str>
+    pub upstream_server_id: Option<str> = .None
 }
 
 @derive(Eq)
@@ -345,6 +354,9 @@ pub struct SyncCardDeleteDto {
     pub deleted_at_ns: i64
     pub base_revision: i64 = 0
     pub force: bool = false
+    pub origin_server_id: str = ""
+    pub origin_lamport: i64 = 0
+    pub origin_hops: Vec<str> = []
 }
 
 @derive(Eq)
@@ -406,6 +418,56 @@ pub struct SyncCardMeta {
     pub force_push: bool = false
     pub replaces_duplicate_id: Option<str> = .None
     pub triage_keep_both_with: Vec<str> = []
+    pub last_origin_server_id: str = ""
+}
+
+// --- Causal Hop Tracking & Deterministic Mutual-Peer Tie-Breaking ---
+
+pub fn hops_contain_server(hops: [str], server_id: str) -> bool {
+    let target = std.text.ascii_upper_str(server_id.trim())
+    if target.is_empty() { return false }
+    for h in hops {
+        if std.text.ascii_upper_str(h.trim()) == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn append_origin_hop(hops: [str], server_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in hops {
+        let t = std.text.ascii_upper_str(h.trim())
+        if !t.is_empty() && !out.contains(t) {
+            out.push(move t)
+        }
+    }
+    let norm = std.text.ascii_upper_str(server_id.trim())
+    if !norm.is_empty() && !out.contains(norm) {
+        out.push(move norm)
+    }
+    out
+}
+
+/// Deterministic total order for automatic conflict resolution between mutual peers (`A <-> B`).
+/// Compares `(origin_lamport, updated_at_ns, origin_server_id)`.
+pub fn compare_causal_precedence(
+    a_lamport: i64,
+    a_updated_ns: i64,
+    a_origin: str,
+    b_lamport: i64,
+    b_updated_ns: i64,
+    b_origin: str
+) -> Ordering {
+    if a_lamport != b_lamport {
+        return if a_lamport < b_lamport { Ordering.Less } else { Ordering.Greater }
+    }
+    if a_updated_ns != b_updated_ns {
+        return if a_updated_ns < b_updated_ns { Ordering.Less } else { Ordering.Greater }
+    }
+    let ao = std.text.ascii_upper_str(a_origin.trim())
+    let bo = std.text.ascii_upper_str(b_origin.trim())
+    if ao < bo { Ordering.Less } else if ao > bo { Ordering.Greater } else { Ordering.Equal }
 }
 
 @derive(Eq)
@@ -550,6 +612,16 @@ priv fn push_card_sync_json(mut out: std.bytes.Bytes, c: CardSyncDto) {
     push_json_kv_str(mut out, "imageSha256", c.image_sha256, true)
     push_json_kv_str(mut out, "memberName", c.member_name, true)
     push_json_kv_str(mut out, "note", c.note, true)
+    if !c.origin_hops.is_empty() {
+        out.push_str(",\"originHops\":")
+        push_json_str_array(mut out, c.origin_hops.view_of())
+    }
+    if c.origin_lamport > 0 {
+        push_json_kv_i64(mut out, "originLamport", c.origin_lamport, true)
+    }
+    if !c.origin_server_id.trim().is_empty() {
+        push_json_kv_str(mut out, "originServerID", c.origin_server_id, true)
+    }
     push_json_kv_str(mut out, "programName", c.program_name, true)
     push_json_kv_i64(mut out, "revision", c.revision, true)
     if c.sort_order is .Some(so) {
@@ -564,6 +636,16 @@ priv fn push_tombstone_json(mut out: std.bytes.Bytes, t: TombstoneSyncDto) {
     out.push_byte('{')
     push_json_kv_str(mut out, "deletedAt", format_iso8601_ns(t.deleted_at_ns), false)
     push_json_kv_str(mut out, "id", t.id, true)
+    if !t.origin_hops.is_empty() {
+        out.push_str(",\"originHops\":")
+        push_json_str_array(mut out, t.origin_hops.view_of())
+    }
+    if t.origin_lamport > 0 {
+        push_json_kv_i64(mut out, "originLamport", t.origin_lamport, true)
+    }
+    if !t.origin_server_id.trim().is_empty() {
+        push_json_kv_str(mut out, "originServerID", t.origin_server_id, true)
+    }
     push_json_kv_i64(mut out, "revision", t.revision, true)
     out.push_byte('}')
 }
@@ -584,6 +666,9 @@ pub fn encode_server_info_json(info: ServerInfoDto) -> str {
     push_json_kv_i64(mut out, "protocolVersion", info.protocol_version, true)
     push_json_kv_str(mut out, "serverID", info.server_id, true)
     push_json_kv_str(mut out, "serverVersion", info.server_version, true)
+    if info.upstream_server_id is .Some(uid) && !uid.trim().is_empty() {
+        push_json_kv_str(mut out, "upstreamServerID", uid, true)
+    }
     out.push_byte('}')
     out.to_str() ?? "{}"
 }
@@ -706,6 +791,16 @@ pub fn encode_sync_push_request_json(req: SyncPushRequestDto) -> str {
         push_json_kv_str(mut out, "deletedAt", format_iso8601_ns(d.deleted_at_ns), true)
         push_json_kv_bool(mut out, "force", d.force, true)
         push_json_kv_str(mut out, "id", d.id, true)
+        if !d.origin_hops.is_empty() {
+            out.push_str(",\"originHops\":")
+            push_json_str_array(mut out, d.origin_hops.view_of())
+        }
+        if d.origin_lamport > 0 {
+            push_json_kv_i64(mut out, "originLamport", d.origin_lamport, true)
+        }
+        if !d.origin_server_id.trim().is_empty() {
+            push_json_kv_str(mut out, "originServerID", d.origin_server_id, true)
+        }
         out.push_byte('}')
     }
     out.push_byte(']')
@@ -827,6 +922,9 @@ priv fn decode_card_sync_cursor(cur: std.json.Cursor) -> CardSyncDto fails { std
     let updated_at_ns = parse_iso8601_ns(updated_str) ?? created_at_ns
     let revision = json_opt_i64(cur, "revision") ?? 0i64
     let sort_order = json_opt_i64(cur, "sortOrder")
+    let origin_server_id = json_opt_str(cur, "originServerID") ?? ""
+    let origin_lamport = json_opt_i64(cur, "originLamport") ?? 0i64
+    let origin_hops = json_str_array(cur, "originHops")
     CardSyncDto {
         id: move id
         program_name: move program_name
@@ -843,6 +941,9 @@ priv fn decode_card_sync_cursor(cur: std.json.Cursor) -> CardSyncDto fails { std
         updated_at_ns
         revision
         sort_order
+        origin_server_id: move origin_server_id
+        origin_lamport
+        origin_hops: move origin_hops
     }
 }
 
@@ -855,7 +956,17 @@ priv fn decode_tombstone_cursor(cur: std.json.Cursor) -> TombstoneSyncDto fails 
     let del_str = json_opt_str(cur, "deletedAt") ?? ""
     let deleted_at_ns = parse_iso8601_ns(del_str) ?? 0i64
     let revision = json_opt_i64(cur, "revision") ?? 0i64
-    TombstoneSyncDto { id: move id, deleted_at_ns, revision }
+    let origin_server_id = json_opt_str(cur, "originServerID") ?? ""
+    let origin_lamport = json_opt_i64(cur, "originLamport") ?? 0i64
+    let origin_hops = json_str_array(cur, "originHops")
+    TombstoneSyncDto {
+        id: move id
+        deleted_at_ns
+        revision
+        origin_server_id: move origin_server_id
+        origin_lamport
+        origin_hops: move origin_hops
+    }
 }
 
 priv fn decode_storm_directive_cursor(cur: std.json.Cursor) -> StormDirectiveDto {
@@ -880,12 +991,14 @@ pub fn decode_server_info_json(bytes: [u8]) -> ServerInfoDto fails { std.json.Ba
     let protocol_version = json_opt_i64(cur, "protocolVersion") ?? SYNC_PROTOCOL_VERSION
     let latest_revision = json_opt_i64(cur, "latestRevision") ?? 0i64
     let capabilities = json_str_array(cur, "capabilities")
+    let upstream_server_id = json_opt_str(cur, "upstreamServerID")
     ServerInfoDto {
         server_id: move server_id
         server_version: move server_version
         protocol_version
         latest_revision
         capabilities: move capabilities
+        upstream_server_id: move upstream_server_id
     }
 }
 
@@ -986,11 +1099,17 @@ pub fn decode_sync_push_request_json(bytes: [u8]) -> SyncPushRequestDto fails { 
             let deleted_at_ns = parse_iso8601_ns(del_str) ?? 0i64
             let base_rev = json_opt_i64(el, "baseRevision") ?? 0i64
             let force = json_opt_bool(el, "force") ?? false
+            let origin_server_id = json_opt_str(el, "originServerID") ?? ""
+            let origin_lamport = json_opt_i64(el, "originLamport") ?? 0i64
+            let origin_hops = json_str_array(el, "originHops")
             deletes.push(SyncCardDeleteDto {
                 id: move id
                 deleted_at_ns
                 base_revision: base_rev
                 force
+                origin_server_id: move origin_server_id
+                origin_lamport
+                origin_hops: move origin_hops
             })
         }
         Result.Ok(())

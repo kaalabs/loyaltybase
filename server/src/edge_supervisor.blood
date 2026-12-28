@@ -34,6 +34,63 @@ pub fn EdgeStatus.is_running(s: EdgeStatus) -> bool {
 }
 
 @derive(Eq)
+pub struct UnifiedProxyState {
+    pub active: bool = false
+    pub proxy_socket_path: str = ""
+    pub edge_secret: str = ""
+    pub client_ready: bool = false
+}
+
+pub linear struct UnifiedProxyEndpoint {
+    priv inner: std.sync.Shared<std.sync.Mutex<UnifiedProxyState>>
+}
+
+pub fn UnifiedProxyEndpoint.new() -> UnifiedProxyEndpoint {
+    UnifiedProxyEndpoint {
+        inner: std.sync.Shared.new_mutex(UnifiedProxyState {})
+    }
+}
+
+pub fn UnifiedProxyEndpoint.share(e: UnifiedProxyEndpoint) -> UnifiedProxyEndpoint {
+    UnifiedProxyEndpoint { inner: e.inner.share() }
+}
+
+pub fn UnifiedProxyEndpoint.release(move e: UnifiedProxyEndpoint) {
+    let UnifiedProxyEndpoint { inner } = move e
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn UnifiedProxyEndpoint.snapshot(e: UnifiedProxyEndpoint) -> UnifiedProxyState {
+    std.sync.Shared.with_mutex(e.inner) { mut st => st.clone() }
+}
+
+pub fn UnifiedProxyEndpoint.set_active(e: UnifiedProxyEndpoint, socket_path: str, edge_secret: str, client_ready: bool) {
+    std.sync.Shared.with_mutex(e.inner) { mut st =>
+        st.active = true
+        st.proxy_socket_path = socket_path.clone()
+        st.edge_secret = edge_secret.clone()
+        st.client_ready = client_ready
+    }
+}
+
+pub fn UnifiedProxyEndpoint.set_client_ready(e: UnifiedProxyEndpoint, ready: bool) {
+    std.sync.Shared.with_mutex(e.inner) { mut st =>
+        if st.active {
+            st.client_ready = ready
+        }
+    }
+}
+
+pub fn UnifiedProxyEndpoint.clear(e: UnifiedProxyEndpoint) {
+    std.sync.Shared.with_mutex(e.inner) { mut st =>
+        st.active = false
+        st.proxy_socket_path = ""
+        st.edge_secret = ""
+        st.client_ready = false
+    }
+}
+
+@derive(Eq)
 pub struct EdgeConfiguration {
     pub hostname: str = "loyaltybase"
     pub control_url: Option<str> = .None
@@ -44,6 +101,8 @@ pub struct EdgeConfiguration {
     pub helper_path: str
     pub max_auto_restarts: u64 = 3
     pub base_env: Vec<str> = []
+    pub enable_client_proxy: bool = false
+    pub proxy_socket_path: str = ""
 }
 
 pub fn capture_current_env() -> Vec<str> needs { std.sys.Env } {
@@ -66,6 +125,7 @@ pub struct EdgeHelperEvent {
     pub fqdn: Option<str>
     pub owner_login: Option<str>
     pub https_enabled: Option<bool>
+    pub client_ready: Option<bool> = .None
     pub tailscale_ips: Option<Vec<str>>
     pub message: Option<str>
 }
@@ -79,6 +139,7 @@ pub fn EdgeHelperEvent.parse_line(line: str) -> Option<EdgeHelperEvent> {
     let fqdn: Option<str> = try { cur.opt_str("fqdn")? } catch { std.json.Bad { .. } => .None }
     let owner_login: Option<str> = try { cur.opt_str("ownerLogin")? } catch { std.json.Bad { .. } => .None }
     let https_enabled: Option<bool> = try { cur.opt_bool("httpsEnabled")? } catch { std.json.Bad { .. } => .None }
+    let client_ready: Option<bool> = try { cur.opt_bool("clientReady")? } catch { std.json.Bad { .. } => .None }
     let message: Option<str> = try { cur.opt_str("message")? } catch { std.json.Bad { .. } => .None }
 
     let ips_opt: Option<Vec<str>> = try {
@@ -101,6 +162,7 @@ pub fn EdgeHelperEvent.parse_line(line: str) -> Option<EdgeHelperEvent> {
         fqdn: move fqdn
         owner_login: move owner_login
         https_enabled
+        client_ready
         tailscale_ips: move ips_opt
         message: move message
     })
@@ -208,9 +270,11 @@ pub linear struct EdgeSupervisor {
     pub pairing: PairingManager
     pub broadcaster: SyncEventBroadcaster
     pub storm: UpdateStormController
+    pub unified_proxy: UnifiedProxyEndpoint
     priv state: std.sync.Shared<std.sync.Mutex<SupervisorSharedState>>
     priv stop_run: std.sync.Shared<std.sync.Atomic<bool>>
     priv remote_mutation_flag: std.sync.Shared<std.sync.Atomic<bool>>
+    priv upstream_push_flag: std.sync.Shared<std.sync.Atomic<bool>>
     priv cmd_sink: std.sync.Sink<SupervisorCommand>
     priv cmd_rx: std.sync.Shared<std.sync.Mutex<Option<std.sync.Channel<SupervisorCommand>>>>
     priv wake_fd: i32
@@ -222,13 +286,29 @@ pub fn EdgeSupervisor.new(
     broadcaster: SyncEventBroadcaster,
     wake_fd: i32 = -1
 ) -> EdgeSupervisor {
+    let storm = UpdateStormController.new()
+    defer storm.release()
+    let proxy = UnifiedProxyEndpoint.new()
+    defer proxy.release()
+    EdgeSupervisor.new_with_shared(store, pairing, broadcaster, storm, proxy, wake_fd)
+}
+
+pub fn EdgeSupervisor.new_with_shared(
+    store: SharedCardStore,
+    pairing: PairingManager,
+    broadcaster: SyncEventBroadcaster,
+    storm: UpdateStormController,
+    unified_proxy: UnifiedProxyEndpoint,
+    wake_fd: i32 = -1
+) -> EdgeSupervisor {
     let ch = std.sync.Channel.new<SupervisorCommand>(16)
     let sink = ch.sink()
     EdgeSupervisor {
         store: store.share()
         pairing: pairing.share()
         broadcaster: broadcaster.share()
-        storm: UpdateStormController.new()
+        storm: storm.share()
+        unified_proxy: unified_proxy.share()
         state: std.sync.Shared.new_mutex(SupervisorSharedState {
             status: .Stopped
             last_error: .None
@@ -237,6 +317,7 @@ pub fn EdgeSupervisor.new(
         })
         stop_run: std.sync.Shared.new_atomic<bool>(false)
         remote_mutation_flag: std.sync.Shared.new_atomic<bool>(false)
+        upstream_push_flag: std.sync.Shared.new_atomic<bool>(false)
         cmd_sink: move sink
         cmd_rx: std.sync.Shared.new_mutex(Option.Some(move ch))
         wake_fd
@@ -249,9 +330,11 @@ pub fn EdgeSupervisor.share(sup: EdgeSupervisor) -> EdgeSupervisor {
         pairing: sup.pairing.share()
         broadcaster: sup.broadcaster.share()
         storm: sup.storm.share()
+        unified_proxy: sup.unified_proxy.share()
         state: sup.state.share()
         stop_run: sup.stop_run.share()
         remote_mutation_flag: sup.remote_mutation_flag.share()
+        upstream_push_flag: sup.upstream_push_flag.share()
         cmd_sink: std.sync.Sink.share(sup.cmd_sink)
         cmd_rx: sup.cmd_rx.share()
         wake_fd: sup.wake_fd
@@ -259,14 +342,16 @@ pub fn EdgeSupervisor.share(sup: EdgeSupervisor) -> EdgeSupervisor {
 }
 
 pub fn EdgeSupervisor.release(move sup: EdgeSupervisor) needs { std.sys.Fs } {
-    let EdgeSupervisor { store, pairing, broadcaster, storm, state, stop_run, remote_mutation_flag, cmd_sink, cmd_rx, wake_fd: _ } = move sup
+    let EdgeSupervisor { store, pairing, broadcaster, storm, unified_proxy, state, stop_run, remote_mutation_flag, upstream_push_flag, cmd_sink, cmd_rx, wake_fd: _ } = move sup
     store.release()
     pairing.release()
     broadcaster.release()
     storm.release()
+    unified_proxy.release()
     std.sync.Shared.release_mutex(move state)
     std.sync.Shared.release_atomic(move stop_run)
     std.sync.Shared.release_atomic(move remote_mutation_flag)
+    std.sync.Shared.release_atomic(move upstream_push_flag)
     std.sync.Sink.release(move cmd_sink)
     std.sync.Shared.release_mutex_with(move cmd_rx) { move opt =>
         match move opt {
@@ -278,6 +363,10 @@ pub fn EdgeSupervisor.release(move sup: EdgeSupervisor) needs { std.sys.Fs } {
 
 pub fn EdgeSupervisor.take_remote_mutation_flag(sup: EdgeSupervisor) -> bool {
     std.sync.Shared.with(sup.remote_mutation_flag) { a => a.swap(false, .AcqRel) }
+}
+
+pub fn EdgeSupervisor.take_upstream_push_flag(sup: EdgeSupervisor) -> bool {
+    std.sync.Shared.with(sup.upstream_push_flag) { a => a.swap(false, .AcqRel) }
 }
 
 pub fn EdgeSupervisor.notify_local_revision(sup: EdgeSupervisor, revision: i64) needs { std.sys.Clock } {
@@ -392,7 +481,7 @@ priv fn run_configured_edge(sup: EdgeSupervisor, config: EdgeConfiguration) need
         }
         let srv_cfg = ServerConfiguration.new(edge_secret, config.server_version)
         let bound_pair = try {
-            SharedHttpServer.bind_full(
+            SharedHttpServer.bind_dual(
                 .UnixSocket { path: config.socket_path.clone() },
                 sup.store,
                 sup.pairing,
@@ -401,6 +490,7 @@ priv fn run_configured_edge(sup: EdgeSupervisor, config: EdgeConfiguration) need
                 srv_cfg,
                 Option.None,
                 sup.remote_mutation_flag,
+                sup.upstream_push_flag,
                 sup.wake_fd
             )?
         } catch {
@@ -411,6 +501,13 @@ priv fn run_configured_edge(sup: EdgeSupervisor, config: EdgeConfiguration) need
         }
         let BoundServerPair { handle: srv_handle, slot: srv_slot } = move bound_pair
 
+        let dual_proxy = config.enable_client_proxy && !config.proxy_socket_path.trim().is_empty()
+        if dual_proxy {
+            sup.unified_proxy.set_active(config.proxy_socket_path, edge_secret, false)
+        } else {
+            sup.unified_proxy.clear()
+        }
+
         let exited_err_txt = ""
         let helper_spawn_failed = false
         scope {
@@ -419,11 +516,21 @@ priv fn run_configured_edge(sup: EdgeSupervisor, config: EdgeConfiguration) need
                 run_server_slot(move s)
             }
 
-            let args: Vec<str> = [
-                "--upstream-unix", config.socket_path.clone(),
-                "--state-dir", config.state_directory.clone(),
-                "--hostname", sanitized_hostname(config.hostname),
-            ]
+            let args: Vec<str> = if dual_proxy {
+                [
+                    "--mode", "both",
+                    "--upstream-unix", config.socket_path.clone(),
+                    "--proxy-unix", config.proxy_socket_path.clone(),
+                    "--state-dir", config.state_directory.clone(),
+                    "--hostname", sanitized_hostname(config.hostname),
+                ]
+            } else {
+                [
+                    "--upstream-unix", config.socket_path.clone(),
+                    "--state-dir", config.state_directory.clone(),
+                    "--hostname", sanitized_hostname(config.hostname),
+                ]
+            }
             if config.control_url is .Some(ctrl) {
                 let ct = ctrl.trim()
                 if !ct.is_empty() {
@@ -481,6 +588,10 @@ priv fn run_configured_edge(sup: EdgeSupervisor, config: EdgeConfiguration) need
                                 line_buf.push_str(rem_str)
 
                                 if EdgeHelperEvent.parse_line(line_str) is .Some(ev) {
+                                    if dual_proxy && ev.client_ready == .Some(true) {
+                                        sup.unified_proxy.set_client_ready(true)
+                                        notify_wake_fd(sup.wake_fd)
+                                    }
                                     if ev.event == "starting" {
                                         set_sup_status(sup.state, .Starting, .None, sup.wake_fd)
                                     } else if ev.event == "needs_login" {
@@ -504,6 +615,9 @@ priv fn run_configured_edge(sup: EdgeSupervisor, config: EdgeConfiguration) need
                                         set_sup_status(sup.state, .HttpsDisabled { message: move msg, owner_login: move eff_owner, tailscale_ips: ev.tailscale_ips ?? [] }, .None, sup.wake_fd)
                                     } else if ev.event == "running" {
                                         restarts = 0
+                                        if dual_proxy {
+                                            sup.unified_proxy.set_client_ready(true)
+                                        }
                                         let fqdn = ev.fqdn ?? ""
                                         let emitted_owner = ev.owner_login ?? ""
                                         persist_owner_login_if_appropriate(sup.store, emitted_owner, .Some(fqdn.clone()))
@@ -555,6 +669,7 @@ priv fn run_configured_edge(sup: EdgeSupervisor, config: EdgeConfiguration) need
             std.tasks.Task.join_ok(move srv_task)
             srv_handle.release()
         }
+        sup.unified_proxy.clear()
         release_server_slot(move srv_slot)
 
         if helper_spawn_failed {

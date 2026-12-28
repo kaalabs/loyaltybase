@@ -186,3 +186,80 @@ test "duplicate card matching, content hashing, and bidirectional push JSON roun
     assert dec_resp.conflicts.len() == 1 && dec_resp.conflicts[0].kind == .DuplicateCard
     assert dec_resp.storm.state == .Coalescing
 }
+
+test "dual-mode causal metadata JSON roundtrip, hop tracking, and deterministic tie-breaking" {
+    assert sync_read_write_capabilities().contains("sync.dual_mode")
+
+    // ServerInfoDto with optional upstreamServerID
+    let info = ServerInfoDto {
+        server_id: "SRV-B"
+        server_version: "2.5.0"
+        protocol_version: SYNC_PROTOCOL_VERSION
+        latest_revision: 7
+        capabilities: sync_read_write_capabilities()
+        upstream_server_id: .Some("SRV-A")
+    }
+    let dec_info = decode_server_info_json(std.bytes.of_str(encode_server_info_json(info)))?
+    assert dec_info.server_id == "SRV-B"
+    assert dec_info.upstream_server_id == .Some("SRV-A")
+
+    // Causal hops & deterministic precedence order
+    let h1 = append_origin_hop([], "srv-a")
+    let h2 = append_origin_hop(h1.view_of(), "SRV-B")
+    assert hops_contain_server(h2.view_of(), "SRV-A")
+    assert hops_contain_server(h2.view_of(), "srv-b")
+    assert !hops_contain_server(h2.view_of(), "SRV-C")
+    assert h2.len() == 2
+
+    // Higher Lamport always wins; tie breaks on updated_at_ns; final tie breaks on origin_server_id
+    assert compare_causal_precedence(5, 100, "A", 4, 999, "Z") == Ordering.Greater
+    assert compare_causal_precedence(5, 200, "A", 5, 100, "Z") == Ordering.Greater
+    assert compare_causal_precedence(5, 200, "SRV-B", 5, 200, "SRV-A") == Ordering.Greater
+    assert compare_causal_precedence(5, 200, "SRV-A", 5, 200, "SRV-B") == Ordering.Less
+    assert compare_causal_precedence(5, 200, "SRV-A", 5, 200, "srv-a") == Ordering.Equal
+
+    // CardSyncDto & SyncCardDeleteDto preserve origin causal fields across JSON roundtrip
+    let card = CardSyncDto {
+        id: "C-1"
+        program_name: "Albert Heijn"
+        member_name: "Remco"
+        card_number: "2620123456789"
+        expiry_month: .None
+        expiry_year: .None
+        note: ""
+        template: .Barcode
+        image_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        image_extension: "png"
+        image_byte_count: 100
+        created_at_ns: 1_700_000_000_000_000_000
+        updated_at_ns: 1_700_000_000_000_000_000
+        revision: 3
+        sort_order: .Some(0)
+        origin_server_id: "SRV-A"
+        origin_lamport: 12
+        origin_hops: ["SRV-A", "SRV-B"]
+    }
+    let push_req = SyncPushRequestDto {
+        client_id: "DEV-1"
+        batch_id: "B-99"
+        base_revision: 3
+        resolution_policy: .ServerLeads
+        upserts: [SyncCardUpsertDto { card: move card, base_revision: 2, force: false }]
+        deletes: [SyncCardDeleteDto {
+            id: "DEL-9"
+            deleted_at_ns: 1_700_000_000_000_000_000
+            base_revision: 2
+            force: false
+            origin_server_id: "SRV-A"
+            origin_lamport: 13
+            origin_hops: ["SRV-A"]
+        }]
+    }
+    let dec_req = decode_sync_push_request_json(std.bytes.of_str(encode_sync_push_request_json(push_req)))?
+    assert dec_req.upserts[0].card.origin_server_id == "SRV-A"
+    assert dec_req.upserts[0].card.origin_lamport == 12
+    assert dec_req.upserts[0].card.origin_hops == ["SRV-A", "SRV-B"]
+    assert dec_req.deletes[0].origin_server_id == "SRV-A"
+    assert dec_req.deletes[0].origin_lamport == 13
+    assert dec_req.deletes[0].origin_hops == ["SRV-A"]
+}

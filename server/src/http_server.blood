@@ -84,6 +84,7 @@ pub linear struct LoyaltyBaseRouter {
     pub config: std.sync.Shared<std.sync.Mutex<ServerConfiguration>>
     pub paired_sink: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<loyaltybase_core.PairedDeviceSummaryDto>>>>
     pub remote_mutation_flag: std.sync.Shared<std.sync.Atomic<bool>>
+    pub upstream_push_flag: std.sync.Shared<std.sync.Atomic<bool>>
     pub wake_fd: i32
 }
 
@@ -96,12 +97,13 @@ pub fn LoyaltyBaseRouter.share(r: LoyaltyBaseRouter) -> LoyaltyBaseRouter {
         config: r.config.share()
         paired_sink: r.paired_sink.share()
         remote_mutation_flag: r.remote_mutation_flag.share()
+        upstream_push_flag: r.upstream_push_flag.share()
         wake_fd: r.wake_fd
     }
 }
 
 pub fn LoyaltyBaseRouter.release(move r: LoyaltyBaseRouter) needs { std.sys.Fs } {
-    let LoyaltyBaseRouter { store, pairing, broadcaster, storm, config, paired_sink, remote_mutation_flag, wake_fd: _ } = move r
+    let LoyaltyBaseRouter { store, pairing, broadcaster, storm, config, paired_sink, remote_mutation_flag, upstream_push_flag, wake_fd: _ } = move r
     store.release()
     pairing.release()
     broadcaster.release()
@@ -114,6 +116,7 @@ pub fn LoyaltyBaseRouter.release(move r: LoyaltyBaseRouter) needs { std.sys.Fs }
         }
     }
     std.sync.Shared.release_atomic(move remote_mutation_flag)
+    std.sync.Shared.release_atomic(move upstream_push_flag)
 }
 
 pub fn dispatch_storm_revision_broadcast(
@@ -299,27 +302,40 @@ priv fn handle_sync_push(
         }
     }
 
-    // 3. Apply upserts & deletes with duplicate resolution policy and storm oscillation freeze enforcement
+    // 3. Apply upserts & deletes with duplicate resolution policy, mutual-peer detection, cycle drop, and storm freeze enforcement
     let accepted: Vec<loyaltybase_core.SyncPushAcceptedDto> = []
     let conflicts: Vec<loyaltybase_core.SyncPushConflictDto> = []
     let missing_images: Vec<str> = []
     let mutated_any = false
+    let propagate_any = false
     let mut_records: Vec<(str, str)> = []
     let noop_count: u64 = 0
+    let cycle_drop_count: u64 = 0
 
     let apply_res: Result<(str, i64), loyaltybase_core.CardStoreError> = try {
         let pair = r.store.with { mut st =>
+            let upstream_srv_upper: str = match st.client_sync_profile()? {
+                .Some(prof) => std.text.ascii_upper_str(prof.server_id.trim())
+                .None => ""
+            }
+            let client_matches_upstream = !upstream_srv_upper.is_empty()
+                && std.text.ascii_upper_str(push_req.client_id.trim()) == upstream_srv_upper
             for u in push_req.upserts {
                 let target_frozen = frozen_ids.contains(u.card.id) || (match u.replaces_duplicate_id {
                     .Some(rid) => frozen_ids.contains(rid)
                     .None => false
                 })
-                match st.apply_client_upsert(u.clone(), push_req.resolution_policy, target_frozen)? {
-                    .Accepted { local_card_id, canonical_card_id, revision, was_noop } => {
+                let is_mutual = client_matches_upstream || (!upstream_srv_upper.is_empty() && (
+                    std.text.ascii_upper_str(u.card.origin_server_id.trim()) == upstream_srv_upper
+                    || loyaltybase_core.hops_contain_server(u.card.origin_hops.view_of(), upstream_srv_upper)
+                ))
+                match st.apply_client_upsert(u.clone(), push_req.resolution_policy, target_frozen, is_mutual)? {
+                    .Accepted { local_card_id, canonical_card_id, revision, was_noop, propagates_upstream } => {
                         if was_noop {
                             noop_count += 1
                         } else {
                             mutated_any = true
+                            if propagates_upstream { propagate_any = true }
                             mut_records.push((canonical_card_id.clone(), loyaltybase_core.card_content_hash(u.card)))
                         }
                         accepted.push(loyaltybase_core.SyncPushAcceptedDto {
@@ -327,6 +343,15 @@ priv fn handle_sync_push(
                             canonical_card_id: move canonical_card_id
                             revision
                             was_noop
+                        })
+                    }
+                    .CycleDropped { local_card_id, canonical_card_id, revision } => {
+                        cycle_drop_count += 1
+                        accepted.push(loyaltybase_core.SyncPushAcceptedDto {
+                            local_card_id: move local_card_id
+                            canonical_card_id: move canonical_card_id
+                            revision
+                            was_noop: true
                         })
                     }
                     .Conflict { conflict } => {
@@ -341,12 +366,17 @@ priv fn handle_sync_push(
             }
             for d in push_req.deletes {
                 let target_frozen = frozen_ids.contains(d.id)
-                match st.apply_client_delete(d.clone(), push_req.resolution_policy, target_frozen)? {
-                    .Accepted { card_id, revision, was_noop } => {
+                let is_mutual = client_matches_upstream || (!upstream_srv_upper.is_empty() && (
+                    std.text.ascii_upper_str(d.origin_server_id.trim()) == upstream_srv_upper
+                    || loyaltybase_core.hops_contain_server(d.origin_hops.view_of(), upstream_srv_upper)
+                ))
+                match st.apply_client_delete(d.clone(), push_req.resolution_policy, target_frozen, is_mutual)? {
+                    .Accepted { card_id, revision, was_noop, propagates_upstream } => {
                         if was_noop {
                             noop_count += 1
                         } else {
                             mutated_any = true
+                            if propagates_upstream { propagate_any = true }
                             mut_records.push((card_id.clone(), "DELETED"))
                         }
                         accepted.push(loyaltybase_core.SyncPushAcceptedDto {
@@ -354,6 +384,15 @@ priv fn handle_sync_push(
                             canonical_card_id: move card_id
                             revision
                             was_noop
+                        })
+                    }
+                    .CycleDropped { card_id, revision } => {
+                        cycle_drop_count += 1
+                        accepted.push(loyaltybase_core.SyncPushAcceptedDto {
+                            local_card_id: card_id.clone()
+                            canonical_card_id: move card_id
+                            revision
+                            was_noop: true
                         })
                     }
                     .Conflict { conflict } => {
@@ -377,6 +416,9 @@ priv fn handle_sync_push(
     for _ in 0..noop_count {
         r.storm.record_noop_write()
     }
+    for _ in 0..cycle_drop_count {
+        r.storm.record_cycle_drop()
+    }
     let newly_frozen = false
     for rec in mut_records {
         if r.storm.record_card_write(dev_id, rec.0, rec.1, now_ns) {
@@ -392,6 +434,9 @@ priv fn handle_sync_push(
     if mutated_any {
         dispatch_storm_revision_broadcast(r.storm, r.broadcaster, latest_after, .Some(dev_id.clone()), now_ns)
         std.sync.Shared.with(r.remote_mutation_flag) { a => a.store(true, .Release) }
+        if propagate_any {
+            std.sync.Shared.with(r.upstream_push_flag) { a => a.store(true, .Release) }
+        }
         if r.wake_fd >= 0 {
             let b: Vec<u8> = [1]
             let _: Result<(), std.os.Errno> = try { Result.Ok(std.os.write_raw_all(r.wake_fd, b)?) } catch { e => Result.Err(e) }
@@ -762,6 +807,23 @@ pub fn BoundHttpServer.bind_full(
     remote_mutation_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     wake_fd: i32
 ) -> BoundHttpServer needs { std.os.Libc, std.sys.Fs, PosixServerFfi } fails { HttpServerError } {
+    let up_flag = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move up_flag)
+    BoundHttpServer.bind_dual(bind, store, pairing, broadcaster, storm, config, move paired_sink, remote_mutation_flag, up_flag, wake_fd)?
+}
+
+pub fn BoundHttpServer.bind_dual(
+    bind: ServerBindAddress,
+    store: SharedCardStore,
+    pairing: PairingManager,
+    broadcaster: SyncEventBroadcaster,
+    storm: UpdateStormController,
+    config: ServerConfiguration,
+    move paired_sink: Option<std.sync.Sink<loyaltybase_core.PairedDeviceSummaryDto>>,
+    remote_mutation_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    upstream_push_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_fd: i32
+) -> BoundHttpServer needs { std.os.Libc, std.sys.Fs, PosixServerFfi } fails { HttpServerError } {
     let sink_box = std.sync.Shared.new_mutex(move paired_sink)
     defer std.sync.Shared.release_mutex_with(move sink_box) { move opt =>
         match move opt {
@@ -822,6 +884,7 @@ pub fn BoundHttpServer.bind_full(
             config: std.sync.Shared.new_mutex(config.clone())
             paired_sink: sink_box.share()
             remote_mutation_flag: remote_mutation_flag.share()
+            upstream_push_flag: upstream_push_flag.share()
             wake_fd
         }
         broadcaster: broadcaster.share()
@@ -1097,6 +1160,24 @@ pub fn SharedHttpServer.bind_full(
     wake_fd: i32
 ) -> BoundServerPair needs { std.os.Libc, std.sys.Fs, PosixServerFfi } fails { HttpServerError } {
     let srv = BoundHttpServer.bind_full(bind, store, pairing, broadcaster, storm, config, move paired_sink, remote_mutation_flag, wake_fd)?
+    let handle = srv.handle()
+    let runner = std.sync.Shared.new_mutex(Option.Some(move srv))
+    BoundServerPair { handle: move handle, slot: move runner }
+}
+
+pub fn SharedHttpServer.bind_dual(
+    bind: ServerBindAddress,
+    store: SharedCardStore,
+    pairing: PairingManager,
+    broadcaster: SyncEventBroadcaster,
+    storm: UpdateStormController,
+    config: ServerConfiguration,
+    move paired_sink: Option<std.sync.Sink<loyaltybase_core.PairedDeviceSummaryDto>>,
+    remote_mutation_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    upstream_push_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_fd: i32
+) -> BoundServerPair needs { std.os.Libc, std.sys.Fs, PosixServerFfi } fails { HttpServerError } {
+    let srv = BoundHttpServer.bind_dual(bind, store, pairing, broadcaster, storm, config, move paired_sink, remote_mutation_flag, upstream_push_flag, wake_fd)?
     let handle = srv.handle()
     let runner = std.sync.Shared.new_mutex(Option.Some(move srv))
     BoundServerPair { handle: move handle, slot: move runner }

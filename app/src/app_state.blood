@@ -85,6 +85,8 @@ pub enum Msg {
     SettingsToggleDecisionRanking
     SettingsToggleRemoteAccess
     SettingsSelectRemoteMode { mode: RemoteAccessMode }
+    SettingsToggleTailscaleServer
+    SettingsToggleTailscaleClient
     SettingsSelectDuplicateResolution { policy: loyaltybase_core.DuplicateResolutionPolicy }
     SettingsClientPairingInputChanged { change: ui.FieldChange }
     SettingsClientPairConnect
