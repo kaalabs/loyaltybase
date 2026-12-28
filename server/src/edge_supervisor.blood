@@ -180,15 +180,19 @@ pub enum EdgeSupervisorError {
 pub fn is_likely_tailscale_hostname(value: str, fqdn: str) -> bool {
     let trimmed = value.trim()
     if trimmed.is_empty() { return false }
+    let low = std.text.ascii_lower_str(trimmed)
+    if low == "tagged-devices" || low.starts_with("tagged-devices@") {
+        return true
+    }
     let clean_fqdn = fqdn.trim()
     while clean_fqdn.ends_with(".") {
         let v: view str = clean_fqdn[0..(clean_fqdn.len() - 1)]
         clean_fqdn = v.to_owned()
     }
-    if !clean_fqdn.is_empty() && std.text.ascii_lower_str(trimmed) == std.text.ascii_lower_str(clean_fqdn) {
+    if !clean_fqdn.is_empty() && low == std.text.ascii_lower_str(clean_fqdn) {
         return true
     }
-    std.text.ascii_lower_str(trimmed).ends_with(".ts.net") && !trimmed.contains("@")
+    low.ends_with(".ts.net") && !trimmed.contains("@")
 }
 
 priv fn persist_owner_login_if_appropriate(store: SharedCardStore, candidate: str, fqdn: Option<str>) needs { std.sys.Fs } {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestEdgeProxyStripsSpoofedHeadersAndInjectsVerifiedWhoIs(t *testing.T) {
@@ -108,6 +109,8 @@ func TestIsValidOwnerLogin(t *testing.T) {
 		{"alice@example.com", "loyaltybase.tailb31ee7.ts.net", true},
 		{"loyaltybase.tailb31ee7.ts.net", "loyaltybase.tailb31ee7.ts.net", false},
 		{"other.tailb31ee7.ts.net", "loyaltybase.tailb31ee7.ts.net", false},
+		{"tagged-devices", "loyaltybase.tailb31ee7.ts.net", false},
+		{"tagged-devices@tailnet", "loyaltybase.tailb31ee7.ts.net", false},
 		{"", "loyaltybase.tailb31ee7.ts.net", false},
 		{"   ", "loyaltybase.tailb31ee7.ts.net", false},
 	}
@@ -239,4 +242,32 @@ func TestValidateModeFlagsBothAndUnixClientProxy(t *testing.T) {
 	if string(body) != `{"dualMode":true}` {
 		t.Fatalf("unexpected proxy body: %s", string(body))
 	}
+}
+
+func TestStateDirLockPreventsConcurrentDuplicateNodeKeys(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("/tmp", "lb-lock-*")
+	if err != nil {
+		t.Fatalf("mkdir temp: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	lock1, err := acquireStateDirLock(context.Background(), tmpDir, 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("first lock failed: %v", err)
+	}
+
+	// Second concurrent attempt must fail after timeout while lock1 is held
+	if lock2, err := acquireStateDirLock(context.Background(), tmpDir, 200*time.Millisecond); err == nil {
+		releaseStateDirLock(lock2)
+		releaseStateDirLock(lock1)
+		t.Fatalf("expected second lock attempt to fail while first is held")
+	}
+
+	// Once lock1 is released, lock2 succeeds immediately
+	releaseStateDirLock(lock1)
+	lock2, err := acquireStateDirLock(context.Background(), tmpDir, 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("lock after release failed: %v", err)
+	}
+	releaseStateDirLock(lock2)
 }

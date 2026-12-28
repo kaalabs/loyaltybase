@@ -860,3 +860,77 @@ test "dual-mode mutual circle A <-> B converges deterministically and rejects se
         }
     }
 }
+
+test "tagged server without owner_tailscale_login bootstraps owner on valid pairing claim and rejects wrong codes or other users" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Live, PosixServerFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("lb-tagged-srv")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let store = SharedCardStore.new(loyaltybase_core.CardStore.open(tmp.path())?)
+        defer store.release()
+        // Simulate a tagged server node where tsnet Status has no human owner login
+        assert store.with { mut st => st.owner_tailscale_login()? }? is .None
+        assert is_likely_tailscale_hostname("tagged-devices", "loyaltybase.tail.ts.net")
+
+        let pairing = PairingManager.new()
+        defer pairing.release()
+        let bc = SyncEventBroadcaster.new()
+        defer bc.release()
+        let secret = "tagged-srv-secret"
+        let pair = SharedHttpServer.bind(.Loopback { port: 0 }, store, pairing, bc, ServerConfiguration.new(secret, "2.6.1"))?
+        let BoundServerPair { handle: srv_handle, slot: srv_slot } = move pair
+        defer srv_handle.release()
+        defer release_server_slot(move srv_slot)
+        let port = match srv_handle.endpoint { .Loopback { port } => port, .UnixSocket { .. } => 0u16 }
+
+        scope {
+            let srv_task = fork { let s = srv_slot.share(); run_server_slot(move s) }
+            defer { srv_handle.signal_stop(); std.tasks.Task.join_ok(move srv_task) }
+
+            // 1. Non-pairing API call while owner is unset still fails closed with 403 owner_not_initialized
+            let r_info_unset = raw_http_exchange_tcp(port, "GET /api/v1/info HTTP/1.1\r\nX-LB-Edge-Secret: $secret\r\nX-LB-TS-User-Login: kaalabs@github\r\nAuthorization: Bearer nope\r\n\r\n")?
+            assert r_info_unset.starts_with("HTTP/1.1 403 Forbidden")
+            assert r_info_unset.contains("owner_not_initialized")
+
+            // 2. Invalid pairing code fails with 401 and does NOT bootstrap owner_tailscale_login
+            let sess = pairing.create_session()?
+            let bad_body = "{\"code\":\"wrong-code\",\"deviceName\":\"macbook-caroline\",\"platform\":\"macos\"}"
+            let r_bad = raw_http_exchange_tcp(port, "POST /api/v1/pair/claim HTTP/1.1\r\nX-LB-Edge-Secret: $secret\r\nX-LB-TS-User-Login: intruder@example.com\r\nX-LB-TS-Node-ID: node-bad\r\nContent-Length: ${bad_body.len()}\r\n\r\n$bad_body")?
+            assert r_bad.starts_with("HTTP/1.1 401 Unauthorized")
+            assert store.with { mut st => st.owner_tailscale_login()? }? is .None
+
+            // 3. Valid pairing code from macbook-caroline (kaalabs@github) succeeds and locks owner_tailscale_login!
+            let srv_id = store.with { mut st => st.server_id()? }?
+            let uri = loyaltybase_core.PairingUri.new("https://loyaltybase-macbook-remco.tail.ts.net", sess.code.clone(), srv_id.clone(), .None)?
+            let tr_caroline = ClientTransport.LoopbackTest {
+                port
+                edge_secret: secret.clone()
+                owner_login: "kaalabs@github"
+                node_id: "node-caroline"
+            }
+            let claimed = claim_pairing_via_transport(tr_caroline, uri, "macbook-caroline", "macos")?
+            assert !claimed.device_token.is_empty()
+            assert store.with { mut st => st.owner_tailscale_login()? }? == .Some("kaalabs@github")
+
+            // 4. Subsequent API call from kaalabs@github succeeds (200 OK), while another user gets 403 tailscale_owner_mismatch
+            let r_ok = raw_http_exchange_tcp(port, "GET /api/v1/info HTTP/1.1\r\nX-LB-Edge-Secret: $secret\r\nX-LB-TS-User-Login: kaalabs@github\r\nAuthorization: Bearer ${claimed.device_token}\r\n\r\n")?
+            assert r_ok.starts_with("HTTP/1.1 200 OK")
+
+            let sess2 = pairing.create_session()?
+            let uri2 = loyaltybase_core.PairingUri.new("https://loyaltybase-macbook-remco.tail.ts.net", sess2.code, srv_id, .None)?
+            let tr_other = ClientTransport.LoopbackTest {
+                port
+                edge_secret: secret
+                owner_login: "other@example.com"
+                node_id: "node-other"
+            }
+            let mismatch_res: Result<loyaltybase_core.PairClaimResponseDto, SyncClientError> = try {
+                Result.Ok(claim_pairing_via_transport(tr_other, uri2, "OtherMac", "macos")?)
+            } catch { e => Result.Err(move e) }
+            match move mismatch_res {
+                .Err(.Protocol { message }) => assert message.contains("Tailscale account mismatch")
+                _ => assert false
+            }
+        }
+    }
+}

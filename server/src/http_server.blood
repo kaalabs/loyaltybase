@@ -76,6 +76,16 @@ priv struct TrustedEdgeIdentity {
     node_id: str
 }
 
+priv enum EdgeAuthOutcome {
+    Allowed { identity: TrustedEdgeIdentity, bootstrap_owner: bool }
+    Denied { code: str, message: str }
+}
+
+priv fn is_unset_or_tagged_owner(raw: str) -> bool {
+    let low = std.text.ascii_lower_str(raw.trim())
+    low.is_empty() || low == "tagged-devices" || low.starts_with("tagged-devices@")
+}
+
 pub linear struct LoyaltyBaseRouter {
     pub store: SharedCardStore
     pub pairing: PairingManager
@@ -142,20 +152,40 @@ priv fn router_config(r: LoyaltyBaseRouter) -> ServerConfiguration {
     std.sync.Shared.with_mutex(r.config) { mut c => c.clone() }
 }
 
-priv fn authenticate_edge(r: LoyaltyBaseRouter, req: HttpRequest) -> Option<TrustedEdgeIdentity> needs { std.sys.Fs } {
+priv fn authenticate_edge(r: LoyaltyBaseRouter, req: HttpRequest, allow_owner_bootstrap: bool) -> EdgeAuthOutcome needs { std.sys.Fs } {
     let cfg = router_config(r)
-    if cfg.edge_secret.is_empty() { return .None }
-    let .Some(supplied) = req.header(HEADER_EDGE_SECRET) else { return .None }
-    if !constant_time_eq(supplied, cfg.edge_secret) { return .None }
+    if cfg.edge_secret.is_empty() {
+        return .Denied { code: "forbidden", message: "Forbidden." }
+    }
+    let .Some(supplied) = req.header(HEADER_EDGE_SECRET) else {
+        return .Denied { code: "forbidden", message: "Forbidden." }
+    }
+    if !constant_time_eq(supplied, cfg.edge_secret) {
+        return .Denied { code: "forbidden", message: "Forbidden." }
+    }
 
     if req.header(HEADER_TS_IS_TAGGED) is .Some(tagged) {
         let low = std.text.ascii_lower_str(tagged.trim())
-        if low == "true" || low == "1" { return .None }
+        if low == "true" || low == "1" {
+            return .Denied {
+                code: "tagged_peer_forbidden"
+                message: "Tagged Tailscale client nodes are not allowed. Sign in the client with a personal Tailscale account or enable Use system Tailscale VPN."
+            }
+        }
     }
 
-    let .Some(raw_login) = req.header(HEADER_TS_USER_LOGIN) else { return .None }
+    let .Some(raw_login) = req.header(HEADER_TS_USER_LOGIN) else {
+        return .Denied { code: "missing_tailscale_login", message: "Tailscale peer identity did not include a user login." }
+    }
     let login = raw_login.trim()
-    if login.is_empty() { return .None }
+    if is_unset_or_tagged_owner(login) {
+        return .Denied { code: "missing_tailscale_login", message: "Tailscale peer identity did not include a personal user login." }
+    }
+
+    let node_id = match req.header(HEADER_TS_NODE_ID) {
+        .Some(n) => n.trim()
+        .None => ""
+    }
 
     let owner_res: Result<Option<str>, loyaltybase_core.CardStoreError> = try {
         Result.Ok(r.store.with { mut st => st.owner_tailscale_login()? }?)
@@ -166,17 +196,33 @@ priv fn authenticate_edge(r: LoyaltyBaseRouter, req: HttpRequest) -> Option<Trus
         .Ok(o) => move o
         .Err(_) => .None
     }
-    let .Some(owner) = move owner_opt else { return .None }
-    if owner.trim().is_empty() { return .None }
-    if std.text.ascii_lower_str(owner.trim()) != std.text.ascii_lower_str(login) {
-        return .None
+    let owner = match move owner_opt {
+        .Some(o) if !is_unset_or_tagged_owner(o) => o.trim()
+        _ => ""
+    }
+    if owner.is_empty() {
+        if allow_owner_bootstrap {
+            return .Allowed {
+                identity: TrustedEdgeIdentity { user_login: move login, node_id: move node_id }
+                bootstrap_owner: true
+            }
+        }
+        return .Denied {
+            code: "owner_not_initialized"
+            message: "Server owner Tailscale account is not initialized yet. Pair a device first or sign in with a personal Tailscale account."
+        }
+    }
+    if std.text.ascii_lower_str(owner) != std.text.ascii_lower_str(login) {
+        return .Denied {
+            code: "tailscale_owner_mismatch"
+            message: "Tailscale account mismatch: server is locked to ${owner}, but this client connected as ${login}."
+        }
     }
 
-    let node_id = match req.header(HEADER_TS_NODE_ID) {
-        .Some(n) => n.trim()
-        .None => ""
+    .Allowed {
+        identity: TrustedEdgeIdentity { user_login: move login, node_id: move node_id }
+        bootstrap_owner: false
     }
-    .Some(TrustedEdgeIdentity { user_login: move login, node_id: move node_id })
 }
 
 priv fn extract_bearer_token(req: HttpRequest) -> Option<str> {
@@ -191,7 +237,7 @@ priv fn extract_bearer_token(req: HttpRequest) -> Option<str> {
     .Some(move tok)
 }
 
-priv fn handle_pair_claim(r: LoyaltyBaseRouter, req: HttpRequest, id: TrustedEdgeIdentity) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn handle_pair_claim(r: LoyaltyBaseRouter, req: HttpRequest, id: TrustedEdgeIdentity, bootstrap_owner: bool) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let claim_req = try {
         loyaltybase_core.decode_pair_claim_request(req.body)?
     } catch {
@@ -219,6 +265,10 @@ priv fn handle_pair_claim(r: LoyaltyBaseRouter, req: HttpRequest, id: TrustedEdg
     let cfg = router_config(r)
     let reg_res: Result<(loyaltybase_core.PairedDeviceSummaryDto, loyaltybase_core.ServerInfoDto), loyaltybase_core.CardStoreError> = try {
         let pair = r.store.with { mut st =>
+            if bootstrap_owner {
+                // Tagged server nodes have no human owner in tsnet Status; lock ownership on first valid pairing code claim.
+                st.set_owner_tailscale_login(.Some(id.user_login.clone()))?
+            }
             let dev = st.register_paired_device(d_name, d_plat, id.user_login, id.node_id, raw_token)?
             let info = st.server_info(cfg.server_version, cfg.capabilities.clone())?
             (move dev, move info)
@@ -460,15 +510,17 @@ priv fn handle_sync_push(
 }
 
 pub fn LoyaltyBaseRouter.route(r: LoyaltyBaseRouter, req: HttpRequest) -> RouteOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let .Some(identity) = authenticate_edge(r, req) else {
-        return .Response { response: HttpResponse.error(403, "forbidden", "Forbidden.") }
+    let allow_bootstrap = req.path == "/api/v1/pair/claim" && req.method == "POST"
+    let (identity, bootstrap_owner) = match authenticate_edge(r, req, allow_bootstrap) {
+        .Allowed { identity, bootstrap_owner } => (move identity, bootstrap_owner)
+        .Denied { code, message } => return .Response { response: HttpResponse.error(403, code, message) }
     }
 
     if req.path == "/api/v1/pair/claim" {
         if req.method != "POST" {
             return .Response { response: HttpResponse.error(405, "method_not_allowed", "Method not allowed.") }
         }
-        return .Response { response: handle_pair_claim(r, req, identity) }
+        return .Response { response: handle_pair_claim(r, req, identity, bootstrap_owner) }
     }
 
     let .Some(bearer) = extract_bearer_token(req) else {

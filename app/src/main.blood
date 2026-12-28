@@ -354,17 +354,22 @@ priv fn reconcile_remote_supervisors(
     let ak = effective_tailscale_auth_key()
     let tok = keychain_read(TAILSCALE_CLIENT_TOKEN_ACCOUNT)
     if prefs.tailscale_server_enabled && prefs.tailscale_client_enabled {
-        // Unified dual mode: EdgeSupervisor runs `tsnet-edge --mode both` (unless system VPN is chosen for client)
+        // Unified dual mode: stop any standalone client helper before EdgeSupervisor starts `tsnet-edge --mode both`
+        client_sup.terminate_child_now()
         sup.request_start(build_edge_config(prefs, app_dir, helper_path, ak.clone()))
         client_sup.request_start(build_client_config(prefs, app_dir, helper_path, ak), tok)
     } else if prefs.tailscale_server_enabled {
+        client_sup.terminate_child_now()
         client_sup.request_stop()
         sup.request_start(build_edge_config(prefs, app_dir, helper_path, ak))
     } else if prefs.tailscale_client_enabled {
+        sup.terminate_child_now()
         sup.request_stop()
         client_sup.request_start(build_client_config(prefs, app_dir, helper_path, ak), tok)
     } else {
+        sup.terminate_child_now()
         sup.request_stop()
+        client_sup.terminate_child_now()
         client_sup.request_stop()
     }
 }

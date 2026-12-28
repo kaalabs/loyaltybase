@@ -207,17 +207,21 @@ func isValidOwnerLogin(login, fqdn string) bool {
 	if trimmed == "" {
 		return false
 	}
+	lower := strings.ToLower(trimmed)
+	if lower == "tagged-devices" || strings.HasPrefix(lower, "tagged-devices@") {
+		return false
+	}
 	if fqdn != "" && strings.EqualFold(trimmed, strings.TrimSuffix(fqdn, ".")) {
 		return false
 	}
-	if strings.HasSuffix(strings.ToLower(trimmed), ".ts.net") && !strings.Contains(trimmed, "@") {
+	if strings.HasSuffix(lower, ".ts.net") && !strings.Contains(trimmed, "@") {
 		return false
 	}
 	return true
 }
 
 func ownerLoginFromStatus(st *ipnstate.Status, fqdn string) string {
-	if st == nil || st.Self == nil {
+	if st == nil || st.Self == nil || st.Self.IsTagged() {
 		return ""
 	}
 	if user, ok := st.User[st.Self.UserID]; ok {
@@ -286,6 +290,49 @@ func validateModeFlags(normMode string, logout bool, stateDir, upstreamUnix, pro
 	return nil
 }
 
+func acquireStateDirLock(ctx context.Context, stateDir string, waitTimeout time.Duration) (*os.File, error) {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create state dir: %w", err)
+	}
+	lockPath := filepath.Join(stateDir, ".tsnet-edge.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open state lock: %w", err)
+	}
+	deadline := time.Now().Add(waitTimeout)
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			_ = f.Truncate(0)
+			_, _ = f.Seek(0, 0)
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			return f, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			_ = f.Close()
+			return nil, fmt.Errorf("lock state dir: %w", err)
+		}
+		if time.Now().After(deadline) {
+			_ = f.Close()
+			return nil, errors.New("another LoyaltyBase Tailscale process is already using this state directory")
+		}
+		select {
+		case <-ctx.Done():
+			_ = f.Close()
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func releaseStateDirLock(f *os.File) {
+	if f == nil {
+		return
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = f.Close()
+}
+
 func main() {
 	var (
 		mode         = flag.String("mode", "server", "Operating mode: server, client, or both")
@@ -323,6 +370,18 @@ func main() {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		stopSignals()
 	}()
+
+	// Prevent two tsnet-edge processes from opening the same state directory concurrently
+	// (which causes Tailscale "duplicate node key" conflicts during mode switches or restarts).
+	lockFile, err := acquireStateDirLock(ctx, strings.TrimSpace(*stateDir), 5*time.Second)
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		emitter.emit(statusEvent{Event: "error", Message: fmt.Sprintf("Tailscale state lock failed: %v", err)})
+		os.Exit(1)
+	}
+	defer releaseStateDirLock(lockFile)
 
 	srv := &tsnet.Server{
 		Hostname:   strings.TrimSpace(*hostname),

@@ -366,6 +366,23 @@ priv fn parse_storm_from_reply(reply: RawHttpReply) -> loyaltybase_core.StormDir
     dir
 }
 
+priv fn extract_server_error_message(body: [u8]) -> Option<str> {
+    if body.len == 0 { return .None }
+    let cur = std.json.Cursor.new(body)
+    let nested: Option<str> = try {
+        let eobj = cur.field("error")?
+        eobj.opt_str("message")?
+    } catch { std.json.Bad { .. } => .None }
+    if nested is .Some(m) && !m.trim().is_empty() {
+        return .Some(m.trim())
+    }
+    let flat: Option<str> = try { cur.opt_str("message")? } catch { std.json.Bad { .. } => .None }
+    if flat is .Some(m) && !m.trim().is_empty() {
+        return .Some(m.trim())
+    }
+    .None
+}
+
 pub fn claim_pairing_via_transport(
     transport: ClientTransport,
     uri: loyaltybase_core.PairingUri,
@@ -385,7 +402,11 @@ pub fn claim_pairing_via_transport(
         std.bytes.of_str(payload)
     )?
     if reply.status != 200 {
-        fail .Protocol { message: "Pairing rejected by server (HTTP ${reply.status}). Generate a fresh pairing link and try again." }
+        let detail = match extract_server_error_message(reply.body.view_of()) {
+            .Some(msg) => "Pairing rejected by server (HTTP ${reply.status}): $msg"
+            .None => "Pairing rejected by server (HTTP ${reply.status}). Generate a fresh pairing link and try again."
+        }
+        fail .Protocol { message: move detail }
     }
     let resp = try { loyaltybase_core.decode_pair_claim_response_json(reply.body)? } catch {
         std.json.Bad { .. } => fail .Protocol { message: "Invalid pairing response from server." }
