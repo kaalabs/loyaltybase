@@ -123,8 +123,6 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                 }
                 v.spacer("tb_sp", .Fill, .Fixed { pt: 1.0 })
 
-                draw_toolbar_update_pill(s, mut v)
-
                 if selected.len() > 1 {
                     ui.kit.button(mut v, "btn_print_multi", "Print ${selected.len()} Cards…", ui.kit.ButtonStyle { kind: .Secondary, disabled: !can_print }, theme, Msg.PrintSelected)
                 }
@@ -360,7 +358,10 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
             }
         }
 
-        // Rex-style Anchored Update Popover Overlay
+        // Floating Rex-style Liquid Glass Update Pill (bottom-right corner)
+        draw_floating_update_pill(s, mut v)
+
+        // Rex-style Anchored Update Popover Overlay (anchored above bottom-right pill)
         draw_update_popover_overlay(s, mut v)
 
         // Delete Confirmation Modal Overlay

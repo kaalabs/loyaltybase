@@ -3,8 +3,9 @@ namespace loyaltybase_app;
 pub const UPDATE_PILL_HEIGHT: f32 = 38.0
 pub const UPDATE_PILL_INNER_H: f32 = 24.0
 pub const UPDATE_PILL_TEXT_MIN_W: f32 = 84.0
-pub const UPDATE_PILL_TEXT_MAX_W: f32 = 172.0
+pub const UPDATE_PILL_TEXT_MAX_W: f32 = 180.0
 pub const UPDATE_PILL_FADE_W: f32 = 16.0
+pub const UPDATE_PILL_EDGE_INSET: f32 = 16.0
 
 // --- Cross-Platform Update Icons (macOS SF Symbols + Linux GPU Vector Canvas) ---
 
@@ -230,30 +231,14 @@ pub fn update_pill_has_close(st: UpdateUiState) -> bool {
     }
 }
 
-/// Computes the maximum horizontal text viewport width for the pill so it never crowds
-/// sibling toolbar controls even at narrow window widths or with dual Remote Access badges.
-priv fn update_pill_max_text_width(s: AppState, viewport_w: f32, has_cta: bool, has_close: bool) -> f32 {
+/// Computes the maximum horizontal text viewport width for the floating bottom-right pill
+/// so it fits comfortably within narrow windows while keeping long messages scrollable.
+priv fn update_pill_max_text_width(_s: AppState, viewport_w: f32, has_cta: bool, has_close: bool) -> f32 {
     if viewport_w <= 0.0 {
         return UPDATE_PILL_TEXT_MAX_W
     }
-    let left_used: f32 = toolbar_leading_inset() + 92.0 // inset + "LoyaltyBase"
-    if s.remote_access_enabled_build {
-        if s.prefs.tailscale_server_enabled && s.prefs.tailscale_client_enabled {
-            left_used += 216.0
-        } else {
-            left_used += 100.0
-        }
-    }
-    if !s.sync_conflicts.is_empty() {
-        left_used += 96.0
-    }
-    let right_used: f32 = 16.0 + 32.0 + 8.0 + 104.0 + 8.0 // right pad + Settings + "+ New Card"
-    if s.selected_ids.len() > 1 {
-        right_used += 132.0
-    }
-    // Pill fixed chrome: left pad (13) + icon (17) + gap (11) + right gap + optional CTA (~106) + optional close (24+6+7)
     let pill_chrome: f32 = 13.0 + 17.0 + 11.0 + (if has_cta { 14.0 + 108.0 } else { 0.0 }) + (if has_close { (if has_cta { 6.0 } else { 10.0 }) + UPDATE_PILL_INNER_H + 7.0 } else { 14.0 })
-    let avail = viewport_w - left_used - right_used - pill_chrome - 16.0
+    let avail = viewport_w - UPDATE_PILL_EDGE_INSET * 2.0 - pill_chrome
     std.num.clamp<f32>(avail, UPDATE_PILL_TEXT_MIN_W, UPDATE_PILL_TEXT_MAX_W)
 }
 
@@ -278,7 +263,7 @@ pub fn sync_update_pill_scroll_bounds(scene: ui.Scene<Msg>, mut u: UpdaterState)
         }
         return changed
     }
-    let pill_id = ui.key("lib_stack").child("lib_root").child("toolbar").child("upd_pill")
+    let pill_id = ui.key("lib_stack").child("upd_pill_float").child("upd_pill")
     let clip_id = pill_id.child("content").child("body_hit").child("lbl_clip")
     let extent_id = clip_id.child("lbl_extent_row").child("lbl_extent")
     let next_max: f32 = match (scene.rect_of(clip_id), scene.rect_of(extent_id)) {
@@ -329,12 +314,21 @@ pub fn step_update_pill_marquee(mut u: UpdaterState, dt_ms: i64) {
     }
 }
 
-/// Renders Superlogical Rex's Liquid Glass toolbar update pill with scrollable status text,
-/// inline tinted capsule action button (e.g. "Relaunch Now"), and concentric circular close button.
-pub fn draw_toolbar_update_pill(s: AppState, mut v: ui.View<Msg>) {
+/// Renders Superlogical Rex's Liquid Glass update pill floating in the bottom-right corner
+/// of the window without blocking clicks or scrolls elsewhere.
+pub fn draw_floating_update_pill(s: AppState, mut v: ui.View<Msg>) {
     if !s.updater.is_pill_visible() {
         return
     }
+    let float_st = v.style(ui.Style {
+        pad: ui.Insets.all(UPDATE_PILL_EDGE_INSET)
+    })
+    v.col("upd_pill_float", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: float_st }) { mut v =>
+        draw_update_pill_content(s, mut v)
+    }
+}
+
+priv fn draw_update_pill_content(s: AppState, mut v: ui.View<Msg>) {
     let st = s.updater.ui_state
     let theme = s.effective_theme()
     let label = update_pill_text(st)
@@ -726,11 +720,17 @@ pub fn draw_update_popover_overlay(s: AppState, mut v: ui.View<Msg>) {
         v.on_click(Msg.UpdateClosePopover)
         v.decorative()
 
-        // Positioned top-right right below the 52pt unified toolbar
+        // Positioned bottom-right directly above the floating update pill
         let frame_st = v.style(ui.Style {
-            pad: ui.Insets { left: 16.0, top: MAC_TOOLBAR_HEIGHT + 6.0, right: 16.0, bottom: 16.0 }
+            pad: ui.Insets {
+                left: UPDATE_PILL_EDGE_INSET
+                top: UPDATE_PILL_EDGE_INSET
+                right: UPDATE_PILL_EDGE_INSET
+                bottom: UPDATE_PILL_EDGE_INSET + UPDATE_PILL_HEIGHT + 8.0
+                specified: true
+            }
         })
-        v.col("upd_pop_frame", ui.Box { w: .Fill, h: .Fill, style: frame_st }) { mut v =>
+        v.col("upd_pop_frame", ui.Box { w: .Fill, h: .Fill, justify: .End, style: frame_st }) { mut v =>
             v.row("upd_pop_row", ui.Box { w: .Fill, h: .Hug }) { mut v =>
                 v.spacer("upd_pop_l_sp", .Fill, .Fixed { pt: 1.0 })
 

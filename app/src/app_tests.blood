@@ -836,7 +836,7 @@ test "Rex update pill, zero-jitter downloading width, 308pt popover, and Setting
         }
     }
 
-    let pill_key = ui.key("lib_stack").child("lib_root").child("toolbar").child("upd_pill")
+    let pill_key = ui.key("lib_stack").child("upd_pill_float").child("upd_pill")
     let pop_panel_key = ui.key("lib_stack").child("upd_pop_overlay").child("upd_pop_frame").child("upd_pop_row").child("upd_pop_panel")
     let shell = ui.FakeShell {}
 
@@ -850,16 +850,39 @@ test "Rex update pill, zero-jitter downloading width, 308pt popover, and Setting
     let _ = s_bg.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
     assert s_bg.rect_of(pill_key) is .None
 
-    // 2. Manual Checking & UpdateAvailable render the 38pt Rex Liquid Glass pill in the toolbar
+    // 2. UpdateAvailable renders the 38pt Rex Liquid Glass pill floating in the bottom-right corner
     state.updater.ui_state = .UpdateAvailable { update: fake_upd.clone() }
     let s_avail = ui.Scene.new<Msg>(980.0, 640.0)
     let _ = s_avail.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    assert s_avail.rect_of(ui.key("lib_stack").child("lib_root").child("toolbar").child("upd_pill")) is .None
     let body_key = pill_key.child("content").child("body_hit")
     let action_btn_key = pill_key.child("content").child("action_btn")
     let close_btn_key = pill_key.child("content").child("close_btn")
     if s_avail.rect_of(pill_key) is .Some(pr) {
         assert pr.h == UPDATE_PILL_HEIGHT
         assert pr.w > 180.0
+        assert std.f32.abs((pr.x + pr.w) - (980.0 - UPDATE_PILL_EDGE_INSET)) < 1.0
+        assert std.f32.abs((pr.y + pr.h) - (640.0 - UPDATE_PILL_EDGE_INSET)) < 1.0
+    } else {
+        assert false
+    }
+    // Floating pill overlay never blocks clicks on controls elsewhere in the window (e.g. top-right Settings button)
+    let settings_btn_key = ui.key("lib_stack").child("lib_root").child("toolbar").child("btn_settings")
+    if s_avail.rect_of(settings_btn_key) is .Some(sr) {
+        state.settings.open = false
+        let sx = sr.x + sr.w * 0.5
+        let sy = sr.y + sr.h * 0.5
+        s_avail.input_with(mut state, ui.Input.Down { x: sx, y: sy }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        s_avail.input_with(mut state, ui.Input.Up { x: sx, y: sy }, draw_library_window, { mut s, move msg, move cmds =>
+            if msg is .OpenSettings { s.settings.open = true }
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        assert state.settings.open
+        state.settings.open = false
     } else {
         assert false
     }
@@ -890,12 +913,13 @@ test "Rex update pill, zero-jitter downloading width, 308pt popover, and Setting
         assert false
     }
 
-    // 3. Open popover renders at 308pt width below the 52pt toolbar and dismisses on Escape
+    // 3. Open popover renders at 308pt width anchored above the bottom-right pill and dismisses on Escape
     let s_pop = ui.Scene.new<Msg>(980.0, 640.0)
     let _ = s_pop.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
     if s_pop.rect_of(pop_panel_key) is .Some(pop_r) {
         assert pop_r.w == 308.0
-        assert pop_r.y >= 58.0
+        assert std.f32.abs((pop_r.x + pop_r.w) - (980.0 - UPDATE_PILL_EDGE_INSET)) < 1.0
+        assert pop_r.y + pop_r.h <= 640.0 - UPDATE_PILL_EDGE_INSET - UPDATE_PILL_HEIGHT
     } else {
         assert false
     }
