@@ -4,7 +4,7 @@
 # with Blood 0.0.25+, Clang 19+, wgpu-native v29, and Go (optional, for Tailscale sync).
 
 pkgname=loyaltybase
-pkgver=2.6.4
+pkgver=2.6.5
 pkgrel=1
 pkgdesc="Native loyalty card manager for scanning, designing, printing, and privately syncing barcode and QR cards"
 arch=('x86_64')
