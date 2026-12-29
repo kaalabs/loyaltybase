@@ -1,74 +1,86 @@
 namespace loyaltybase_app;
 
+pub const UPDATE_PILL_HEIGHT: f32 = 38.0
+pub const UPDATE_PILL_INNER_H: f32 = 24.0
+pub const UPDATE_PILL_TEXT_MIN_W: f32 = 84.0
+pub const UPDATE_PILL_TEXT_MAX_W: f32 = 172.0
+pub const UPDATE_PILL_FADE_W: f32 = 16.0
+
 // --- Cross-Platform Update Icons (macOS SF Symbols + Linux GPU Vector Canvas) ---
 
-priv fn draw_update_box_icon(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+priv fn draw_update_check_icon(mut v: ui.View<Msg>, key: str, fg: ui.Color, cutout: ui.Color) {
     if std.os.macos() {
-        v.system_symbol(key, "shippingbox.fill", 14.0, 12.0, ui.FACE_SEMIBOLD, ui.IconTint.Color { color })
+        v.system_symbol(key, "checkmark.circle.fill", 17.0, 16.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: fg })
         return
     }
-    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
-        let st = ui.canvas.StrokeStyle { width: 1.35, ink: color, caps: 1u32 }
-        let top = ui.canvas.Pt.new(7.0, 1.8)
-        let r_top = ui.canvas.Pt.new(12.2, 4.4)
-        let r_bot = ui.canvas.Pt.new(12.2, 9.8)
-        let bot = ui.canvas.Pt.new(7.0, 12.4)
-        let l_bot = ui.canvas.Pt.new(1.8, 9.8)
-        let l_top = ui.canvas.Pt.new(1.8, 4.4)
-        let mid = ui.canvas.Pt.new(7.0, 7.0)
-        c.line(top, r_top, st)
-        c.line(r_top, r_bot, st)
-        c.line(r_bot, bot, st)
-        c.line(bot, l_bot, st)
-        c.line(l_bot, l_top, st)
-        c.line(l_top, top, st)
-        c.line(l_top, mid, st)
-        c.line(r_top, mid, st)
-        c.line(mid, bot, st)
+    let disc_st = v.style(ui.Style {
+        bg: .Some(fg)
+        corners: .Circle
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: 17.0 }, h: .Fixed { pt: 17.0 }, align: .Center, justify: .Center, style: disc_st }) { mut v =>
+        v.canvas_static("${key}_chk", ui.Size { w: 17.0, h: 17.0 }) { mut c =>
+            let st = ui.canvas.StrokeStyle { width: 1.85, ink: cutout, caps: 1u32 }
+            c.line(ui.canvas.Pt.new(5.1, 8.9), ui.canvas.Pt.new(7.6, 11.4), st)
+            c.line(ui.canvas.Pt.new(7.6, 11.4), ui.canvas.Pt.new(12.2, 5.9), st)
+        }
     }
 }
 
-priv fn draw_update_restart_icon(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+priv fn draw_update_download_icon(mut v: ui.View<Msg>, key: str, fg: ui.Color, cutout: ui.Color) {
     if std.os.macos() {
-        v.system_symbol(key, "arrow.clockwise.circle.fill", 14.0, 12.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color })
+        v.system_symbol(key, "arrow.down.circle.fill", 17.0, 16.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: fg })
         return
     }
-    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
-        let st = ui.canvas.StrokeStyle { width: 1.5, ink: color, caps: 1u32 }
-        c.arc(ui.canvas.Pt.new(7.0, 7.0), 4.8, -1.1, 4.4, st)
-        c.line(ui.canvas.Pt.new(9.2, 2.0), ui.canvas.Pt.new(11.3, 4.0), st)
-        c.line(ui.canvas.Pt.new(8.5, 4.4), ui.canvas.Pt.new(11.3, 4.0), st)
+    let disc_st = v.style(ui.Style {
+        bg: .Some(fg)
+        corners: .Circle
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: 17.0 }, h: .Fixed { pt: 17.0 }, align: .Center, justify: .Center, style: disc_st }) { mut v =>
+        v.canvas_static("${key}_arr", ui.Size { w: 17.0, h: 17.0 }) { mut c =>
+            let st = ui.canvas.StrokeStyle { width: 1.75, ink: cutout, caps: 1u32 }
+            c.line(ui.canvas.Pt.new(8.5, 4.7), ui.canvas.Pt.new(8.5, 11.7), st)
+            c.line(ui.canvas.Pt.new(5.6, 9.1), ui.canvas.Pt.new(8.5, 12.0), st)
+            c.line(ui.canvas.Pt.new(11.4, 9.1), ui.canvas.Pt.new(8.5, 12.0), st)
+        }
     }
 }
 
 priv fn draw_update_info_icon(mut v: ui.View<Msg>, key: str, color: ui.Color) {
     if std.os.macos() {
-        v.system_symbol(key, "info.circle", 14.0, 12.5, ui.FACE_MEDIUM, ui.IconTint.Color { color })
+        v.system_symbol(key, "info.circle.fill", 17.0, 16.0, ui.FACE_MEDIUM, ui.IconTint.Color { color })
         return
     }
-    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
-        let st = ui.canvas.StrokeStyle { width: 1.35, ink: color, caps: 1u32 }
-        c.arc(ui.canvas.Pt.new(7.0, 7.0), 5.4, 0.0, 6.2831853, st)
-        c.line(ui.canvas.Pt.new(7.0, 6.2), ui.canvas.Pt.new(7.0, 10.0), st)
-        c.line(ui.canvas.Pt.new(7.0, 4.1), ui.canvas.Pt.new(7.0, 4.3), st)
+    v.canvas_static(key, ui.Size { w: 17.0, h: 17.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink: color, caps: 1u32 }
+        c.arc(ui.canvas.Pt.new(8.5, 8.5), 6.5, 0.0, 6.2831853, st)
+        c.line(ui.canvas.Pt.new(8.5, 7.6), ui.canvas.Pt.new(8.5, 12.0), st)
+        c.line(ui.canvas.Pt.new(8.5, 5.0), ui.canvas.Pt.new(8.5, 5.2), st)
     }
 }
 
 priv fn draw_update_warn_icon(mut v: ui.View<Msg>, key: str, color: ui.Color) {
     if std.os.macos() {
-        v.system_symbol(key, "exclamationmark.triangle.fill", 14.0, 12.0, ui.FACE_SEMIBOLD, ui.IconTint.Color { color })
+        v.system_symbol(key, "exclamationmark.triangle.fill", 16.0, 14.5, ui.FACE_SEMIBOLD, ui.IconTint.Color { color })
         return
     }
-    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
-        let st = ui.canvas.StrokeStyle { width: 1.35, ink: color, caps: 1u32 }
-        let top = ui.canvas.Pt.new(7.0, 2.0)
-        let br = ui.canvas.Pt.new(12.2, 11.8)
-        let bl = ui.canvas.Pt.new(1.8, 11.8)
+    v.canvas_static(key, ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.45, ink: color, caps: 1u32 }
+        let top = ui.canvas.Pt.new(8.0, 2.2)
+        let br = ui.canvas.Pt.new(14.0, 13.4)
+        let bl = ui.canvas.Pt.new(2.0, 13.4)
         c.line(top, br, st)
         c.line(br, bl, st)
         c.line(bl, top, st)
-        c.line(ui.canvas.Pt.new(7.0, 5.4), ui.canvas.Pt.new(7.0, 8.6), st)
-        c.line(ui.canvas.Pt.new(7.0, 10.1), ui.canvas.Pt.new(7.0, 10.3), st)
+        c.line(ui.canvas.Pt.new(8.0, 6.1), ui.canvas.Pt.new(8.0, 9.8), st)
+        c.line(ui.canvas.Pt.new(8.0, 11.4), ui.canvas.Pt.new(8.0, 11.6), st)
+    }
+}
+
+priv fn draw_update_close_icon(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    v.canvas_static(key, ui.Size { w: 10.0, h: 10.0 }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: 1.45, ink: color, caps: 1u32 }
+        c.line(ui.canvas.Pt.new(2.1, 2.1), ui.canvas.Pt.new(7.9, 7.9), st)
+        c.line(ui.canvas.Pt.new(7.9, 2.1), ui.canvas.Pt.new(2.1, 7.9), st)
     }
 }
 
@@ -102,19 +114,19 @@ priv fn draw_arrow_up_right_icon(mut v: ui.View<Msg>, key: str, color: ui.Color)
     }
 }
 
-/// Smooth GPU-rendered circular progress ring matching Rex / Ghostty's `ProgressRingView`.
+/// Smooth GPU-rendered circular progress ring matching Rex's `ProgressRingView`.
 priv fn draw_update_progress_ring(mut v: ui.View<Msg>, key: str, progress: f32, fg: ui.Color) {
     let clamped = if progress < 0.0 { 0.0f32 } else if progress > 1.0 { 1.0f32 } else { progress }
-    let track = fg.with_alpha(0.22)
-    v.canvas_static(key, ui.Size { w: 14.0, h: 14.0 }) { mut c =>
-        let center = ui.canvas.Pt.new(7.0, 7.0)
+    let track = fg.with_alpha(0.24)
+    v.canvas_static(key, ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+        let center = ui.canvas.Pt.new(8.0, 8.0)
         let tau: f32 = 6.2831853
         let start: f32 = -1.5707963
-        let track_st = ui.canvas.StrokeStyle { width: 1.9, ink: track, caps: 1u32 }
-        c.arc(center, 5.1, 0.0, tau, track_st)
+        let track_st = ui.canvas.StrokeStyle { width: 2.0, ink: track, caps: 1u32 }
+        c.arc(center, 5.8, 0.0, tau, track_st)
         if clamped > 0.01 {
-            let fill_st = ui.canvas.StrokeStyle { width: 1.9, ink: fg, caps: 1u32 }
-            c.arc(center, 5.1, start, start + clamped * tau, fill_st)
+            let fill_st = ui.canvas.StrokeStyle { width: 2.0, ink: fg, caps: 1u32 }
+            c.arc(center, 5.8, start, start + clamped * tau, fill_st)
         }
     }
 }
@@ -129,146 +141,517 @@ pub fn update_download_progress_ratio(downloaded_bytes: u64, total_bytes: u64) -
 pub fn update_pill_text(st: UpdateUiState) -> str {
     match st {
         .Idle => ""
-        .Checking { .. } => "Checking for Updates…"
-        .UpdateAvailable { update } => "Update Available: ${update.version}"
-        .Downloading { downloaded_bytes, total_bytes, .. } => {
+        .Checking { .. } => "Checking for updates…"
+        .UpdateAvailable { update } => "Update ${update.version} available."
+        .Downloading { update, downloaded_bytes, total_bytes, .. } => {
             if update_download_progress_ratio(downloaded_bytes, total_bytes) is .Some(r) {
                 let pct = std.f64.round(r.to_f64() * 100.0).to_u64()
-                "Downloading: ${pct}%"
+                "Downloading ${update.version} (${pct}%)…"
             } else {
-                "Downloading…"
+                "Downloading ${update.version}…"
             }
         }
-        .Preparing { .. } => "Preparing…"
+        .Preparing { detail, .. } => {
+            let trimmed = detail.trim()
+            if !trimmed.is_empty() { trimmed } else { "Preparing update…" }
+        }
         .ReadyToInstall { update, .. } => {
             if std.os.linux() {
-                "Install Update: ${update.version}"
+                "Update ${update.version} ready."
             } else {
-                "Restart to Update"
+                "Update installed."
             }
         }
-        .Installing { .. } => "Installing…"
-        .NotFound { .. } => "No Updates Available"
-        .Error { .. } => "Update Failed"
+        .Installing { detail, .. } => {
+            let trimmed = detail.trim()
+            if !trimmed.is_empty() { trimmed } else { "Installing update…" }
+        }
+        .NotFound { .. } => "No updates available."
+        .Error { message, .. } => {
+            let trimmed = message.trim()
+            if !trimmed.is_empty() {
+                "Update failed: ${trimmed}"
+            } else {
+                "Update failed."
+            }
+        }
+    }
+}
+
+/// Stable scroll-identity key so downloading percentage ticks do not reset horizontal scroll position.
+pub fn update_pill_scroll_key(st: UpdateUiState) -> str {
+    match st {
+        .Idle => ""
+        .Checking { .. } => "checking"
+        .UpdateAvailable { update } => "avail:${update.version}"
+        .Downloading { update, .. } => "dl:${update.version}"
+        .Preparing { update, detail } => "prep:${update.version}:${detail}"
+        .ReadyToInstall { update, .. } => "ready:${update.version}"
+        .Installing { update, detail } => "inst:${update.version}:${detail}"
+        .NotFound { .. } => "not_found"
+        .Error { message, .. } => "err:${message}"
     }
 }
 
 pub fn update_pill_reserved_text(st: UpdateUiState) -> str {
     match st {
-        .Downloading { .. } => "Downloading: 100%"
+        .Downloading { update, .. } => "Downloading ${update.version} (100%)…"
         _ => update_pill_text(st)
     }
 }
 
-/// Renders Superlogical Rex's unobtrusive titlebar/toolbar update pill.
+pub fn update_pill_cta_label(st: UpdateUiState, can_self_update: bool) -> Option<str> {
+    match st {
+        .ReadyToInstall { .. } => {
+            if !can_self_update {
+                .Some("Download…")
+            } else if std.os.linux() {
+                .Some("Install Now")
+            } else {
+                .Some("Relaunch Now")
+            }
+        }
+        .UpdateAvailable { .. } => {
+            if can_self_update {
+                .Some("Update Now")
+            } else {
+                .Some("Download…")
+            }
+        }
+        .Error { .. } => .Some("Retry")
+        _ => .None
+    }
+}
+
+pub fn update_pill_has_close(st: UpdateUiState) -> bool {
+    match st {
+        .Idle | .Preparing { .. } | .Installing { .. } => false
+        _ => true
+    }
+}
+
+/// Computes the maximum horizontal text viewport width for the pill so it never crowds
+/// sibling toolbar controls even at narrow window widths or with dual Remote Access badges.
+priv fn update_pill_max_text_width(s: AppState, viewport_w: f32, has_cta: bool, has_close: bool) -> f32 {
+    if viewport_w <= 0.0 {
+        return UPDATE_PILL_TEXT_MAX_W
+    }
+    let left_used: f32 = toolbar_leading_inset() + 92.0 // inset + "LoyaltyBase"
+    if s.remote_access_enabled_build {
+        if s.prefs.tailscale_server_enabled && s.prefs.tailscale_client_enabled {
+            left_used += 216.0
+        } else {
+            left_used += 100.0
+        }
+    }
+    if !s.sync_conflicts.is_empty() {
+        left_used += 96.0
+    }
+    let right_used: f32 = 16.0 + 32.0 + 8.0 + 104.0 + 8.0 // right pad + Settings + "+ New Card"
+    if s.selected_ids.len() > 1 {
+        right_used += 132.0
+    }
+    // Pill fixed chrome: left pad (13) + icon (17) + gap (11) + right gap + optional CTA (~106) + optional close (24+6+7)
+    let pill_chrome: f32 = 13.0 + 17.0 + 11.0 + (if has_cta { 14.0 + 108.0 } else { 0.0 }) + (if has_close { (if has_cta { 6.0 } else { 10.0 }) + UPDATE_PILL_INNER_H + 7.0 } else { 14.0 })
+    let avail = viewport_w - left_used - right_used - pill_chrome - 16.0
+    std.num.clamp<f32>(avail, UPDATE_PILL_TEXT_MIN_W, UPDATE_PILL_TEXT_MAX_W)
+}
+
+/// Reads the laid-out pill text viewport and full single-line width from `scene` and updates `u.pill_scroll_max`.
+pub fn sync_update_pill_scroll_bounds(scene: ui.Scene<Msg>, mut u: UpdaterState) -> bool {
+    let key = update_pill_scroll_key(u.ui_state)
+    let changed = false
+    if u.pill_scroll_key != key {
+        u.pill_scroll_key = move key
+        u.pill_scroll_x = 0.0
+        u.pill_scroll_dir = 1
+        u.pill_scroll_pause_ms = 1600
+        u.pill_drag_active = false
+        u.pill_drag_moved = false
+        changed = true
+    }
+    if !u.is_pill_visible() {
+        if u.pill_scroll_max != 0.0 || u.pill_scroll_x != 0.0 {
+            u.pill_scroll_max = 0.0
+            u.pill_scroll_x = 0.0
+            changed = true
+        }
+        return changed
+    }
+    let pill_id = ui.key("lib_stack").child("lib_root").child("toolbar").child("upd_pill")
+    let clip_id = pill_id.child("content").child("body_hit").child("lbl_clip")
+    let extent_id = clip_id.child("lbl_extent_row").child("lbl_extent")
+    let next_max: f32 = match (scene.rect_of(clip_id), scene.rect_of(extent_id)) {
+        (.Some(cr), .Some(er)) => std.num.max<f32>(0.0, er.w - cr.w)
+        _ => 0.0
+    }
+    if std.f32.abs(next_max - u.pill_scroll_max) > 0.25 {
+        u.pill_scroll_max = next_max
+        if u.pill_scroll_x > next_max {
+            u.pill_scroll_x = next_max
+        }
+        changed = true
+    }
+    changed
+}
+
+/// Advances the smooth horizontal marquee animation by `dt_ms` milliseconds when overflowing.
+pub fn step_update_pill_marquee(mut u: UpdaterState, dt_ms: i64) {
+    if !u.should_tick_pill_scroll() || dt_ms <= 0 {
+        return
+    }
+    if u.pill_scroll_pause_ms > 0 {
+        u.pill_scroll_pause_ms -= dt_ms
+        if u.pill_scroll_pause_ms < 0 {
+            u.pill_scroll_pause_ms = 0
+        }
+        return
+    }
+    let dt_s = dt_ms.to_f32() / 1000.0
+    if u.pill_scroll_dir >= 0 {
+        let next = u.pill_scroll_x + 30.0 * dt_s
+        if next >= u.pill_scroll_max {
+            u.pill_scroll_x = u.pill_scroll_max
+            u.pill_scroll_dir = -1
+            u.pill_scroll_pause_ms = 1400
+        } else {
+            u.pill_scroll_x = next
+        }
+    } else {
+        let next = u.pill_scroll_x - 38.0 * dt_s
+        if next <= 0.0 {
+            u.pill_scroll_x = 0.0
+            u.pill_scroll_dir = 1
+            u.pill_scroll_pause_ms = 1800
+        } else {
+            u.pill_scroll_x = next
+        }
+    }
+}
+
+/// Renders Superlogical Rex's Liquid Glass toolbar update pill with scrollable status text,
+/// inline tinted capsule action button (e.g. "Relaunch Now"), and concentric circular close button.
 pub fn draw_toolbar_update_pill(s: AppState, mut v: ui.View<Msg>) {
     if !s.updater.is_pill_visible() {
         return
     }
     let st = s.updater.ui_state
     let theme = s.effective_theme()
-    let white = ui.Color.from_rgb(0xffffffu32, 1.0)
     let label = update_pill_text(st)
     let reserved = update_pill_reserved_text(st)
+    let cta_opt = update_pill_cta_label(st, s.updater.target_status.can_self_update)
+    let has_cta = cta_opt is .Some(_)
+    let has_close = update_pill_has_close(st)
 
-    let (bg, fg, border, border_w, hover_pole): (ui.Color, ui.Color, ui.Color, f32, ui.Color) = match st {
-        .UpdateAvailable { .. } | .ReadyToInstall { .. } => (
-            color_accent(theme),
-            white,
-            ui.Color.clear(),
-            0.0f32,
-            ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    let pill_bg = color_update_pill_bg(theme)
+    let fade_bg = color_update_pill_fade_bg(theme)
+    let pill_rim = color_update_pill_rim(theme)
+    let cutout_bg = match theme {
+        .Dark => ui.Color.srgb(28, 30, 32, 1.0)
+        .Light => ui.Color.srgb(255, 255, 255, 1.0)
+    }
+
+    let (fg, btn_bg, btn_pole): (ui.Color, ui.Color, ui.Color) = match st {
+        .ReadyToInstall { .. } => (
+            color_update_pill_ready_fg(theme),
+            color_update_pill_ready_btn_bg(theme),
+            color_update_pill_ready_fg(theme),
         )
-        .NotFound { .. } => (
-            color_bg_update_info_pill(theme),
-            white,
-            ui.Color.clear(),
-            0.0f32,
-            ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+        .UpdateAvailable { .. } => (
+            color_update_pill_accent_fg(theme),
+            color_update_pill_accent_btn_bg(theme),
+            color_update_pill_accent_fg(theme),
         )
         .Error { .. } => (
-            color_bg_update_error_pill(theme),
-            color_warn(theme),
-            color_warn(theme).with_alpha(0.38),
-            1.0f32,
-            color_warn(theme)
+            color_update_pill_warn_fg(theme),
+            color_update_pill_warn_btn_bg(theme),
+            color_update_pill_warn_fg(theme),
         )
-        .Downloading { .. } => (
-            color_bg_surface(theme),
-            color_text_primary(theme),
-            color_accent(theme).with_alpha(0.50),
-            1.0f32,
-            match theme {
-                .Dark => ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
-                .Light => ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
-            }
+        .NotFound { .. } => (
+            color_update_pill_accent_fg(theme),
+            color_update_pill_accent_btn_bg(theme),
+            color_update_pill_accent_fg(theme),
         )
         _ => (
-            color_bg_surface(theme),
             color_text_primary(theme),
-            color_border_subtle(theme),
-            1.0f32,
-            match theme {
-                .Dark => ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
-                .Light => ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
-            }
+            color_update_pill_accent_btn_bg(theme),
+            color_update_pill_accent_fg(theme),
         )
     }
 
-    let hover_bg = Option.Some(ui.Color.over_srgb(bg, hover_pole, 0.08))
-    let pressed_bg = Option.Some(ui.Color.over_srgb(bg, hover_pole, 0.16))
-    let pill_font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    let pill_font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    let text_w = v.measure_text(label, pill_font)
+    let reserved_w = v.measure_text(reserved, pill_font)
+    let full_text_w = std.f32.ceil(text_w) + 2.0
+    let box_target_w = std.f32.ceil(std.num.max<f32>(text_w, reserved_w)) + 2.0
+    let max_text_w = update_pill_max_text_width(s, v.vp().w, has_cta, has_close)
+    let viewport_w = if box_target_w > max_text_w { max_text_w } else { box_target_w }
+    let overflow = std.num.max<f32>(0.0, full_text_w - viewport_w)
 
-    v.stack("upd_pill", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 } }) { mut v =>
-        let action_id = v.scope_id().child("action")
-        let action_st = v.style(ui.Style {
-            font: ui.Font.sized(0.0, 0u8)
-            bg: .Some(bg)
-            hover_bg
-            pressed_bg
-            border: .Some(border)
-            border_w
-            radius: 13.0
-            pad: ui.Insets.zero()
-            focus_for: action_id
+    let same_key = s.updater.pill_scroll_key == update_pill_scroll_key(st) || s.updater.pill_scroll_key.is_empty()
+    let raw_scroll = if same_key { s.updater.pill_scroll_x } else { 0.0f32 }
+    let effective_scroll = if overflow <= 0.5 {
+        0.0f32
+    } else {
+        std.num.clamp<f32>(raw_scroll, 0.0, overflow)
+    }
+
+    let glass_rim = match theme {
+        .Dark => ui.GlassRim {
+            width: 0.75
+            glow_spread: 3.5
+            glow: 0.010
+            prism: 0.0
+            sheen: 0.58
+            corner: 0.40
+            wash: 0.0
+        }
+        .Light => ui.GlassRim {
+            width: 0.85
+            glow_spread: 3.0
+            glow: 0.008
+            prism: 0.0
+            sheen: 0.70
+            corner: 0.45
+            wash: 0.0
+        }
+    }
+    let shadow_alpha: f32 = match theme {
+        .Dark => 0.28
+        .Light => 0.10
+    }
+
+    v.stack("upd_pill", ui.Box { w: .Hug, h: .Fixed { pt: UPDATE_PILL_HEIGHT } }) { mut v =>
+        let shell_st = v.style(ui.Style {
+            bg: .Some(pill_bg)
+            border: .Some(pill_rim)
+            border_w: 1.0
+            corners: .Capsule
+            radius: UPDATE_PILL_HEIGHT * 0.5
+            glass: .Pill
+            glass_rim: .Some(glass_rim)
+            shadow_blur: 10.0
+            shadow_dy: 2.0
+            shadow_alpha
         })
-        v.button_box("action", label, .Fill, .Fill, action_st, Msg.UpdateTogglePopover)
+        v.rect("pill_bg", ui.Box { w: .Fill, h: .Fill, style: shell_st })
+        v.decorative()
 
-        let row_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 0.0) })
-        v.row("content", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, style: row_st }) { mut v =>
-            v.decorative()
-            match st {
-                .Checking { .. } | .Preparing { .. } | .Installing { .. } => {
-                    ui.kit.spinner(mut v, "upd_spin", 13.0, color_accent(theme))
+        let right_pad: f32 = if has_close { 7.0 } else { 14.0 }
+        let content_st = v.style(ui.Style {
+            pad: ui.Insets { left: 0.0, top: 0.0, right: right_pad, bottom: 0.0, specified: true }
+        })
+        v.row("content", ui.Box { w: .Hug, h: .Fill, align: .Center, style: content_st }) { mut v =>
+            let body_right_pad: f32 = if has_cta { 14.0 } else if has_close { 10.0 } else { 0.0 }
+            let body_st = v.style(ui.Style {
+                pad: ui.Insets { left: 13.0, top: 0.0, right: body_right_pad, bottom: 0.0, specified: true }
+            })
+            v.row("body_hit", ui.Box { w: .Hug, h: .Fill, gap: 11.0, align: .Center, style: body_st }) { mut v =>
+                v.describe(0, label)
+                match st {
+                    .Checking { .. } | .Preparing { .. } | .Installing { .. } => {
+                        ui.kit.spinner(mut v, "upd_spin", 15.0, color_update_pill_accent_fg(theme))
+                    }
+                    .UpdateAvailable { .. } => {
+                        draw_update_download_icon(mut v, "upd_ico", fg, cutout_bg)
+                    }
+                    .Downloading { downloaded_bytes, total_bytes, .. } => {
+                        if update_download_progress_ratio(downloaded_bytes, total_bytes) is .Some(ratio) {
+                            draw_update_progress_ring(mut v, "upd_ring", ratio, color_update_pill_accent_fg(theme))
+                        } else {
+                            ui.kit.spinner(mut v, "upd_dl_spin", 15.0, color_update_pill_accent_fg(theme))
+                        }
+                    }
+                    .ReadyToInstall { .. } => {
+                        draw_update_check_icon(mut v, "upd_chk_ico", fg, cutout_bg)
+                    }
+                    .NotFound { .. } => {
+                        draw_update_info_icon(mut v, "upd_nf_ico", fg)
+                    }
+                    .Error { .. } => {
+                        draw_update_warn_icon(mut v, "upd_err_ico", fg)
+                    }
+                    .Idle => ()
                 }
-                .UpdateAvailable { .. } => {
-                    draw_update_box_icon(mut v, "upd_ico", fg)
-                }
-                .Downloading { downloaded_bytes, total_bytes, .. } => {
-                    if update_download_progress_ratio(downloaded_bytes, total_bytes) is .Some(ratio) {
-                        draw_update_progress_ring(mut v, "upd_ring", ratio, color_accent(theme))
-                    } else {
-                        ui.kit.spinner(mut v, "upd_dl_spin", 13.0, color_accent(theme))
+
+                let clip_st = v.style(ui.Style { clip_children: true })
+                v.stack("lbl_clip", ui.Box { w: .Fixed { pt: viewport_w }, h: .Fixed { pt: UPDATE_PILL_INNER_H }, style: clip_st }) { mut v =>
+                    v.decorative()
+                    let _ = v.paint_text(label, ui.PaintText {
+                        at: ui.Rect.new(0.0, 0.0, full_text_w + 4.0, UPDATE_PILL_INNER_H)
+                        color: fg
+                        font: pill_font
+                        pin_x: .Start
+                        pin_y: .Center
+                        trim_cap: true
+                        shift_x: -effective_scroll
+                    })
+
+                    // Hidden 0pt-height extent carrier so sync_update_pill_scroll_bounds reads exact measured width
+                    v.row("lbl_extent_row", ui.Box { w: .Hug, h: .Fixed { pt: 0.0 } }) { mut v =>
+                        v.decorative()
+                        v.spacer("lbl_extent", .Fixed { pt: full_text_w }, .Fixed { pt: 0.0 })
+                    }
+
+                    // Soft edge fade gradients when horizontal text overflows on left or right
+                    if effective_scroll > 0.5 {
+                        let fade_w = std.num.min<f32>(UPDATE_PILL_FADE_W, viewport_w * 0.25)
+                        let fade_a = std.num.clamp<f32>(effective_scroll / 8.0, 0.0, 1.0)
+                        let fade_l_st = v.style(ui.Style {
+                            gradient: .Some(ui.Gradient {
+                                from: fade_bg.with_alpha(fade_a)
+                                to: fade_bg.with_alpha(0.0)
+                                vertical: false
+                            })
+                        })
+                        v.row("fade_l_wrap", ui.Box { w: .Fill, h: .Fill, justify: .Start }) { mut v =>
+                            v.decorative()
+                            v.rect("fade_l", ui.Box { w: .Fixed { pt: fade_w }, h: .Fill, style: fade_l_st })
+                        }
+                    }
+                    let rem_right = overflow - effective_scroll
+                    if rem_right > 0.5 {
+                        let fade_w = std.num.min<f32>(UPDATE_PILL_FADE_W, viewport_w * 0.25)
+                        let fade_a = std.num.clamp<f32>(rem_right / 8.0, 0.0, 1.0)
+                        let fade_r_st = v.style(ui.Style {
+                            gradient: .Some(ui.Gradient {
+                                from: fade_bg.with_alpha(0.0)
+                                to: fade_bg.with_alpha(fade_a)
+                                vertical: false
+                            })
+                        })
+                        v.row("fade_r_wrap", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                            v.decorative()
+                            v.rect("fade_r", ui.Box { w: .Fixed { pt: fade_w }, h: .Fill, style: fade_r_st })
+                        }
                     }
                 }
-                .ReadyToInstall { .. } => {
-                    draw_update_restart_icon(mut v, "upd_rst_ico", fg)
+            }
+            let drag_active = s.updater.pill_drag_active
+            let is_hov = s.updater.pill_scroll_hovered
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Wheel { dx, dy, .. } => {
+                        if overflow > 0.5 {
+                            let delta = if std.f32.abs(dx) > 0.01 { dx } else { dy }
+                            if std.f32.abs(delta) > 0.01 {
+                                ui.Reply.Send(Msg.UpdatePillScrollBy { delta, max_scroll: overflow })
+                            } else {
+                                ui.Reply.Pass
+                            }
+                        } else {
+                            ui.Reply.Pass
+                        }
+                    }
+                    .Down { button: .Left, .. } => {
+                        ui.Reply.Send(Msg.UpdatePillPointerDown { abs_x: ev.rect.x + ev.x })
+                    }
+                    .Move => {
+                        if drag_active {
+                            ui.Reply.Send(Msg.UpdatePillDragMove { abs_x: ev.rect.x + ev.x, max_scroll: overflow })
+                        } else if overflow > 0.5 && !is_hov {
+                            ui.Reply.Send(Msg.UpdatePillHover { hovered: true })
+                        } else {
+                            ui.Reply.Pass
+                        }
+                    }
+                    .Leave => {
+                        if is_hov {
+                            ui.Reply.Send(Msg.UpdatePillHover { hovered: false })
+                        } else {
+                            ui.Reply.Pass
+                        }
+                    }
+                    .Up { button: .Left } => {
+                        if drag_active {
+                            ui.Reply.Send(Msg.UpdatePillPointerUp)
+                        } else {
+                            ui.Reply.Pass
+                        }
+                    }
+                    .Cancel => {
+                        if drag_active {
+                            ui.Reply.Send(Msg.UpdatePillDragCancel)
+                        } else {
+                            ui.Reply.Pass
+                        }
+                    }
+                    _ => ui.Reply.Pass
                 }
-                .NotFound { .. } => {
-                    draw_update_info_icon(mut v, "upd_nf_ico", fg)
-                }
-                .Error { .. } => {
-                    draw_update_warn_icon(mut v, "upd_err_ico", fg)
-                }
-                .Idle => ()
             }
 
-            // Lock pill width to reserved text (e.g. "Downloading: 100%") so percentage ticks never cause jitter
-            v.stack("lbl_slot", ui.Box { w: .Hug, h: .Hug }) { mut v =>
-                let hidden_st = v.style(ui.Style { font: pill_font, color: .Some(fg), opacity: 0.0 })
-                v.text("reserve", reserved, hidden_st)
-                let visible_st = v.style(ui.Style { font: pill_font, color: .Some(fg) })
-                v.text("label", label, visible_st)
+            if cta_opt is .Some(cta_label) {
+                let cta_msg = match st {
+                    .Error { .. } => Msg.UpdateRetry
+                    _ => Msg.UpdateStartInstall
+                }
+                let cta_hover = ui.Color.over_srgb(btn_bg, btn_pole, 0.12)
+                let cta_pressed = ui.Color.over_srgb(btn_bg, btn_pole, 0.22)
+                v.stack("action_btn", ui.Box { w: .Hug, h: .Fixed { pt: UPDATE_PILL_INNER_H } }) { mut v =>
+                    let aid = v.scope_id().child("action")
+                    let btn_st = v.style(ui.Style {
+                        font: ui.Font.sized(0.0, 0u8)
+                        bg: .Some(btn_bg)
+                        hover_bg: .Some(cta_hover)
+                        pressed_bg: .Some(cta_pressed)
+                        corners: .Capsule
+                        radius: UPDATE_PILL_INNER_H * 0.5
+                        pad: ui.Insets.zero()
+                        focus_for: aid
+                    })
+                    v.button_box("action", cta_label, .Fill, .Fill, btn_st, move cta_msg)
+                    let lbl_row_st = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+                    v.row("lbl_row", ui.Box { w: .Hug, h: .Fill, align: .Center, justify: .Center, style: lbl_row_st }) { mut v =>
+                        v.decorative()
+                        let lbl_st = v.style(ui.Style {
+                            font: pill_font
+                            color: .Some(fg)
+                            text_trim: .Cap
+                        })
+                        v.text("lbl", cta_label, lbl_st)
+                    }
+                }
+            }
+
+            if has_cta && has_close {
+                v.spacer("btn_gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+            }
+
+            if has_close {
+                let close_msg = match st {
+                    .Checking { .. } | .Downloading { .. } => Msg.UpdateCancelActive
+                    _ => Msg.UpdateDismissNotice
+                }
+                let close_a11y = match st {
+                    .Checking { .. } | .Downloading { .. } => "Cancel Update"
+                    _ => "Dismiss Update Notice"
+                }
+                let close_bg = color_update_pill_close_bg(theme)
+                let close_fg = color_update_pill_close_fg(theme)
+                let close_pole = match theme {
+                    .Dark => ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+                    .Light => ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+                }
+                let close_hover = ui.Color.over_srgb(close_bg, close_pole, 0.10)
+                let close_pressed = ui.Color.over_srgb(close_bg, close_pole, 0.18)
+                v.stack("close_btn", ui.Box { w: .Fixed { pt: UPDATE_PILL_INNER_H }, h: .Fixed { pt: UPDATE_PILL_INNER_H } }) { mut v =>
+                    let cid = v.scope_id().child("action")
+                    let btn_st = v.style(ui.Style {
+                        font: ui.Font.sized(0.0, 0u8)
+                        bg: .Some(close_bg)
+                        hover_bg: .Some(close_hover)
+                        pressed_bg: .Some(close_pressed)
+                        corners: .Circle
+                        radius: UPDATE_PILL_INNER_H * 0.5
+                        pad: ui.Insets.zero()
+                        focus_for: cid
+                    })
+                    v.button_box("action", close_a11y, .Fill, .Fill, btn_st, move close_msg)
+                    v.col("ico_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        draw_update_close_icon(mut v, "close_ico", close_fg)
+                    }
+                }
             }
         }
     }
@@ -418,7 +801,7 @@ pub fn draw_update_popover_overlay(s: AppState, mut v: ui.View<Msg>) {
                             let can_self = s.updater.target_status.can_self_update
                             v.col("pop_ready", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: body_st }) { mut v =>
                                 v.row("rd_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                                    v.text("rd_t", "Update Ready", hs)
+                                    v.text("rd_t", "Update Installed", hs)
                                     v.spacer("rd_sp", .Fill, .Fixed { pt: 1.0 })
                                     ui.kit.badge(mut v, "rd_ok", "Verified", .Ok, theme)
                                 }
@@ -440,7 +823,7 @@ pub fn draw_update_popover_overlay(s: AppState, mut v: ui.View<Msg>) {
                                     } else if std.os.linux() {
                                         "Install and Relaunch"
                                     } else {
-                                        "Restart to Update"
+                                        "Relaunch Now"
                                     }
                                     ui.kit.button(mut v, "rd_install", cta, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, Msg.UpdateStartInstall)
                                 }

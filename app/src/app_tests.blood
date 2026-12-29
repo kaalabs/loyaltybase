@@ -850,16 +850,33 @@ test "Rex update pill, zero-jitter downloading width, 308pt popover, and Setting
     let _ = s_bg.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
     assert s_bg.rect_of(pill_key) is .None
 
-    // 2. Manual Checking & UpdateAvailable render the 26pt pill in the toolbar
+    // 2. Manual Checking & UpdateAvailable render the 38pt Rex Liquid Glass pill in the toolbar
     state.updater.ui_state = .UpdateAvailable { update: fake_upd.clone() }
     let s_avail = ui.Scene.new<Msg>(980.0, 640.0)
     let _ = s_avail.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    let body_key = pill_key.child("content").child("body_hit")
+    let action_btn_key = pill_key.child("content").child("action_btn")
+    let close_btn_key = pill_key.child("content").child("close_btn")
     if s_avail.rect_of(pill_key) is .Some(pr) {
-        assert pr.h == 26.0
-        assert pr.w > 100.0
-        // Clicking the pill toggles the 308pt anchored popover
-        let px = pr.x + pr.w * 0.5
-        let py = pr.y + pr.h * 0.5
+        assert pr.h == UPDATE_PILL_HEIGHT
+        assert pr.w > 180.0
+    } else {
+        assert false
+    }
+    if s_avail.rect_of(action_btn_key) is .Some(ar) {
+        assert ar.h == UPDATE_PILL_INNER_H
+    } else {
+        assert false
+    }
+    if s_avail.rect_of(close_btn_key) is .Some(cr) {
+        assert cr.w == UPDATE_PILL_INNER_H && cr.h == UPDATE_PILL_INNER_H
+    } else {
+        assert false
+    }
+    // Clicking the pill body toggles the 308pt anchored popover
+    if s_avail.rect_of(body_key) is .Some(br) {
+        let px = br.x + br.w * 0.5
+        let py = br.y + br.h * 0.5
         s_avail.input_with(mut state, ui.Input.Down { x: px, y: py }, draw_library_window, { mut s, move msg, move cmds =>
             let _ = apply_pure_ui_msg(mut s, move msg)
             move cmds
@@ -888,7 +905,7 @@ test "Rex update pill, zero-jitter downloading width, 308pt popover, and Setting
     })
     assert !state.updater.popover_open
 
-    // 4. Downloading pill reserves exact width for "Downloading: 100%" (zero horizontal jitter between 4% and 100%)
+    // 4. Downloading pill reserves exact width for "Downloading <ver> (100%)…" (zero horizontal jitter between 4% and 100%)
     state.updater.ui_state = .Downloading { update: fake_upd.clone(), downloaded_bytes: 560_000, total_bytes: 14_000_000, auto_install: false }
     let s_dl4 = ui.Scene.new<Msg>(980.0, 640.0)
     let _ = s_dl4.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
@@ -899,6 +916,112 @@ test "Rex update pill, zero-jitter downloading width, 308pt popover, and Setting
     let _ = s_dl100.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
     let .Some(r100) = s_dl100.rect_of(pill_key) else { assert false; return }
     assert r4.w == r100.w
+
+    // 4b. ReadyToInstall renders concentric Relaunch Now CTA and X close button that dispatch directly
+    state.updater.ui_state = .ReadyToInstall { update: fake_upd.clone(), cached_path: "/tmp/LoyaltyBase-2.4.0.dmg" }
+    state.updater.popover_open = false
+    state.updater.dismissed_for_session = false
+    let s_ready = ui.Scene.new<Msg>(980.0, 640.0)
+    let _ = s_ready.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    assert update_pill_cta_label(state.updater.ui_state, true) == (if std.os.linux() { .Some("Install Now") } else { .Some("Relaunch Now") })
+    if s_ready.rect_of(action_btn_key) is .Some(ar) {
+        let gen_before = state.updater.generation
+        let ax = ar.x + ar.w * 0.5
+        let ay = ar.y + ar.h * 0.5
+        s_ready.input_with(mut state, ui.Input.Down { x: ax, y: ay }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        s_ready.input_with(mut state, ui.Input.Up { x: ax, y: ay }, draw_library_window, { mut s, move msg, move cmds =>
+            if msg is .UpdateStartInstall { s.updater.generation += 1 }
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        assert state.updater.generation == gen_before + 1
+    } else {
+        assert false
+    }
+    if s_ready.rect_of(close_btn_key) is .Some(cr) {
+        let cx = cr.x + cr.w * 0.5
+        let cy = cr.y + cr.h * 0.5
+        s_ready.input_with(mut state, ui.Input.Down { x: cx, y: cy }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        s_ready.input_with(mut state, ui.Input.Up { x: cx, y: cy }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        assert state.updater.dismissed_for_session
+        assert !state.updater.is_pill_visible()
+    } else {
+        assert false
+    }
+    state.updater.dismissed_for_session = false
+
+    // 4c. Long pill text overflows lbl_clip, syncs exact scroll bounds, scrolls via wheel + drag + marquee
+    state.updater.ui_state = .Error {
+        message: "Could not connect to GitHub. Check your internet connection and retry."
+        retry_update: .Some(fake_upd.clone())
+        retry_cached_path: .None
+    }
+    state.updater.reset_pill_scroll()
+    let s_long = ui.Scene.new<Msg>(980.0, 640.0)
+    let _ = s_long.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    assert sync_update_pill_scroll_bounds(s_long, mut state.updater)
+    assert state.updater.pill_scroll_max > 20.0
+    assert state.updater.should_tick_pill_scroll()
+
+    // Wheel scroll advances horizontal offset and clamps to pill_scroll_max
+    if s_long.rect_of(body_key) is .Some(br) {
+        let bx = br.x + br.w * 0.5
+        let by = br.y + br.h * 0.5
+        s_long.input_with(mut state, ui.Input.Wheel { x: bx, y: by, dy: 0.0, dx: 24.0 }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        assert state.updater.pill_scroll_x > 20.0 && state.updater.pill_scroll_x <= state.updater.pill_scroll_max
+
+        // Dragging horizontally scrolls text without opening the popover
+        let prev_x = state.updater.pill_scroll_x
+        s_long.input_with(mut state, ui.Input.Down { x: bx, y: by }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        s_long.input_with(mut state, ui.Input.Move { x: bx - 18.0, y: by }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        s_long.input_with(mut state, ui.Input.Up { x: bx - 18.0, y: by }, draw_library_window, { mut s, move msg, move cmds =>
+            let _ = apply_pure_ui_msg(mut s, move msg)
+            move cmds
+        })
+        assert state.updater.pill_scroll_x > prev_x
+        assert !state.updater.popover_open
+    } else {
+        assert false
+    }
+
+    // Marquee auto-scroll advances after dwell pause and reverses smoothly at max
+    state.updater.pill_scroll_x = 0.0
+    state.updater.pill_scroll_dir = 1
+    state.updater.pill_scroll_pause_ms = 0
+    state.updater.pill_scroll_hovered = false
+    step_update_pill_marquee(mut state.updater, 500)
+    assert state.updater.pill_scroll_x > 10.0
+    // Hover pauses marquee
+    let held_x = state.updater.pill_scroll_x
+    state.updater.pill_scroll_hovered = true
+    step_update_pill_marquee(mut state.updater, 500)
+    assert state.updater.pill_scroll_x == held_x
+    state.updater.pill_scroll_hovered = false
+
+    // Reaching max reverses direction and schedules end dwell pause
+    state.updater.pill_scroll_x = state.updater.pill_scroll_max - 1.0
+    step_update_pill_marquee(mut state.updater, 200)
+    assert state.updater.pill_scroll_x == state.updater.pill_scroll_max
+    assert state.updater.pill_scroll_dir == -1
+    assert state.updater.pill_scroll_pause_ms > 0
 
     // 5. Render ReadyToInstall, Preparing, Installing, Error, and NotFound popovers cleanly in Light & Dark themes
     let states: Vec<UpdateUiState> = [

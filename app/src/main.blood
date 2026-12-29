@@ -123,6 +123,9 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
     if s.updater.ui_state is .NotFound { .. } {
         sh.every("upd_nf_tick", std.time.seconds(1), Msg.UpdateNotFoundTimeoutTick)
     }
+    if s.updater.should_tick_pill_scroll() {
+        sh.every("upd_pill_scroll", std.time.millis(16), Msg.UpdatePillScrollTick)
+    }
 }
 
 priv fn make_field(val: str) -> ui.TextField {
@@ -1148,6 +1151,7 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
         }
         .UpdateDismissNotice => {
             s.updater.popover_open = false
+            s.updater.reset_pill_scroll()
             match s.updater.ui_state {
                 .NotFound { .. } | .Error { .. } => {
                     s.updater.ui_state = .Idle
@@ -1157,6 +1161,66 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
                     s.updater.dismissed_for_session = true
                 }
             }
+            .None
+        }
+        .UpdatePillScrollBy { delta, max_scroll } => {
+            let clamped_max = std.num.max<f32>(0.0, max_scroll)
+            s.updater.pill_scroll_max = clamped_max
+            s.updater.pill_scroll_x = std.num.clamp<f32>(s.updater.pill_scroll_x + delta, 0.0, clamped_max)
+            s.updater.pill_scroll_pause_ms = 2400
+            .None
+        }
+        .UpdatePillPointerDown { abs_x } => {
+            s.updater.pill_drag_active = true
+            s.updater.pill_drag_last_x = abs_x
+            s.updater.pill_drag_total_dx = 0.0
+            s.updater.pill_drag_moved = false
+            .None
+        }
+        .UpdatePillDragMove { abs_x, max_scroll } => {
+            if s.updater.pill_drag_active {
+                let dx = abs_x - s.updater.pill_drag_last_x
+                s.updater.pill_drag_last_x = abs_x
+                s.updater.pill_drag_total_dx += std.f32.abs(dx)
+                let clamped_max = std.num.max<f32>(0.0, max_scroll)
+                s.updater.pill_scroll_max = clamped_max
+                if s.updater.pill_drag_total_dx > 3.0 && clamped_max > 0.5 {
+                    s.updater.pill_drag_moved = true
+                    s.updater.pill_scroll_x = std.num.clamp<f32>(s.updater.pill_scroll_x - dx, 0.0, clamped_max)
+                    s.updater.pill_scroll_pause_ms = 2400
+                }
+            }
+            .None
+        }
+        .UpdatePillPointerUp => {
+            let was_drag = s.updater.pill_drag_moved
+            s.updater.pill_drag_active = false
+            s.updater.pill_drag_moved = false
+            s.updater.pill_drag_total_dx = 0.0
+            if !was_drag {
+                if s.updater.ui_state is .NotFound { .. } && !s.updater.popover_open {
+                    s.updater.ui_state = .Idle
+                    s.updater.popover_open = false
+                    s.updater.dismissed_for_session = false
+                    s.updater.reset_pill_scroll()
+                } else if !(s.updater.ui_state is .Idle) {
+                    s.updater.popover_open = !s.updater.popover_open
+                }
+            }
+            .None
+        }
+        .UpdatePillDragCancel => {
+            s.updater.pill_drag_active = false
+            s.updater.pill_drag_moved = false
+            s.updater.pill_drag_total_dx = 0.0
+            .None
+        }
+        .UpdatePillHover { hovered } => {
+            s.updater.pill_scroll_hovered = hovered
+            .None
+        }
+        .UpdatePillScrollTick => {
+            step_update_pill_marquee(mut s.updater, 16)
             .None
         }
         .WindowClosed { id } => {
@@ -3042,16 +3106,25 @@ pub fn main() -> u8 {
                     }
                 }
             ) {
-                if state.main_open && state.scroll_to_selected_card {
+                if state.main_open && (state.scroll_to_selected_card || state.updater.is_pill_visible() || state.updater.pill_scroll_max > 0.0) {
+                    let want_card_scroll = state.scroll_to_selected_card
                     state.scroll_to_selected_card = false
                     if runner.find_slot(.Main) is .Some(slot_ix) {
                         if runner.take_slot(slot_ix) is .Some(lw) {
-                            let scrolled = scroll_selected_card_into_view(mut lw.session.scene, state.detail_card_id, runner.now_ns())
-                            if scrolled {
+                            let wake = false
+                            if want_card_scroll {
+                                if scroll_selected_card_into_view(mut lw.session.scene, state.detail_card_id, runner.now_ns()) {
+                                    wake = true
+                                }
+                            }
+                            if sync_update_pill_scroll_bounds(lw.session.scene, mut state.updater) {
+                                wake = true
+                            }
+                            if wake {
                                 lw.session.invalidate()
                             }
                             runner.restore_slot(slot_ix, move lw)
-                            if scrolled {
+                            if wake {
                                 runner.wake_now()
                             }
                         }

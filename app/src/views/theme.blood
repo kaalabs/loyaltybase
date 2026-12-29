@@ -154,6 +154,83 @@ pub fn color_bg_update_info_pill(theme: ui.tokens.Theme) -> ui.Color {
     }
 }
 
+pub fn color_update_pill_bg(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(34, 34, 36, 0.96)
+        .Light => ui.Color.srgb(255, 255, 255, 0.94)
+    }
+}
+
+pub fn color_update_pill_fade_bg(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(34, 34, 36, 1.0)
+        .Light => ui.Color.srgb(255, 255, 255, 1.0)
+    }
+}
+
+pub fn color_update_pill_rim(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(255, 255, 255, 0.16)
+        .Light => ui.Color.srgb(15, 23, 42, 0.18)
+    }
+}
+
+pub fn color_update_pill_ready_fg(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(74, 222, 128, 1.0)
+        .Light => ui.Color.srgb(21, 128, 61, 1.0)
+    }
+}
+
+pub fn color_update_pill_ready_btn_bg(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(43, 63, 48, 1.0)
+        .Light => ui.Color.srgb(22, 163, 74, 0.14)
+    }
+}
+
+pub fn color_update_pill_accent_fg(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(96, 165, 250, 1.0)
+        .Light => ui.Color.srgb(26, 107, 224, 1.0)
+    }
+}
+
+pub fn color_update_pill_accent_btn_bg(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(37, 54, 78, 1.0)
+        .Light => ui.Color.srgb(26, 107, 224, 0.13)
+    }
+}
+
+pub fn color_update_pill_warn_fg(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(251, 191, 36, 1.0)
+        .Light => ui.Color.srgb(180, 83, 9, 1.0)
+    }
+}
+
+pub fn color_update_pill_warn_btn_bg(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(68, 54, 30, 1.0)
+        .Light => ui.Color.srgb(217, 119, 6, 0.14)
+    }
+}
+
+pub fn color_update_pill_close_bg(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(49, 49, 49, 1.0)
+        .Light => ui.Color.srgb(15, 23, 42, 0.08)
+    }
+}
+
+pub fn color_update_pill_close_fg(theme: ui.tokens.Theme) -> ui.Color {
+    match theme {
+        .Dark => ui.Color.srgb(237, 237, 237, 1.0)
+        .Light => ui.Color.srgb(60, 64, 74, 1.0)
+    }
+}
+
 pub fn color_bg_popover_footer(theme: ui.tokens.Theme) -> ui.Color {
     match theme {
         .Dark => ui.Color.srgb(34, 34, 42, 1.0)

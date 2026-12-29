@@ -146,6 +146,13 @@ pub enum Msg {
     UpdateSelectChannel { channel: loyaltybase_core.UpdateChannel }
     UpdateBackgroundTick
     UpdateNotFoundTimeoutTick
+    UpdatePillScrollBy { delta: f32, max_scroll: f32 }
+    UpdatePillPointerDown { abs_x: f32 }
+    UpdatePillDragMove { abs_x: f32, max_scroll: f32 }
+    UpdatePillPointerUp
+    UpdatePillDragCancel
+    UpdatePillHover { hovered: bool }
+    UpdatePillScrollTick
 
     // System / Inbox
     SystemAppearanceChanged { is_dark: bool }
@@ -322,6 +329,33 @@ pub struct UpdaterState {
     pub generation: u64 = 0
     pub target_status: loyaltybase_platform.UpdateTargetStatus = loyaltybase_platform.UpdateTargetStatus {}
     pub last_check_display: str = ""
+    pub pill_scroll_x: f32 = 0.0
+    pub pill_scroll_max: f32 = 0.0
+    pub pill_scroll_key: str = ""
+    pub pill_scroll_dir: i64 = 1
+    pub pill_scroll_pause_ms: i64 = 1600
+    pub pill_scroll_hovered: bool = false
+    pub pill_drag_active: bool = false
+    pub pill_drag_last_x: f32 = 0.0
+    pub pill_drag_total_dx: f32 = 0.0
+    pub pill_drag_moved: bool = false
+}
+
+pub fn UpdaterState.reset_pill_scroll(mut u: UpdaterState) {
+    u.pill_scroll_x = 0.0
+    u.pill_scroll_max = 0.0
+    u.pill_scroll_key = ""
+    u.pill_scroll_dir = 1
+    u.pill_scroll_pause_ms = 1600
+    u.pill_scroll_hovered = false
+    u.pill_drag_active = false
+    u.pill_drag_last_x = 0.0
+    u.pill_drag_total_dx = 0.0
+    u.pill_drag_moved = false
+}
+
+pub fn UpdaterState.should_tick_pill_scroll(u: UpdaterState) -> bool {
+    u.is_pill_visible() && u.pill_scroll_max > 0.5 && !u.pill_scroll_hovered && !u.pill_drag_active && !u.popover_open
 }
 
 pub fn UpdaterState.is_pill_visible(u: UpdaterState) -> bool {
