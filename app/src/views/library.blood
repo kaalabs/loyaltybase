@@ -309,25 +309,13 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                                     v.image_styled("detail_preview", ui.Size { w: 460.0, h: 290.0 }, img_id, card_frame)
                                 }
 
-                                // Metadata Panel
+                                // Metadata & Actions Panel (only information not already printed on the card face above)
                                 let pnl = style_panel(mut v, theme)
-                                v.col("detail_info", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 8.0, style: pnl }) { mut v =>
-                                    v.row("hdr_row", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                                        let ts = style_title(mut v, theme)
-                                        v.text("d_prog", card.program_name, ts)
-                                        v.spacer("d_sp", .Fill, .Fixed { pt: 1.0 })
-                                        let tpl_lbl = if card.template == .QrCode { "QR Code" } else { "Barcode" }
-                                        ui.kit.badge(mut v, "d_tpl", tpl_lbl, .Accent, theme)
-                                    }
-                                    let bs = style_body(mut v, theme)
-                                    let ms = style_mono(mut v, theme)
-                                    let ss = style_secondary(mut v, theme)
-                                    v.text("d_member", "Member: ${card.member_name}", bs)
-                                    v.text("d_num", "Number: ${card.display_number()}", ms)
-                                    if card.expiry_display() is .Some(exp) {
-                                        v.text("d_exp", "Expires: $exp", ss)
-                                    }
+                                v.col("detail_info", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 10.0, style: pnl }) { mut v =>
+                                    let ts = style_title(mut v, theme)
+                                    v.text("d_prog", card.program_name, ts)
                                     if !card.note.trim().is_empty() {
+                                        let ss = style_secondary(mut v, theme)
                                         draw_wrapped_text(mut v, "d_note", "Note: ${card.note}", ss)
                                     }
 

@@ -186,6 +186,15 @@ test "headless UI layout and render pass across all 5 macOS windows" {
     // Single selection: no top-bar Print button and no top-bar Pair iOS button; Settings is a square gear icon button with hover/press states and click dispatch
     assert lib_scene.rect_of(ui.key("lib_stack").child("lib_root").child("toolbar").child("btn_print_multi")) is .None
     assert lib_scene.rect_of(ui.key("lib_stack").child("lib_root").child("toolbar").child("btn_pair")) is .None
+    // Detail panel omits fields already printed on the card face above (member, number, expiry, barcode/QR badge)
+    let detail_info_key = ui.key("lib_stack").child("lib_root").child("split").child("detail").child("detail_col").child("detail_info")
+    assert lib_scene.rect_of(detail_info_key.child("d_prog")) is .Some(_)
+    assert lib_scene.rect_of(detail_info_key.child("d_note")) is .Some(_)
+    assert lib_scene.rect_of(detail_info_key.child("d_actions")) is .Some(_)
+    assert lib_scene.rect_of(detail_info_key.child("d_member")) is .None
+    assert lib_scene.rect_of(detail_info_key.child("d_num")) is .None
+    assert lib_scene.rect_of(detail_info_key.child("d_exp")) is .None
+    assert lib_scene.rect_of(detail_info_key.child("hdr_row").child("d_tpl")) is .None
     let settings_btn_key = ui.key("lib_stack").child("lib_root").child("toolbar").child("btn_settings")
     if lib_scene.rect_of(settings_btn_key) is .Some(sr) {
         assert sr.w == sr.h && sr.w == 32.0
