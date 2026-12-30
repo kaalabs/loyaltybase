@@ -275,7 +275,10 @@ priv fn draw_general_settings(s: AppState, theme: ui.tokens.Theme, mut v: ui.Vie
                     }
                 }
                 _ => {
-                    ui.kit.button(mut v, "upd_btn_chk", "Check for Updates", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, Msg.UpdateCheckNow)
+                    v.row("upd_idle_btns", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        ui.kit.button(mut v, "upd_btn_about", "About…", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, Msg.OpenAbout)
+                        ui.kit.button(mut v, "upd_btn_chk", "Check for Updates", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, Msg.UpdateCheckNow)
+                    }
                 }
             }
         }

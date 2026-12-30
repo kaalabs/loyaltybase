@@ -489,6 +489,56 @@ pub fn draw_settings_icon_button(mut v: ui.View<Msg>, key: str, label: str, them
     }
 }
 
+/// Renders the `"info.circle"` About icon button: native `ui.kit.icon_button` on macOS, crisp GPU vector info glyph on Linux.
+pub fn draw_about_icon_button(mut v: ui.View<Msg>, key: str, label: str, theme: ui.tokens.Theme, move msg: Msg) {
+    if std.os.macos() {
+        ui.kit.icon_button(mut v, key, label, "info.circle", .Md, .Secondary, theme, move msg)
+        return
+    }
+    let t = match theme {
+        .Dark => ui.Theme.dark()
+        .Light => ui.Theme.light()
+    }
+    let bg = t.surface
+    let fg = t.text
+    let border = t.subtle.with_alpha(0.25)
+    let pole = match theme {
+        .Dark => ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+        .Light => ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    }
+    let hover_bg = Option.Some(ui.Color.over_srgb(bg, pole, 0.07))
+    let pressed_bg = Option.Some(ui.Color.over_srgb(bg, pole, 0.14))
+
+    v.stack(key, ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 } }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
+            bg: .Some(bg)
+            hover_bg
+            pressed_bg
+            border_w: 1.0
+            border: .Some(border)
+            radius: 6.0
+            pad: ui.Insets.zero()
+            focus_for: action_id
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        let overlay_st = v.style(ui.Style { pad: ui.Insets.all(7.0) })
+        v.col("overlay", ui.Box { style: overlay_st, h: .Fill }) { mut v =>
+            v.decorative()
+            v.canvas_static("icon", ui.Size { w: 18.0, h: 18.0 }) { mut c =>
+                let center = ui.canvas.Pt.new(9.0, 9.0)
+                let tau: f32 = 6.2831853
+                let ring_st = ui.canvas.StrokeStyle { width: 1.45, ink: fg, caps: 1u32 }
+                let stem_st = ui.canvas.StrokeStyle { width: 1.6, ink: fg, caps: 1u32 }
+                c.arc(center, 6.8, 0.0, tau, ring_st)
+                c.line(ui.canvas.Pt.new(9.0, 8.2), ui.canvas.Pt.new(9.0, 12.6), stem_st)
+                c.line(ui.canvas.Pt.new(9.0, 5.4), ui.canvas.Pt.new(9.0, 5.55), stem_st)
+            }
+        }
+    }
+}
+
 /// Renders a themed button with a leading sparkles AI glyph matching `ui.kit.button` metrics.
 pub fn draw_ai_button(
     mut v: ui.View<Msg>,

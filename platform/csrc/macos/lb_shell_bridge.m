@@ -94,10 +94,54 @@ int32_t lb_read_legacy_user_defaults(uint64_t *out_meta, size_t meta_len) {
     [self enqueueAction:(int32_t)sender.tag];
 }
 
+- (void)installAppMenuItemsWithWakeFd:(int32_t)wakeFd {
+    @synchronized(self) {
+        if (wakeFd >= 0) {
+            self.wakeFd = wakeFd;
+        }
+    }
+    dispatch_block_t blk = ^{
+        if (NSApp == nil || NSApp.mainMenu == nil || NSApp.mainMenu.numberOfItems == 0) {
+            return;
+        }
+        NSMenu *appMenu = [NSApp.mainMenu itemAtIndex:0].submenu;
+        if (appMenu == nil) {
+            return;
+        }
+        if ([appMenu itemWithTag:10] == nil) {
+            NSMenuItem *about = [[NSMenuItem alloc] initWithTitle:@"About LoyaltyBase"
+                                                           action:@selector(onMenuAction:)
+                                                    keyEquivalent:@""];
+            about.target = self;
+            about.tag = 10;
+            [appMenu insertItem:about atIndex:0];
+
+            NSMenuItem *sep1 = [NSMenuItem separatorItem];
+            [appMenu insertItem:sep1 atIndex:1];
+
+            NSMenuItem *settings = [[NSMenuItem alloc] initWithTitle:@"Settings…"
+                                                              action:@selector(onMenuAction:)
+                                                       keyEquivalent:@","];
+            settings.target = self;
+            settings.tag = 2;
+            [appMenu insertItem:settings atIndex:2];
+
+            NSMenuItem *sep2 = [NSMenuItem separatorItem];
+            [appMenu insertItem:sep2 atIndex:3];
+        }
+    };
+    if ([NSThread isMainThread]) {
+        blk();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), blk);
+    }
+}
+
 - (void)applyVisible:(BOOL)visible state:(NSDictionary *)state wakeFd:(int32_t)wakeFd {
     @synchronized(self) {
         self.wakeFd = wakeFd;
     }
+    [self installAppMenuItemsWithWakeFd:wakeFd];
     if (!visible) {
         if (self.statusItem) {
             [[NSStatusBar systemStatusBar] removeStatusItem:self.statusItem];
@@ -186,6 +230,11 @@ int32_t lb_read_legacy_user_defaults(uint64_t *out_meta, size_t meta_len) {
     settings.target = self;
     settings.tag = 2;
     [menu addItem:settings];
+
+    NSMenuItem *about = [[NSMenuItem alloc] initWithTitle:@"About LoyaltyBase" action:@selector(onMenuAction:) keyEquivalent:@""];
+    about.target = self;
+    about.tag = 10;
+    [menu addItem:about];
 
     NSString *updateLabel = state[@"updateLabel"];
     if (updateLabel.length > 0) {
@@ -338,9 +387,11 @@ static void *kLBAppearanceKVOContext = &kLBAppearanceKVOContext;
     }
     if ([NSThread isMainThread]) {
         [self attachAppKVOIfReady];
+        [[LBStatusBarController shared] installAppMenuItemsWithWakeFd:wakeFd];
     } else {
         dispatch_async(dispatch_get_main_queue(), ^{
             [self attachAppKVOIfReady];
+            [[LBStatusBarController shared] installAppMenuItemsWithWakeFd:wakeFd];
         });
     }
 }
@@ -381,6 +432,7 @@ int32_t lb_system_is_dark_mode(void) {
     @autoreleasepool {
         if (NSApp != nil && [NSThread isMainThread]) {
             [[LBAppearanceObserver shared] attachAppKVOIfReady];
+            [[LBStatusBarController shared] installAppMenuItemsWithWakeFd:-1];
             if (NSApp.appearance == nil) {
                 NSAppearanceName match = [NSApp.effectiveAppearance
                     bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];

@@ -36,6 +36,7 @@ pub enum StatusBarAction {
     Quit
     UpdateAction
     SyncNow
+    OpenAbout
 }
 
 priv fn ud_opt_str(cur: std.json.Cursor, k: str) -> Option<str> {
@@ -102,6 +103,7 @@ pub fn pop_status_bar_action() -> StatusBarAction needs { LbPlatformFfi } {
         7 => .Quit
         8 => .UpdateAction
         9 => .SyncNow
+        10 => .OpenAbout
         _ => .None
     }
 }

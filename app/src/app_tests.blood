@@ -1385,3 +1385,177 @@ test "tailscale client mode preferences, settings UI, and duplicate card triage 
     })
     assert !state.triage_open
 }
+
+test "About Collector Card renders front/back, real barcode & QR, interactive hover/flip/stamps, finishes, and modal" {
+    // Real scannable Code 128 barcode & GitHub QR matrix encode cleanly
+    let bc_mods = loyaltybase_core.code128_modules(about_barcode_payload())
+    assert bc_mods is .Some(_)
+    if bc_mods is .Some(mods) {
+        assert mods.len() >= 100
+    }
+    let qr_opt = render_qr_matrix_rgba(ABOUT_GITHUB_URL, 200)
+    assert qr_opt is .Some(_)
+
+    let card = loyaltybase_core.StoredCard {
+        id: "card-1"
+        program_name: "Albert Heijn"
+        member_name: "Jane Doe"
+        card_number: "2621234567893"
+        expiry_month: .None
+        expiry_year: .None
+        note: ""
+        template: .Barcode
+        image_filename: "card-1.png"
+        created_at_ns: 1_700_000_000_000_000_000
+        updated_at_ns: 1_700_000_000_000_000_000
+        sort_order: .Some(0)
+    }
+    let state = AppState {
+        prefs: AppPreferences.default()
+        cards: [card]
+        selected_ids: ["card-1"]
+        detail_card_id: "card-1"
+        has_gemini_key: true
+        editor: EditorWindowState.new_empty()
+        camera: CameraWindowState {}
+        settings: SettingsWindowState {}
+        pairing: PairWindowState {}
+    }
+
+    // 1. Main Library toolbar exposes About icon button & clickable title
+    let lib_scene = ui.Scene.new<Msg>(900.0, 620.0)
+    let shell = ui.FakeShell {}
+    let _ = lib_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_library_window)
+    let about_btn_key = ui.key("lib_stack").child("lib_root").child("toolbar").child("btn_about")
+    let .Some(ab_r) = lib_scene.rect_of(about_btn_key) else { assert false; return }
+    assert ab_r.w == 32.0 && ab_r.h == 32.0
+
+    let cx_btn = ab_r.x + ab_r.w * 0.5
+    let cy_btn = ab_r.y + ab_r.h * 0.5
+    lib_scene.input_with(mut state, ui.Input.Down { x: cx_btn, y: cy_btn }, draw_library_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    lib_scene.input_with(mut state, ui.Input.Up { x: cx_btn, y: cy_btn }, draw_library_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert state.about.open
+    // Stamps reflect real app state: cards=true, print=true, gemini=true, tailnet=false, blood=true -> 4/5
+    assert state.about.punched_count() == 4
+    assert !state.about.all_punched()
+
+    // 2. Standalone About window renders Collector's Card front face, real Code 128 barcode, finish swatches, and actions
+    let ab_scene = ui.Scene.new<Msg>(520.0, 560.0)
+    let _ = ab_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_about_window)
+    if ab_scene.rect_of(ui.key("about_root").child("about_hdr").child("about_title")) is .Some(tr) {
+        assert tr.x >= toolbar_leading_inset()
+        assert tr.y > 0.0 && tr.y + tr.h <= MAC_TOOLBAR_HEIGHT
+    } else {
+        assert false
+    }
+    let body_key = ui.key("about_root").child("about_scroll").child("about_body")
+    let card_key = body_key.child("collector_card")
+    let .Some(card_r) = ab_scene.rect_of(card_key) else { assert false; return }
+    assert card_r.w == ABOUT_CARD_W && card_r.h == ABOUT_CARD_H
+    // Verify entire About layout fits comfortably inside the 520x560 window without clipping
+    if ab_scene.rect_of(body_key.child("about_footer")) is .Some(fr) {
+        assert fr.y + fr.h <= 560.0
+    } else {
+        assert false
+    }
+
+    let barcode_key = card_key.child("card_front_stack").child("front_fg").child("about_barcode_pill")
+    let .Some(bc_r) = ab_scene.rect_of(barcode_key) else { assert false; return }
+    assert bc_r.w == ABOUT_BARCODE_W && bc_r.h == ABOUT_BARCODE_H
+    assert bc_r.x >= card_r.x && bc_r.x + bc_r.w <= card_r.x + card_r.w
+    assert bc_r.y + bc_r.h <= card_r.y + card_r.h
+
+    // 3. Clicking the barcode triggers AboutCopyInfo { from_barcode: true } and does NOT flip the card
+    let bc_cx = bc_r.x + bc_r.w * 0.5
+    let bc_cy = bc_r.y + bc_r.h * 0.5
+    ab_scene.input_with(mut state, ui.Input.Down { x: bc_cx, y: bc_cy }, draw_about_window, { mut s, move msg, move cmds =>
+        match move msg {
+            .AboutCopyInfo { from_barcode: true } => { s.about.copied_feedback = .Some("Scanned & Copied!") }
+            other => { let _ = apply_pure_ui_msg(mut s, move other) }
+        }
+        move cmds
+    })
+    ab_scene.input_with(mut state, ui.Input.Up { x: bc_cx, y: bc_cy }, draw_about_window, { mut s, move msg, move cmds =>
+        match move msg {
+            .AboutCopyInfo { from_barcode: true } => { s.about.copied_feedback = .Some("Scanned & Copied!") }
+            other => { let _ = apply_pure_ui_msg(mut s, move other) }
+        }
+        move cmds
+    })
+    assert state.about.copied_feedback == .Some("Scanned & Copied!")
+    assert !state.about.flipped
+
+    // 4. Hovering across the card updates pointer shimmer coordinates, and clicking card surface flips to Back
+    let top_cx = card_r.x + card_r.w * 0.75
+    let top_cy = card_r.y + card_r.h * 0.35
+    ab_scene.input_with(mut state, ui.Input.Move { x: top_cx, y: top_cy }, draw_about_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert state.about.hover_active
+    assert state.about.pointer_nx > 0.2
+
+    ab_scene.input_with(mut state, ui.Input.Down { x: top_cx, y: top_cy }, draw_about_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert state.about.flipped
+
+    // 5. Back face renders magnetic stripe, 5 interactive loyalty stamps, and QR code; punching 4th stamp unlocks VIP!
+    ab_scene.invalidate()
+    let _ = ab_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_about_window)
+    let back_mid = card_key.child("card_back_stack").child("back_fg").child("back_mid")
+    let back_left = back_mid.child("back_left")
+    let stamp3_key = back_left.child("stamps_row").child("stamp_col_3").child("stamp_btn_3")
+    let .Some(st_r) = ab_scene.rect_of(stamp3_key) else { assert false; return }
+    assert ab_scene.rect_of(back_left.child("punch_hdr").child("vip_badge")) is .None
+    // Verify all 5 stamps and QR tile fit cleanly inside the card bounds
+    let .Some(st4_r) = ab_scene.rect_of(back_left.child("stamps_row").child("stamp_col_4")) else { assert false; return }
+    let .Some(qr_r) = ab_scene.rect_of(back_mid.child("back_qr_col").child("qr_box")) else { assert false; return }
+    assert st4_r.x + st4_r.w <= qr_r.x
+    assert qr_r.x + qr_r.w <= card_r.x + card_r.w
+    assert qr_r.y + qr_r.h <= card_r.y + card_r.h
+
+    let st_cx = st_r.x + st_r.w * 0.5
+    let st_cy = st_r.y + st_r.h * 0.5
+    ab_scene.input_with(mut state, ui.Input.Down { x: st_cx, y: st_cy }, draw_about_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    ab_scene.input_with(mut state, ui.Input.Up { x: st_cx, y: st_cy }, draw_about_window, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert state.about.flipped
+    assert state.about.all_punched()
+    ab_scene.invalidate()
+    let _ = ab_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_about_window)
+    assert ab_scene.rect_of(back_left.child("punch_hdr").child("vip_badge")) is .Some(_)
+
+    // 6. Switch finishes & themes (Dark/Light, ObsidianPrism, CrimsonBlood) and verify in-window Linux modal renders & dismisses on Escape
+    for fin in [AboutCardFinish.ObsidianPrism, AboutCardFinish.CrimsonBlood, AboutCardFinish.MidnightGold] {
+        assert apply_pure_ui_msg(mut state, .AboutSelectFinish { finish: fin }) is .None
+        assert state.about.finish == fin
+        state.prefs.theme_mode = .Light
+        ab_scene.invalidate()
+        let _ = ab_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_about_window)
+        state.prefs.theme_mode = .Dark
+        ab_scene.invalidate()
+        let _ = ab_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_about_window)
+    }
+
+    let modal_scene = ui.Scene.new<Msg>(980.0, 660.0)
+    let _ = modal_scene.step_outline_with(state, mut shell, ui.OutlineText {}, draw_about_modal)
+    assert modal_scene.rect_of(ui.key("about_modal_backdrop").child("about_modal_wrap").child("about_modal_frame")) is .Some(_)
+    modal_scene.input_with(mut state, ui.Input.Key { key: .Escape, mods: ui.Mods {} }, draw_about_modal, { mut s, move msg, move cmds =>
+        let _ = apply_pure_ui_msg(mut s, move msg)
+        move cmds
+    })
+    assert !state.about.open
+}

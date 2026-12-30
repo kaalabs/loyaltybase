@@ -8,6 +8,24 @@ pub fn editor_host_window() -> WinId {
     if editor_uses_in_window_modal() { WinId.Main } else { WinId.Editor }
 }
 
+pub fn about_uses_in_window_modal() -> bool {
+    !std.os.macos()
+}
+
+pub fn about_host_window() -> WinId {
+    if about_uses_in_window_modal() { WinId.Main } else { WinId.About }
+}
+
+priv fn retire_about_modal_images(mut s: AppState) {
+    if about_uses_in_window_modal() {
+        if s.about.qr_img is .Some(id) {
+            s.retired_main_imgs.push(id)
+        }
+    }
+    s.about.qr_img = .None
+    s.about.qr_dirty = true
+}
+
 priv fn retire_editor_slot_images(mut s: AppState) {
     if editor_uses_in_window_modal() {
         let keys = s.editor.slot_imgs.keys_view()
@@ -37,6 +55,7 @@ pub fn draw_window(wid: WinId, s: AppState, mut v: ui.View<Msg>) {
         .CameraScan => draw_camera_window(s, mut v)
         .Settings => draw_settings_window(s, mut v)
         .PairDevice => draw_pair_device_window(s, mut v)
+        .About => draw_about_window(s, mut v)
     }
 }
 
@@ -109,6 +128,22 @@ pub fn declare_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
         sh.window_with(.PairDevice, "Pair Device", spec)
         sh.on_close(Msg.WindowClosed { id: .PairDevice })
         sh.every("pair_tick", std.time.seconds(1), Msg.PairTick)
+    }
+    if s.about.open && !about_uses_in_window_modal() {
+        let spec = ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.Size.new(520.0, 560.0)
+                min: .Some(ui.Size.new(480.0, 520.0))
+                toolbar: .Unified { sidebar_w: 0.0 }
+                close: .Close
+            }
+            theme
+        }
+        sh.window_with(.About, "About LoyaltyBase", spec)
+        sh.on_close(Msg.WindowClosed { id: .About })
+    }
+    if s.about.open && s.about.copied_feedback is .Some(_) {
+        sh.every("about_fb_tick", std.time.millis(250), Msg.AboutFeedbackTick)
     }
     if s.wake_read_fd >= 0 {
         sh.fd(s.wake_read_fd, Msg.WakeInbox)
@@ -1135,6 +1170,59 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
             s.settings.open = false
             .None
         }
+        .OpenAbout => {
+            if !s.about.open {
+                s.about.stamps = about_default_stamps(s)
+                s.about.flipped = false
+                s.about.hover_active = false
+                s.about.pointer_nx = 0.0
+                s.about.pointer_ny = 0.0
+                s.about.copied_feedback = .None
+            }
+            if about_uses_in_window_modal() {
+                s.main_open = true
+            }
+            s.about.open = true
+            if s.about.qr_img is .None {
+                s.about.qr_dirty = true
+            }
+            .None
+        }
+        .CloseAbout => {
+            retire_about_modal_images(mut s)
+            s.about.open = false
+            s.about.hover_active = false
+            s.about.pointer_nx = 0.0
+            s.about.pointer_ny = 0.0
+            s.about.copied_feedback = .None
+            .None
+        }
+        .AboutFlipCard => {
+            s.about.flipped = !s.about.flipped
+            .None
+        }
+        .AboutSelectFinish { finish } => {
+            s.about.finish = finish
+            .None
+        }
+        .AboutCardHover { nx, ny } => {
+            s.about.hover_active = true
+            s.about.pointer_nx = nx
+            s.about.pointer_ny = ny
+            .None
+        }
+        .AboutCardLeave => {
+            s.about.hover_active = false
+            s.about.pointer_nx = 0.0
+            s.about.pointer_ny = 0.0
+            .None
+        }
+        .AboutToggleStamp { index } => {
+            if index < 5 {
+                s.about.stamps[index] = !s.about.stamps[index]
+            }
+            .None
+        }
         .UpdateTogglePopover => {
             if s.updater.ui_state is .NotFound { .. } && !s.updater.popover_open {
                 s.updater.ui_state = .Idle
@@ -1243,6 +1331,11 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
                         s.editor.chosen_preview_img = .None
                         s.editor.slot_imgs = Map.new()
                     }
+                    if about_uses_in_window_modal() {
+                        s.about.open = false
+                        s.about.qr_img = .None
+                        s.about.qr_dirty = true
+                    }
                 }
                 .Editor => {
                     s.editor.open = false
@@ -1258,6 +1351,12 @@ pub fn apply_pure_ui_msg(mut s: AppState, move msg: Msg) -> Option<Msg> {
                 .PairDevice => {
                     s.pairing.open = false
                     s.pairing.qr_img = .None
+                }
+                .About => {
+                    s.about.open = false
+                    s.about.qr_img = .None
+                    s.about.qr_dirty = true
+                    s.about.hover_active = false
                 }
             }
             .None
@@ -1533,6 +1632,34 @@ priv fn sync_window_textures(
         if ran {
             if uploaded {
                 runner.invalidate(.PairDevice)
+                runner.wake_now()
+            }
+        } else {
+            runner.wake_now()
+        }
+    }
+
+    // 5. About Collector's Card QR matrix (back face -> github.com/kaalabs/loyaltybase)
+    let ab_win = about_host_window()
+    let ab_host_open = if ab_win == .Main { s.main_open } else { true }
+    if s.about.open && ab_host_open && s.about.qr_dirty {
+        let uploaded = false
+        let ran = runner.with_window(ab_win) { mut w =>
+            if render_qr_matrix_rgba(ABOUT_GITHUB_URL, 200) is .Some(qr) {
+                let next_id = match s.about.qr_img {
+                    .Some(old) => w.replace_image(old, qr.pixels, qr.width, qr.height)
+                    .None => w.upload_image(qr.pixels, qr.width, qr.height)
+                }
+                if !next_id.is_none() {
+                    s.about.qr_img = .Some(next_id)
+                    uploaded = true
+                }
+            }
+            s.about.qr_dirty = false
+        }
+        if ran {
+            if uploaded {
+                runner.invalidate(ab_win)
                 runner.wake_now()
             }
         } else {
@@ -2565,6 +2692,25 @@ pub fn main() -> u8 {
                                 s.pairing.remaining_secs = if rem < 0 { 0i64 } else { rem }
                             }
                         }
+                        .AboutCopyInfo { from_barcode } => {
+                            let summary = about_diagnostic_summary(s.cards.len())
+                            let _ = copy_text_to_clipboard(summary)
+                            let now = std.sys.Clock.wall().ns
+                            s.about.copied_feedback = .Some(if from_barcode { "Scanned & Copied!" } else { "Copied!" })
+                            s.about.copied_until_ns = now + 2_500_000_000
+                            if from_barcode {
+                                s.about.barcode_scan_flash_until_ns = now + 2_500_000_000
+                            }
+                        }
+                        .AboutOpenUrl { url } => {
+                            open_url_quiet(url)
+                        }
+                        .AboutFeedbackTick => {
+                            let now = std.sys.Clock.wall().ns
+                            if s.about.copied_feedback is .Some(_) && now >= s.about.copied_until_ns {
+                                s.about.copied_feedback = .None
+                            }
+                        }
                         .UpdateCheckNow => {
                             s.updater.generation += 1
                             let gen = s.updater.generation
@@ -2813,6 +2959,10 @@ pub fn main() -> u8 {
                                     }
                                     .SyncNow => {
                                         client_sup.request_sync_now()
+                                    }
+                                    .OpenAbout => {
+                                        let _ = apply_pure_ui_msg(mut s, Msg.OpenAbout)
+                                        loyaltybase_platform.activate_app()
                                     }
                                 }
                             }

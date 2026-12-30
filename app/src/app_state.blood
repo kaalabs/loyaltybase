@@ -7,6 +7,7 @@ pub enum WinId {
     CameraScan
     Settings
     PairDevice
+    About
 }
 
 pub enum Msg {
@@ -131,6 +132,18 @@ pub enum Msg {
     PairGenerateNew
     PairCopyLink
     PairTick
+
+    // About LoyaltyBase (Interactive Collector's Card)
+    OpenAbout
+    CloseAbout
+    AboutFlipCard
+    AboutSelectFinish { finish: AboutCardFinish }
+    AboutCardHover { nx: f32, ny: f32 }
+    AboutCardLeave
+    AboutToggleStamp { index: u64 }
+    AboutCopyInfo { from_barcode: bool }
+    AboutOpenUrl { url: str }
+    AboutFeedbackTick
 
     // Self-Updater (Rex pill, popover, Settings -> General -> App Version, background timers)
     UpdateTogglePopover
@@ -467,6 +480,64 @@ pub struct PairWindowState {
     pub qr_dirty: bool = false
 }
 
+@derive(Copy, Eq)
+pub enum AboutCardFinish {
+    MidnightGold
+    ObsidianPrism
+    CrimsonBlood
+}
+
+pub fn AboutCardFinish.display_name(f: AboutCardFinish) -> str {
+    match f {
+        .MidnightGold => "Midnight Gold"
+        .ObsidianPrism => "Obsidian Prism"
+        .CrimsonBlood => "Crimson Blood"
+    }
+}
+
+pub fn AboutCardFinish.index(f: AboutCardFinish) -> u64 {
+    match f {
+        .MidnightGold => 0
+        .ObsidianPrism => 1
+        .CrimsonBlood => 2
+    }
+}
+
+pub fn AboutCardFinish.from_index(idx: u64) -> AboutCardFinish {
+    match idx {
+        1 => .ObsidianPrism
+        2 => .CrimsonBlood
+        _ => .MidnightGold
+    }
+}
+
+pub struct AboutWindowState {
+    pub open: bool = false
+    pub flipped: bool = false
+    pub finish: AboutCardFinish = .MidnightGold
+    pub hover_active: bool = false
+    pub pointer_nx: f32 = 0.0
+    pub pointer_ny: f32 = 0.0
+    pub stamps: [bool; 5] = [false, true, false, false, true]
+    pub copied_feedback: Option<str> = .None
+    pub copied_until_ns: i64 = 0
+    pub barcode_scan_flash_until_ns: i64 = 0
+    pub qr_img: Option<ui.ImageId> = .None
+    pub qr_dirty: bool = true
+}
+
+pub fn AboutWindowState.punched_count(st: AboutWindowState) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..5u64 {
+        if st.stamps[i] { n += 1 }
+    }
+    n
+}
+
+pub fn AboutWindowState.all_punched(st: AboutWindowState) -> bool {
+    st.punched_count() == 5
+}
+
 pub struct PrintDialogState {
     pub open: bool = false
     pub template_id: str = "compact"
@@ -525,6 +596,7 @@ pub struct AppState {
     pub camera: CameraWindowState
     pub settings: SettingsWindowState
     pub pairing: PairWindowState
+    pub about: AboutWindowState = AboutWindowState {}
     pub print_dialog: PrintDialogState = PrintDialogState {}
     pub updater: UpdaterState = UpdaterState {}
 

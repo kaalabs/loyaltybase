@@ -33,7 +33,7 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
 
     v.stack("lib_stack", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
         v.col("lib_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            let modal_open = s.confirm_delete || s.print_dialog.open || s.triage_open || (!std.os.macos() && s.settings.open) || (editor_uses_in_window_modal() && s.editor.open)
+            let modal_open = s.confirm_delete || s.print_dialog.open || s.triage_open || (!std.os.macos() && s.settings.open) || (!std.os.macos() && s.about.open) || (editor_uses_in_window_modal() && s.editor.open)
             if !modal_open && s.updater.ui_state.can_trigger_install() {
                 let upd_mods = if std.os.macos() {
                     ui.Mods { shift: true, cmd: true }
@@ -54,6 +54,7 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
             v.row("toolbar", ui.Box { w: .Fill, h: .Fixed { pt: MAC_TOOLBAR_HEIGHT }, gap: 8.0, align: .Center, style: toolbar_st }) { mut v =>
                 let title_st = style_heading(mut v, theme)
                 v.text("app_title", "LoyaltyBase", title_st)
+                v.on_click(Msg.OpenAbout)
                 if s.remote_access_enabled_build {
                     let srv_on = s.prefs.tailscale_server_enabled
                     let cli_on = s.prefs.tailscale_client_enabled
@@ -127,6 +128,7 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
                     ui.kit.button(mut v, "btn_print_multi", "Print ${selected.len()} Cards…", ui.kit.ButtonStyle { kind: .Secondary, disabled: !can_print }, theme, Msg.PrintSelected)
                 }
                 ui.kit.button(mut v, "btn_new", "+ New Card", ui.kit.ButtonStyle { kind: .Primary, disabled: s.store_failed }, theme, Msg.OpenNewCard)
+                draw_about_icon_button(mut v, "btn_about", "About LoyaltyBase", theme, Msg.OpenAbout)
                 draw_settings_icon_button(mut v, "btn_settings", "Settings", theme, Msg.OpenSettings)
             }
             draw_h_divider(mut v, "tb_div", theme)
@@ -509,6 +511,11 @@ pub fn draw_library_window(s: AppState, mut v: ui.View<Msg>) {
         // Linux / Omarchy In-Window Settings Modal Overlay (avoids separate tiled Hyprland window)
         if !std.os.macos() && s.settings.open {
             draw_settings_modal(s, mut v)
+        }
+
+        // Linux / Omarchy In-Window About Modal Overlay
+        if !std.os.macos() && s.about.open {
+            draw_about_modal(s, mut v)
         }
 
         // Linux / Omarchy In-Window Card Editor Modal Overlay (New Card / Edit Card)
