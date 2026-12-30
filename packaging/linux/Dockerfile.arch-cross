@@ -7,13 +7,13 @@
 #   arm64-cross  - Native arm64 Blood + Clang/LLD cross-compiling to x86_64-unknown-linux-gnu against Arch sysroot
 #   arm64-test   - Native arm64 Blood + Clang/LLD + Linux libs for running `blood check` and `blood test` natively
 
-ARG ARCH_BUILDER_IMAGE=loyaltybase-arch-builder:0.0.25
+ARG ARCH_BUILDER_IMAGE=loyaltybase-arch-builder:0.0.27
 
 FROM --platform=linux/amd64 ${ARCH_BUILDER_IMAGE} AS arch-sysroot
 
 FROM --platform=linux/arm64 debian:trixie-slim AS arm64-base
 
-ARG BLOOD_VERSION=0.0.25
+ARG BLOOD_VERSION=0.0.27
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \

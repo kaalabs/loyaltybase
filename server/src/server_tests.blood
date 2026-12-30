@@ -310,7 +310,7 @@ priv fn sample_png_color(r: u8, g: u8, b: u8) -> loyaltybase_core.PreparedImage 
 }
 
 test "bidirectional desktop client sync across ServerLeads, ClientLeads, and UserTriage policies" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PosixServerFfi, http.DnsLookup, http.tls.Live, http.Client.Live } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PosixServerFfi, http.DnsLookup, tls.Disabled, http.tls.Live, http.Client.Live } {
         let srv_tmp = std.r#test.TempDir.with_prefix("lb-bi-srv")?
         defer std.r#test.TempDir.close_quiet(move srv_tmp)
         let cli_tmp = std.r#test.TempDir.with_prefix("lb-bi-cli")?
@@ -444,7 +444,7 @@ test "bidirectional desktop client sync across ServerLeads, ClientLeads, and Use
 }
 
 test "update storm resolution protocol: coalescing, batch idempotency, rate limit, quarantine, and oscillation freeze" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PosixServerFfi, http.DnsLookup, http.tls.Live, http.Client.Live } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PosixServerFfi, http.DnsLookup, tls.Disabled, http.tls.Live, http.Client.Live } {
         // 1. Unit-test UpdateStormController state machine deterministically
         let cfg = StormConfig {
             coalesce_burst_threshold: 2
@@ -602,7 +602,7 @@ test "update storm resolution protocol: coalescing, batch idempotency, rate limi
 }
 
 test "dual-mode chained relay A <-> B -> C propagates upstream and downstream with decoupled revisions" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Live, PosixServerFfi } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.tls.Live, http.Client.Live, PosixServerFfi } {
         // Verify EdgeHelperEvent parses clientReady for unified --mode both
         let ev_opt = EdgeHelperEvent.parse_line("{\"event\":\"https_disabled\",\"ownerLogin\":\"remco@example.com\",\"httpsEnabled\":false,\"clientReady\":true}")
         assert ev_opt is .Some(_)
@@ -724,7 +724,7 @@ test "dual-mode chained relay A <-> B -> C propagates upstream and downstream wi
 }
 
 test "dual-mode mutual circle A <-> B converges deterministically and rejects self-loop A -> A" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Live, PosixServerFfi } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.tls.Live, http.Client.Live, PosixServerFfi } {
         let dir_a = std.r#test.TempDir.with_prefix("lb-mut-a")?
         defer std.r#test.TempDir.close_quiet(move dir_a)
         let dir_b = std.r#test.TempDir.with_prefix("lb-mut-b")?
@@ -862,7 +862,7 @@ test "dual-mode mutual circle A <-> B converges deterministically and rejects se
 }
 
 test "tagged server without owner_tailscale_login bootstraps owner on valid pairing claim and rejects wrong codes or other users" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, http.Client.Live, PosixServerFfi } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.tls.Live, http.Client.Live, PosixServerFfi } {
         let tmp = std.r#test.TempDir.with_prefix("lb-tagged-srv")?
         defer std.r#test.TempDir.close_quiet(move tmp)
 

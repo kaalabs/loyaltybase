@@ -1152,6 +1152,7 @@ test "updater fetches releases, follows 302 redirect, verifies SHA-256, reuses c
         std.os.Libc,
         std.tasks.PoolTasks,
         http.DnsLookup,
+        tls.Disabled,
         http.tls.Live,
         http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: 0 })
     } {
