@@ -73,5 +73,6 @@ RUN useradd -m -G wheel -s /bin/bash builder && \
     chmod 0440 /etc/sudoers.d/builder
 
 ENV BLOOD_LD="lld"
+LABEL com.kaalabs.project="loyaltybase"
 
 WORKDIR /src

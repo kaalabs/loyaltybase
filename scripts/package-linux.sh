@@ -7,6 +7,8 @@ remote_access=1
 run_tests=1
 mode="auto" # auto | native | docker
 clean_cache=0
+auto_prune=1
+prune_only=0
 force_emulate=0
 pkgrel="1"
 explicit_version=""
@@ -43,6 +45,15 @@ while [ $# -gt 0 ]; do
             clean_cache=1
             shift
             ;;
+        --no-prune)
+            auto_prune=0
+            shift
+            ;;
+        --prune-only)
+            prune_only=1
+            mode="docker"
+            shift
+            ;;
         --emulate)
             force_emulate=1
             shift
@@ -77,6 +88,8 @@ Options:
   --docker              Build inside Docker containers (auto-uses native ARM64
                         cross-compilation on Apple Silicon / ARM64 Docker hosts)
   --clean-cache         Reset persistent build caches before building
+  --no-prune            Skip auto-pruning superseded LoyaltyBase Docker images/volumes
+  --prune-only          Prune superseded LoyaltyBase Docker images/volumes and exit
   --emulate             Force full x86_64 QEMU container build on ARM64 Docker hosts
   --version <X.Y.Z>     Override package version (default: from scripts/Info.plist)
   --pkgrel <N>          Arch package release number (default: 1)
@@ -187,6 +200,60 @@ PY
     cp "${cache_dir}"/icon_*.png "${dest_dir}/"
 }
 
+prune_old_docker_artifacts() {
+    local pruned_any=0
+    local img=""
+    local vol=""
+
+    while IFS= read -r img; do
+        [ -n "$img" ] || continue
+        case "$img" in
+            loyaltybase-arch-builder:*|loyaltybase-arch-cross:*|loyaltybase-arch-test:*)
+                local tag="${img##*:}"
+                if [ "$tag" != "<none>" ] && [ "$tag" != "${blood_version}" ]; then
+                    if [ "$pruned_any" -eq 0 ]; then
+                        echo "==> Auto-pruning superseded LoyaltyBase Docker artifacts (keeping Blood ${blood_version})..."
+                        pruned_any=1
+                    fi
+                    echo "    removing old image: ${img}"
+                    docker rmi -f "$img" >/dev/null 2>&1 || true
+                fi
+                ;;
+        esac
+    done < <(docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null || true)
+
+    while IFS= read -r vol; do
+        [ -n "$vol" ] || continue
+        case "$vol" in
+            loyaltybase-linux-cache-arm64-*|loyaltybase-linux-cache-x86_64-*)
+                if [ "$vol" != "loyaltybase-linux-cache-arm64-${blood_version}" ] && \
+                   [ "$vol" != "loyaltybase-linux-cache-x86_64-${blood_version}" ]; then
+                    if [ "$pruned_any" -eq 0 ]; then
+                        echo "==> Auto-pruning superseded LoyaltyBase Docker artifacts (keeping Blood ${blood_version})..."
+                        pruned_any=1
+                    fi
+                    echo "    removing old cache volume: ${vol}"
+                    docker volume rm -f "$vol" >/dev/null 2>&1 || true
+                fi
+                ;;
+        esac
+    done < <(docker volume ls --format '{{.Name}}' 2>/dev/null || true)
+
+    local dangling_out=""
+    dangling_out="$(docker image prune -f --filter "label=com.kaalabs.project=loyaltybase" 2>/dev/null || true)"
+    if printf '%s\n' "$dangling_out" | grep -qE '^deleted:'; then
+        if [ "$pruned_any" -eq 0 ]; then
+            echo "==> Auto-pruning superseded LoyaltyBase Docker artifacts (keeping Blood ${blood_version})..."
+            pruned_any=1
+        fi
+        printf '%s\n' "$dangling_out" | grep -E '^Total reclaimed space:' || true
+    fi
+
+    if [ "$prune_only" -eq 1 ] && [ "$pruned_any" -eq 0 ]; then
+        echo "==> No superseded LoyaltyBase Docker images or cache volumes found (current Blood ${blood_version})."
+    fi
+}
+
 version="$(read_version)"
 
 if [ "$mode" = "auto" ]; then
@@ -201,6 +268,13 @@ if [ "$mode" = "docker" ]; then
     if ! command -v docker >/dev/null 2>&1; then
         echo "Error: docker not found. Run on an Arch/Omarchy Linux host with --native or start Docker/Colima." >&2
         exit 1
+    fi
+
+    if [ "$auto_prune" -eq 1 ] || [ "$prune_only" -eq 1 ]; then
+        prune_old_docker_artifacts
+        if [ "$prune_only" -eq 1 ]; then
+            exit 0
+        fi
     fi
 
     docker_arch="$(docker info --format '{{.Architecture}}' 2>/dev/null || echo unknown)"
@@ -354,6 +428,7 @@ if [ "$mode" = "docker" ]; then
                 echo "==> Building release binary loyaltybase_app.main (x86_64-unknown-linux-gnu)..."
                 blood build loyaltybase_app.main --target x86_64-unknown-linux-gnu -o /cache/out/loyaltybase
                 patchelf --set-rpath '\''$ORIGIN/../lib/loyaltybase'\'' /cache/out/loyaltybase
+                blood cache prune --max-gb 4 >/dev/null 2>&1 || true
 
                 # Generate & cache hicolor icons natively on ARM64
                 icon_hash="$(sha256sum scripts/AppIcon.png | awk '\''{print $1}'\'')"
@@ -550,7 +625,7 @@ PY
             fi
 
             chown -R builder:builder /cache
-            su - builder -c "export QEMU_CPU=max BLOOD_CACHE_DIR=/cache/blood BLOOD_PKG_CACHE=/cache/blood/v1/pkgs BLOOD_LD=lld; cd /cache/work && ./scripts/package-linux.sh --native --version '\''${LB_VERSION}'\'' --pkgrel '\''${LB_PKGREL}'\'' ${LB_EXTRA_FLAGS}"
+            su - builder -c "export QEMU_CPU=max BLOOD_CACHE_DIR=/cache/blood BLOOD_PKG_CACHE=/cache/blood/v1/pkgs BLOOD_LD=lld; cd /cache/work && ./scripts/package-linux.sh --native --version '\''${LB_VERSION}'\'' --pkgrel '\''${LB_PKGREL}'\'' ${LB_EXTRA_FLAGS} && blood cache prune --max-gb 4 >/dev/null 2>&1 || true"
             pkg_file="$(ls -1 "/cache/work/loyaltybase-${LB_VERSION}-${LB_PKGREL}-x86_64.pkg.tar.zst")"
             cp -v "${pkg_file}" /src/
 

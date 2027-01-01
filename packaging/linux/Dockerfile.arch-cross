@@ -68,6 +68,7 @@ COPY blood-cc-x86_64.sh /usr/local/bin/blood-cc-x86_64
 RUN chmod +x /usr/local/bin/blood-cc-x86_64
 
 ENV BLOOD_CC="/usr/local/bin/blood-cc-x86_64"
+LABEL com.kaalabs.project="loyaltybase"
 
 # --- Target 2: Native arm64 Linux test runner (runs full workspace + Linux C bridge tests at native speed) ---
 FROM arm64-base AS arm64-test
@@ -103,3 +104,4 @@ RUN set -euo pipefail && \
     rm -rf "$tmp"
 
 ENV BLOOD_CC="clang"
+LABEL com.kaalabs.project="loyaltybase"
