@@ -1,10 +1,10 @@
 # Maintainer: KaaLabs <hello@kaalabs.com>
 # Native Arch Linux / Omarchy (Hyprland + Wayland) package for LoyaltyBase.
 # Built from Blood source via `scripts/package-linux.sh` or directly on Arch/Omarchy
-# with Blood 0.0.27+, Clang 19+, wgpu-native v29, and Go (optional, for Tailscale sync).
+# with Blood 0.0.30+, Clang 19+, wgpu-native v29, and Go (optional, for Tailscale sync).
 
 pkgname=loyaltybase
-pkgver=3.1.0
+pkgver=3.1.1
 pkgrel=1
 pkgdesc="Native loyalty card manager for scanning, designing, printing, and privately syncing barcode and QR cards"
 arch=('x86_64')
